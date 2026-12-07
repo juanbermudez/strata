@@ -1,0 +1,10 @@
+[package]
+name = "strata-ik"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+strata-core.workspace = true
+strata-physics.workspace = true
