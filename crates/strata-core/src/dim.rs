@@ -43,6 +43,25 @@ pub struct Vec2 {
 }
 
 impl Vec2 {
+    pub const ZERO: Self = Self::new(0.0, 0.0);
+
+    pub fn dot(self, other: Self) -> f32 {
+        self.x * other.x + self.y * other.y
+    }
+
+    pub fn normalize_or_zero(self) -> Self {
+        let length = self.len();
+        if length.is_finite() && length > 1e-5 {
+            self.scale(length.recip())
+        } else {
+            Self::ZERO
+        }
+    }
+
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        Self::new(lerp_f32(self.x, other.x, t), lerp_f32(self.y, other.y, t))
+    }
+
     #[inline]
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
@@ -166,6 +185,23 @@ impl Vec3 {
     }
 
     #[inline]
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+
+    /// A unit axis least aligned with this direction, with stable ties.
+    pub fn least_aligned_axis(self) -> Self {
+        let (x, y, z) = (self.x.abs(), self.y.abs(), self.z.abs());
+        if x <= y && x <= z {
+            Self::new(1.0, 0.0, 0.0)
+        } else if y <= z {
+            Self::new(0.0, 1.0, 0.0)
+        } else {
+            Self::new(0.0, 0.0, 1.0)
+        }
+    }
+
+    #[inline]
     pub fn sim_to_gl(self) -> Self {
         Self::new(self.x, self.y, -self.z)
     }
@@ -227,9 +263,14 @@ impl Quat {
     }
 
     #[inline]
+    pub const fn conjugate(self) -> Self {
+        Self::new(-self.x, -self.y, -self.z, self.w)
+    }
+
+    #[inline]
     pub fn normalize(self) -> Self {
         let l = sqrt_f32(self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w);
-        if l > 1e-6 {
+        if l > 1e-6 && l.is_finite() {
             let inv = 1.0 / l;
             Self::new(self.x * inv, self.y * inv, self.z * inv, self.w * inv)
         } else {
@@ -373,6 +414,26 @@ impl Mat3x4 {
     pub const IDENTITY: Self = Self([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
 
     #[inline]
+    pub const fn from_rows([a, b, c]: [[f32; 4]; 3]) -> Self {
+        Self([
+            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3],
+        ])
+    }
+
+    pub fn to_rows(self) -> [[f32; 4]; 3] {
+        [self.row0(), self.row1(), self.row2()]
+    }
+
+    pub fn from_cols(cols: [[f32; 3]; 4]) -> Self {
+        Self::from_rows(core::array::from_fn(|r| cols.map(|col| col[r])))
+    }
+
+    pub fn to_cols(self) -> [[f32; 3]; 4] {
+        let rows = self.to_rows();
+        core::array::from_fn(|c| rows.map(|row| row[c]))
+    }
+
+    #[inline]
     pub fn from_basis_pos_scale(x: Vec3, y: Vec3, z: Vec3, pos: Vec3, scale: Vec3) -> Self {
         Self([
             x.x * scale.x,
@@ -445,11 +506,105 @@ mod tests {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct Vec4(pub [f32; 4]);
+
+impl Vec4 {
+    pub const ZERO: Self = Self([0.0; 4]);
+
+    pub const fn new(x: f32, y: f32, z: f32, w: f32) -> Self {
+        Self([x, y, z, w])
+    }
+
+    pub fn dot(self, other: Self) -> f32 {
+        self.0.into_iter().zip(other.0).map(|(a, b)| a * b).sum()
+    }
+
+    pub fn len_sq(self) -> f32 {
+        self.dot(self)
+    }
+
+    pub fn len(self) -> f32 {
+        sqrt_f32(self.len_sq())
+    }
+
+    pub fn normalize_or_zero(self) -> Self {
+        let length = self.len();
+        if length.is_finite() && length > 1e-5 {
+            self.scale(length.recip())
+        } else {
+            Self::ZERO
+        }
+    }
+
+    pub fn scale(self, s: f32) -> Self {
+        Self(self.0.map(|v| v * s))
+    }
+}
+
+impl Add for Vec4 {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] + rhs.0[i]))
+    }
+}
+
+impl Sub for Vec4 {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] - rhs.0[i]))
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct Mat4(pub [[f32; 4]; 4]);
+
 impl Mat4 {
+    pub const IDENTITY: Self = Self([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+
+    pub const fn from_rows(rows: [[f32; 4]; 4]) -> Self {
+        Self(rows)
+    }
+
+    pub const fn to_rows(self) -> [[f32; 4]; 4] {
+        self.0
+    }
+
+    pub fn from_cols(cols: [[f32; 4]; 4]) -> Self {
+        Self(cols).transpose()
+    }
+
+    pub fn to_cols(self) -> [[f32; 4]; 4] {
+        self.transpose().0
+    }
+
+    pub fn transpose(self) -> Self {
+        Self(core::array::from_fn(|i| self.0.map(|row| row[i])))
+    }
+
     pub fn transform(self, v: Vec4) -> Vec4 {
-        Vec4(self.0.map(|r| r.iter().zip(v.0).map(|(a, b)| a * b).sum()))
+        Vec4(self.0.map(|row| Vec4(row).dot(v)))
+    }
+}
+
+impl From<Mat3x4> for Mat4 {
+    fn from(affine: Mat3x4) -> Self {
+        let [a, b, c] = affine.to_rows();
+        Self([a, b, c, Self::IDENTITY.0[3]])
+    }
+}
+
+impl Mul for Mat4 {
+    type Output = Self;
+
+    fn mul(self, rhs: Self) -> Self {
+        let cols = rhs.to_cols();
+        Self(self.0.map(|row| cols.map(|col| Vec4(row).dot(Vec4(col)))))
     }
 }

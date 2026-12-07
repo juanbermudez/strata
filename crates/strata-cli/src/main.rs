@@ -1,6 +1,19 @@
-use std::{env, fs, io::Write, path::Path};
-use strata_app::{AppConfig, HostApp};
-use strata_core::{DetHasher, Pcg32};
+use std::{
+    env, fs,
+    io::Write,
+    path::{Component, Path},
+};
+use strata_app::{AppConfig, HeadlessHostApp, HostApp};
+use strata_core::{
+    Bitboard64, BuildingState16B, DetHasher, EntityDelta24B, FxEvent32B, Pcg32, Planar8x8,
+    PoseInstance80B,
+};
+use strata_server::{ServerConfig, ShardDrainState};
+
+const FIXTURE_TICKS: u32 = 120;
+const FIXTURE_HASH: u64 = 0xce55_a5f5_6b9e_bc2f;
+const USAGE: &str =
+    "usage: strata verify | sim [--ticks N] | pack [--lint] PATH | init DIR | dev [--port PORT] [--headless [--ticks N]]";
 use strata_render::FramePacket;
 fn fixture(ticks: u32) -> u64 {
     let mut rng = Pcg32::from_seed(1);
@@ -20,11 +33,17 @@ impl strata_spec::Record for Resource {
         &self.id
     }
     fn validate(&self) -> Result<(), String> {
-        if self.id.trim().is_empty() || self.path.is_empty() {
-            Err("empty resource id or path".into())
-        } else {
-            Ok(())
+        if self.id.trim().is_empty() {
+            return Err("id: must not be empty".into());
         }
+        if self.path.is_empty()
+            || Path::new(&self.path)
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return Err("path: must be relative to the bundle".into());
+        }
+        Ok(())
     }
 }
 fn pack(path: &Path) -> Result<(), String> {
@@ -33,30 +52,50 @@ fn pack(path: &Path) -> Result<(), String> {
     } else {
         path.to_owned()
     };
-    let root = manifest.canonicalize().map_err(|e| e.to_string())?;
-    let root = root.parent().ok_or("missing manifest parent")?;
-    let bytes = fs::read(&manifest).map_err(|e| e.to_string())?;
-    let bundle = strata_spec::load::<Resource>(&manifest.display().to_string(), &bytes, 1)?;
-    for r in bundle.records {
+    let source = manifest.display().to_string();
+    let manifest = manifest
+        .canonicalize()
+        .map_err(|e| format!("{source}: {e}"))?;
+    let root = manifest.parent().ok_or("missing manifest parent")?;
+    let bytes = fs::read(&manifest).map_err(|e| format!("{source}: {e}"))?;
+    let candidate = strata_spec::Candidate::<Resource>::decode(&source, &bytes, 1)
+        .map_err(|e| e.to_string())?;
+    let mut hashes = Vec::with_capacity(candidate.bundle().records.len());
+    for resource in &candidate.bundle().records {
         let file = root
-            .join(r.path)
+            .join(&resource.path)
             .canonicalize()
-            .map_err(|e| format!("{}: {e}", r.id))?;
+            .map_err(|e| format!("{source}: {}: {}: {e}", resource.id, resource.path))?;
         if !file.starts_with(root) {
-            return Err("resource outside bundle".into());
+            return Err(format!(
+                "{source}: {}: resource outside bundle",
+                resource.id
+            ));
         }
-        println!(
-            "{} {:016x}",
-            r.id,
-            strata_spec::digest(&fs::read(file).map_err(|e| e.to_string())?)
-        );
+        if !file.is_file() {
+            return Err(format!(
+                "{source}: {}: resource is not a regular file",
+                resource.id
+            ));
+        }
+        let data = fs::read(file).map_err(|e| format!("{source}: {}: {e}", resource.id))?;
+        hashes.push((&resource.id, strata_spec::digest(&data)));
     }
-    println!("manifest {:016x}", strata_spec::digest(&bytes));
+    for (id, hash) in hashes {
+        println!("{id} {hash:016x}");
+    }
+    println!("manifest {:016x}", candidate.content_digest());
     Ok(())
 }
-struct Preview;
+#[derive(Default)]
+struct Preview {
+    ticks: u64,
+}
+
 impl HostApp for Preview {
-    fn step(&mut self) {}
+    fn step(&mut self) {
+        self.ticks += 1;
+    }
     fn frame(&self) -> FramePacket<'_> {
         FramePacket::triangles(
             &[[-0.5, -0.5, 0.], [0.5, -0.5, 0.], [0., 0.5, 0.]],
@@ -64,20 +103,96 @@ impl HostApp for Preview {
         )
     }
 }
-fn main() -> Result<(), String> {
-    let args = env::args().skip(1).collect::<Vec<_>>();
-    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-    match args.as_slice() {
-        ["verify"] => {
-            let h = fixture(120);
-            if h != fixture(120) || size_of::<strata_core::EntityDelta24B>() != 24 {
-                return Err("fixture mismatch".into());
+fn verify() -> Result<(), String> {
+    let hash = fixture(FIXTURE_TICKS);
+    let mut occupancy = BuildingState16B::new_planar(1, 2, Bitboard64::<Planar8x8>::full().bits);
+    let damage = occupancy.damage_and_collapse(0xff00);
+    let delta = EntityDelta24B {
+        entity_id: 0xaabb_ccdd,
+        pos_x_mm: -42,
+        ..EntityDelta24B::default()
+    };
+    let bytes = delta.to_bytes();
+    if hash != FIXTURE_HASH
+        || size_of::<PoseInstance80B>() != 80
+        || size_of::<FxEvent32B>() != 32
+        || size_of::<BuildingState16B>() != 16
+        || size_of::<EntityDelta24B>() != 24
+        || bytes[..8] != [0xdd, 0xcc, 0xbb, 0xaa, 0xd6, 0xff, 0xff, 0xff]
+        || EntityDelta24B::from_bytes(bytes) != delta
+        || (damage, occupancy.occupancy) != ((8, 48), 0xff)
+    {
+        return Err("fixture mismatch".into());
+    }
+    println!("verified {hash:016x}");
+    Ok(())
+}
+
+fn dev(mut args: &[&str]) -> Result<(), String> {
+    let mut port = None;
+    let mut ticks = None;
+    let mut headless = false;
+    while !args.is_empty() {
+        args = match args {
+            ["--port", value, rest @ ..] if port.is_none() => {
+                port = Some(value.parse().map_err(|_| "invalid port")?);
+                rest
             }
-            println!("verified {h:016x}");
-            Ok(())
-        }
+            ["--headless", rest @ ..] if !headless => {
+                headless = true;
+                rest
+            }
+            ["--ticks", value, rest @ ..] if ticks.is_none() => {
+                ticks = Some(value.parse().map_err(|_| "invalid ticks")?);
+                rest
+            }
+            _ => return Err(USAGE.into()),
+        };
+    }
+    let dev_port = port.unwrap_or(0);
+    ServerConfig {
+        bind: ([127, 0, 0, 1], dev_port).into(),
+        max_clients: 1,
+        drain: ShardDrainState::Ok,
+    }
+    .validate()
+    .map_err(|e| e.to_string())?;
+    let config = AppConfig {
+        dev_port,
+        ..AppConfig::default()
+    };
+    if headless {
+        let ticks = ticks.unwrap_or(FIXTURE_TICKS);
+        let mut host = HeadlessHostApp::new(&config, Preview::default())?;
+        host.run(ticks);
+        println!("previewed {} ticks", host.app.ticks);
+        Ok(())
+    } else if ticks.is_some() {
+        Err("--ticks requires --headless".into())
+    } else {
+        strata_app::run_window(config, Preview::default())
+    }
+}
+
+fn init(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|e| e.to_string())?;
+    let manifest = path.join("manifest.json");
+    let result = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&manifest);
+    let mut file = result.map_err(|e| format!("{}: {e}", manifest.display()))?;
+    file.write_all(b"{\"version\":1,\"records\":[]}\n")
+        .map_err(|e| format!("{}: {e}", manifest.display()))
+}
+
+fn main() -> Result<(), String> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["verify"] => verify(),
         ["sim"] => {
-            println!("{:016x}", fixture(120));
+            println!("{:016x}", fixture(FIXTURE_TICKS));
             Ok(())
         }
         ["sim", "--ticks", n] => {
@@ -85,19 +200,12 @@ fn main() -> Result<(), String> {
             Ok(())
         }
         ["pack", p] | ["pack", "--lint", p] => pack(Path::new(p)),
-        ["init", p] => {
-            fs::create_dir_all(p).map_err(|e| e.to_string())?;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(Path::new(p).join("manifest.json"))
-                .map_err(|e| e.to_string())?;
-            file.write_all(b"{\"version\":1,\"records\":[]}\n")
-                .map_err(|e| e.to_string())
+        ["init", p] => init(Path::new(p)),
+        ["dev", rest @ ..] => dev(rest),
+        ["--help" | "-h" | "help"] => {
+            println!("{USAGE}");
+            Ok(())
         }
-        ["dev"] => strata_app::run_window(AppConfig::default(), Preview),
-        _ => Err(
-            "usage: strata verify | sim [--ticks N] | pack [--lint] PATH | init DIR | dev".into(),
-        ),
+        _ => Err(USAGE.into()),
     }
 }
