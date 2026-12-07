@@ -1,1 +1,113 @@
+use crate::{CameraDesc, MeshHandle, MeshRange, PointLight3D, PoseInstance80B, TextureHandle};
+use glam::{Mat4, Vec3};
 pub use strata_core::FxEvent32B;
+#[derive(Clone, Copy, Debug, Default)]
+pub enum OpticsMode {
+    #[default]
+    Standard,
+    NightVision,
+    ThermalWhiteHot,
+    ThermalIronbow,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct OpticsParams {
+    pub mode: OpticsMode,
+    pub exposure: f32,
+    pub auto_gain: f32,
+    pub nuc_wipe: f32,
+    pub vignette: f32,
+    pub bloom: f32,
+    pub anamorphic: f32,
+    pub aberration: f32,
+}
+impl Default for OpticsParams {
+    fn default() -> Self {
+        Self {
+            mode: OpticsMode::Standard,
+            exposure: 1.,
+            auto_gain: 1.,
+            nuc_wipe: 0.,
+            vignette: 0.2,
+            bloom: 0.13,
+            anamorphic: 0.08,
+            aberration: 0.001,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct ShieldDomeDesc {
+    pub center: Vec3,
+    pub radius: f32,
+    pub ground_y: f32,
+    pub color: Vec3,
+    pub hit_direction: Vec3,
+    pub hit_age: f32,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct SpotlightDesc {
+    pub origin: Vec3,
+    pub direction: Vec3,
+    pub length: f32,
+    pub end_radius: f32,
+    pub color: Vec3,
+    pub density: f32,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum BeamKind {
+    Tracer,
+    Plasma,
+    Spark,
+    Rain,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct BeamFx3D {
+    pub start: Vec3,
+    pub end: Vec3,
+    pub width: f32,
+    pub color: Vec3,
+    pub kind: BeamKind,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum ParticleKind {
+    Blast,
+    Flame,
+    Smoke,
+    ColdMist,
+    Spark,
+    Casing,
+    Rain,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct BillboardFx3D {
+    pub center: Vec3,
+    pub velocity: Vec3,
+    pub radius: f32,
+    pub color: Vec3,
+    pub opacity: f32,
+    pub age: f32,
+    pub kind: ParticleKind,
+}
+pub type VfxParticle = BillboardFx3D;
+#[derive(Clone, Copy, Debug)]
+pub struct DisplayQuad {
+    pub transform: Mat4,
+    pub texture: TextureHandle,
+}
+pub struct CockpitPassDesc<'a> {
+    pub camera: CameraDesc,
+    pub poses: &'a [PoseInstance80B],
+    pub mesh_ranges: &'a [MeshRange],
+    pub lights: &'a [PointLight3D],
+    pub canopy: Option<(MeshHandle, u32)>,
+    pub canopy_rain: f32,
+    pub displays: &'a [DisplayQuad],
+}
+#[derive(Clone, Copy, Debug)]
+pub struct UiOverlayQuad {
+    /// Top-left origin, normalized x, y, width, height.
+    pub rect: [f32; 4],
+    pub texture: TextureHandle,
+    /// Linear premultiplied tint; texture RGB must also be premultiplied in linear space.
+    pub tint: [f32; 4],
+}
+pub type UiQuadDraw = UiOverlayQuad;
