@@ -37,8 +37,11 @@ fn offscreen_glb_triangle() {
         packed_row(32).chunks_exact(4).filter(|p| p[0] > 0).count()
             > packed_row(12).chunks_exact(4).filter(|p| p[0] > 0).count()
     );
-    let proof = std::path::Path::new("/tmp/strata_render_test_proof");
-    std::fs::create_dir_all(proof).unwrap();
+    let proof = std::env::var_os("STRATA_TEST_PROOF_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("strata_render_test_proof"));
+    std::fs::create_dir_all(&proof).unwrap();
     let handle = gpu.register_glb(&triangle_glb()).unwrap()[0];
     let mut scene = FramePacket::scene(strata_render::CameraDesc::perspective(
         glam::Vec3::Z * 2.,

@@ -1,6 +1,6 @@
 use glam::{Mat4, Quat, Vec2, Vec3};
 use image::{Rgba, RgbaImage};
-use std::{io::Cursor, path::Path};
+use std::io::Cursor;
 use strata_render::{geometry::*, *};
 const W: u32 = 640;
 const H: u32 = 360;
@@ -465,8 +465,11 @@ fn neutral_probe_station() {
         displays: &displays,
     });
     f.ui_overlays = &ui;
-    let dir = Path::new("/tmp/strata_render_test_proof");
-    std::fs::create_dir_all(dir).unwrap();
+    let dir = std::env::var_os("STRATA_TEST_PROOF_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("strata_render_test_proof"));
+    std::fs::create_dir_all(&dir).unwrap();
     let mut std_pixels = Vec::new();
     for (mode, name) in [
         (OpticsMode::Standard, "standard"),
