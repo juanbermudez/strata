@@ -12,7 +12,7 @@ fn cloud(i: FxVary, e: Effect) -> vec4f {
     for (var j = 0;j<8;j++) {
         let z = (f32(j)+0.5)*0.25-1.;
         let q = vec3f(p, z);
-        let n = fbm(q*2.6+seed+vec3f(0, -t*0.8, 0)+0.7*noise(q*3.+t));
+        let n = lattice_fbm(q*2.6+seed+vec3f(0, -t*0.8, 0)+0.7*lattice_noise(q*3.+t));
         let d = max(0., 1.-length(q)+0.87*(n-0.52));
         density+=d*0.37;
         glow+=d*d*(0.4+n)*0.65;

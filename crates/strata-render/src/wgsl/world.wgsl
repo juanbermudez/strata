@@ -107,3 +107,14 @@ fn distance_z(world: vec3f) -> f32 {
 fn output(c: vec3f, heat: f32, z: f32, a: f32) -> Output {
     return Output(vec4f(c, a), vec4f(heat, z, 0, a));
 }
+
+@group(3) @binding(5) var lattice: texture_3d<f32>;
+fn lattice_noise(p: vec3f) -> f32 {
+    let u = fract(p);
+    let cell = vec3f(vec3u(vec3i(floor(p))) & vec3u(63u));
+    return textureSampleLevel(lattice, clamp_sampler, (cell + u*u*(3.-2.*u) + 0.5)/65., 0.).r;
+}
+
+fn lattice_fbm(p: vec3f) -> f32 {
+    return 0.55*lattice_noise(p)+0.28*lattice_noise(p*2.08+4.)+0.17*lattice_noise(p*4.23+11.);
+}

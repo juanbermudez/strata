@@ -56,12 +56,56 @@ impl Layouts {
                     tex,
                     samp,
                     tex,
+                    sampled(g::TextureViewDimension::D3, false),
                 ],
             ),
             post: layout(d, &[tex, tex, tex, samp]),
             empty: layout(d, &[]),
         }
     }
+}
+// One wrapped cell on each axis lets the clamp sampler interpolate across the seam.
+pub(super) fn noise_volume(d: &g::Device, q: &g::Queue) -> g::TextureView {
+    const PERIOD: u32 = 64;
+    const EDGE: u32 = PERIOD + 1;
+    let mut bytes = Vec::with_capacity(EDGE.pow(3) as usize);
+    for z in 0..EDGE {
+        for y in 0..EDGE {
+            for x in 0..EDGE {
+                let hash = (x % PERIOD).wrapping_mul(1597334677)
+                    ^ (y % PERIOD).wrapping_mul(3812015801)
+                    ^ (z % PERIOD).wrapping_mul(2798796415);
+                let hash = (hash ^ (hash >> 16)).wrapping_mul(2246822519);
+                bytes.push(((hash ^ (hash >> 13)) >> 24) as u8);
+            }
+        }
+    }
+    let size = g::Extent3d {
+        width: EDGE,
+        height: EDGE,
+        depth_or_array_layers: EDGE,
+    };
+    let tex = d.create_texture(&g::TextureDescriptor {
+        label: Some("value noise lattice"),
+        size,
+        dimension: g::TextureDimension::D3,
+        format: g::TextureFormat::R8Unorm,
+        mip_level_count: 1,
+        sample_count: 1,
+        usage: g::TextureUsages::TEXTURE_BINDING | g::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    q.write_texture(
+        tex.as_image_copy(),
+        &bytes,
+        g::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(EDGE),
+            rows_per_image: Some(EDGE),
+        },
+        size,
+    );
+    tex.create_view(&Default::default())
 }
 pub(super) fn image_target(
     d: &g::Device,
@@ -192,7 +236,7 @@ pub(super) struct Environment {
     pub cube_view: g::TextureView,
     pub brdf: g::TextureView,
     pub sh: g::Buffer,
-    pub key: Option<Vec<u32>>,
+    pub key: Option<[u32; 13]>,
 }
 impl Environment {
     pub fn new(d: &g::Device) -> Self {

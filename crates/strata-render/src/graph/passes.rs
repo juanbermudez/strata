@@ -117,6 +117,52 @@ impl Graph {
             ],
         )
     }
+    fn frame_binding(
+        &self,
+        d: &g::Device,
+        q: &g::Queue,
+        slot: usize,
+        texture: TextureHandle,
+        bytes: &[u8],
+    ) -> g::BindGroup {
+        let texture = &self.textures[texture.0].view;
+        let mut bindings = self.bindings.lock().unwrap();
+        if bindings.len() <= slot {
+            bindings.resize_with(slot + 1, || None);
+        }
+        let entry = &mut bindings[slot];
+        if let Some(b) = entry {
+            if &b.texture == texture && b.bytes.len() == bytes.len() {
+                if b.bytes != bytes {
+                    q.write_buffer(&b.uniform, 0, bytes);
+                    b.bytes.copy_from_slice(bytes);
+                }
+                return b.group.clone();
+            }
+        }
+        let uniform = upload(
+            d,
+            "frame binding",
+            bytes,
+            g::BufferUsages::UNIFORM | g::BufferUsages::COPY_DST,
+        );
+        let group = bind(
+            d,
+            &self.layouts.frame,
+            &[
+                uniform.as_entire_binding(),
+                view(texture),
+                g::BindingResource::Sampler(&self.clamp),
+            ],
+        );
+        *entry = Some(FrameBinding {
+            texture: texture.clone(),
+            uniform,
+            group: group.clone(),
+            bytes: bytes.to_vec(),
+        });
+        group
+    }
     #[allow(clippy::too_many_arguments)]
     fn scene(
         &self,
@@ -195,6 +241,7 @@ impl Graph {
                 view(refl),
                 g::BindingResource::Sampler(&self.clamp),
                 view(depth),
+                view(&self.lattice),
             ],
         )
     }
@@ -223,9 +270,13 @@ impl Graph {
         panorama: &g::TextureView,
         counts: &mut Counts,
     ) {
-        let mut key = vec![f.sky.panorama.map_or(0, |h| h.0 as u32 + 1)];
-        for v in [u.horizon, u.zenith, u.sun_dir, u.sun] {
-            key.extend(v[..3].iter().map(|s| s.to_bits()));
+        let mut key = [0; 13];
+        key[0] = f.sky.panorama.map_or(0, |h| h.0 as u32 + 1);
+        for (out, v) in key[1..]
+            .chunks_exact_mut(3)
+            .zip([u.horizon, u.zenith, u.sun_dir, u.sun])
+        {
+            out.copy_from_slice(&[v[0].to_bits(), v[1].to_bits(), v[2].to_bits()]);
         }
         if env.key.as_ref() == Some(&key) {
             return;
@@ -286,13 +337,12 @@ impl Graph {
         let pano = f.sky.panorama.map_or(dummy, |h| &self.textures[h.0].view);
         let shadow = shadow_matrix(c, f.lighting);
         let uniform = Uniform::new(f, c, size, shadow, 0.);
-        let main = self.frame(d, &uniform, pano);
-        let reflection = self.frame(
-            d,
-            &Uniform::new(f, c, size.map(|n| n.div_ceil(2)), shadow, 1.),
-            pano,
-        );
-        let fx = effect_data(f, c);
+        let sky_texture = f.sky.panorama.unwrap_or(TextureHandle(0));
+        let main = self.frame_binding(d, q, 0, sky_texture, bytemuck::bytes_of(&uniform));
+        let reflected = Uniform::new(f, c, size.map(|n| n.div_ceil(2)), shadow, 1.);
+        let reflection = self.frame_binding(d, q, 1, sky_texture, bytemuck::bytes_of(&reflected));
+        let mut fx = self.effects.lock().unwrap();
+        effect_data(&mut fx, f, c);
         let scene = self.scene(d, q, 0, f.poses, f.lights, f.scars, &fx)?;
         let ground = self.scene(d, q, 1, &[], f.lights, &[], &[])?;
         self.environment(d, q, e, &mut env, f, uniform, pano, &mut counts);
@@ -480,7 +530,7 @@ impl Graph {
                 .transform_vector3(f.lighting.direction)
                 .normalize_or(Vec3::Y);
             cabin_frame.sun_dir = sun.extend(0.).into();
-            let camera = self.frame(d, &cabin_frame, pano);
+            let camera = self.frame_binding(d, q, 2, sky_texture, bytemuck::bytes_of(&cabin_frame));
             let local = self.scene(d, q, 2, cabin.poses, cabin.lights, &[], &[])?;
             let bindings = self.world(d, &self.dummy_depth, &targets.exterior, dummy);
             let mut p = begin(
@@ -504,9 +554,11 @@ impl Graph {
                 counts.draw(&mut p, &self.meshes[m.0], idx, 1);
             }
             p.set_pipeline(&self.p.display);
-            for display in cabin.displays {
+            for (i, display) in cabin.displays.iter().enumerate() {
                 let group = self.quad_group(
                     d,
+                    q,
+                    3 + i,
                     cabin.camera.proj * cabin.camera.view * display.transform,
                     [1.; 4],
                     display.texture,
@@ -518,11 +570,11 @@ impl Graph {
         if !f.ui_overlays.is_empty() {
             let mut p = begin(e, "UI", &color(out, g::LoadOp::Load), None);
             p.set_pipeline(&self.p.ui);
-            for ui in f.ui_overlays {
+            for (i, ui) in f.ui_overlays.iter().enumerate() {
                 let [x, y, w, h] = ui.rect;
                 let m = Mat4::from_translation(Vec3::new(2. * x + w - 1., 1. - 2. * y - h, 0.))
                     * Mat4::from_scale(Vec3::new(w, h, 1.));
-                let group = self.quad_group(d, m, ui.tint, ui.texture);
+                let group = self.quad_group(d, q, 7 + i, m, ui.tint, ui.texture);
                 p.set_bind_group(0, &group, &[]);
                 counts.simple(&mut p, 6);
             }
@@ -532,6 +584,8 @@ impl Graph {
     fn quad_group(
         &self,
         d: &g::Device,
+        q: &g::Queue,
+        slot: usize,
         transform: Mat4,
         tint: [f32; 4],
         id: TextureHandle,
@@ -539,16 +593,7 @@ impl Graph {
         let mut data = [0.; 20];
         data[..16].copy_from_slice(&transform.to_cols_array());
         data[16..].copy_from_slice(&tint);
-        let u = upload(d, "quad", &data, g::BufferUsages::UNIFORM);
-        bind(
-            d,
-            &self.layouts.frame,
-            &[
-                u.as_entire_binding(),
-                view(&self.textures[id.0].view),
-                g::BindingResource::Sampler(&self.clamp),
-            ],
-        )
+        self.frame_binding(d, q, slot, id, bytemuck::cast_slice(&data))
     }
 }
 const IDENTITY: PoseInstance80B = PoseInstance80B {

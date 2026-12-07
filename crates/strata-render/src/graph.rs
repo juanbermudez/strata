@@ -227,7 +227,16 @@ impl Counts {
         self.triangles += u64::from(vertices / 3);
     }
 }
+struct FrameBinding {
+    texture: g::TextureView,
+    uniform: g::Buffer,
+    group: g::BindGroup,
+    bytes: Vec<u8>,
+}
+
 pub(crate) struct Graph {
+    bindings: Mutex<Vec<Option<FrameBinding>>>,
+    effects: Mutex<Vec<EffectRaw>>,
     uploads: [Mutex<SceneBuffers>; 3],
     layouts: Layouts,
     p: Pipes,
@@ -240,6 +249,7 @@ pub(crate) struct Graph {
     textures: Vec<Texture>,
     environment: Mutex<Environment>,
     targets: Mutex<Option<Targets>>,
+    lattice: g::TextureView,
     dummy_depth: g::TextureView,
     quad: Mesh,
     sphere: Mesh,
@@ -286,6 +296,8 @@ impl Graph {
         let m = |mesh| mesh_buffer(d, mesh, MaterialHandle(0)).unwrap();
         let mut g = Self {
             uploads: Default::default(),
+            bindings: Default::default(),
+            effects: Default::default(),
             layouts,
             p,
             empty,
@@ -302,6 +314,7 @@ impl Graph {
             textures: vec![],
             environment: Mutex::new(Environment::new(d)),
             targets: Mutex::new(None),
+            lattice: noise_volume(d, q),
             dummy_depth: image_target(d, "empty depth", [1, 1], DEPTH, 1, 1, 1)
                 .create_view(&Default::default()),
             sphere: m(geo),
@@ -424,8 +437,8 @@ impl Uniform {
     }
 }
 type EffectRaw = [[f32; 4]; 4];
-fn effect_data(f: &FramePacket, c: CameraDesc) -> Vec<EffectRaw> {
-    let mut a = Vec::new();
+fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
+    a.clear();
     for s in f.shields {
         a.push([
             s.center.extend(s.radius).into(),
@@ -491,5 +504,4 @@ fn effect_data(f: &FramePacket, c: CameraDesc) -> Vec<EffectRaw> {
         let z = |e: &EffectRaw| c.view.transform_point3(Vec3::from_slice(&e[0])).z;
         z(a).total_cmp(&z(b))
     });
-    a
 }

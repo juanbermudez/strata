@@ -11,7 +11,7 @@ fn cone(i: FxVary, e: Effect, zmax: f32) -> vec4f {
         let h = dot(axis, rel)/e.axis.w;
         if h>0. && h<1. {
             let r = length(rel-axis*h*e.axis.w)/max(0.001, h*e.origin.w);
-            optical+=step*(1.-smoothstep(0.58, 1., r))*exp(-3.*h)*(0.3+0.7*fbm(w*1.4+f.eye.w*0.12));
+            optical+=step*(1.-smoothstep(0.58, 1., r))*exp(-3.*h)*(0.3+0.7*lattice_fbm(w*1.4+f.eye.w*0.12));
         }
     }
     let g = 0.58;

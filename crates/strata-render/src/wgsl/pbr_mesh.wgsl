@@ -81,8 +81,8 @@ fn shade(i: Vary, ground: bool) -> Output {
         base = mix(base, fine_color, 0.27);
         let detail = textureSample(normals, surf_sampler, fine_uv).xy*2.-1.;
         n = normalize(n+vec3f(detail.x, 0, detail.y)*mat.maps.x*0.24);
-        let grain = noise(i.world*19.);
-        let broad = fbm(i.world*0.33);
+        let grain = lattice_noise(i.world*19.);
+        let broad = lattice_fbm(i.world*0.33);
         wet = smoothstep(0.3, 0.66, broad)*f.weather.w;
         let cracks = smoothstep(0.015, 0.085, abs(broad-0.52));
         base*=mix(0.36, 1.0, cracks)*(0.6+0.4*grain)*i.ao;
@@ -118,13 +118,13 @@ fn shade(i: Vary, ground: bool) -> Output {
             let d = length(i.local-s.pr.xyz)/s.pr.w;
             let face = smoothstep(0., 0.6, dot(normalize(i.local_n), s.n.xyz));
             let pit = (1.-smoothstep(0.65, 1., d))*face;
-            let ember = pit*s.heat*exp(-s.age*0.12)*(0.4+0.6*noise(i.local*38.));
+            let ember = pit*s.heat*exp(-s.age*0.12)*(0.4+0.6*lattice_noise(i.local*38.));
             color = mix(color, color*0.07, pit)+vec3f(7., 0.85, 0.045)*ember;
             heat = max(heat, ember);
         }
     }
     if p.m1.y>3.5 {
-        let crack = 1.-smoothstep(0.012, 0.055, abs(fbm(space*9.)-0.51));
+        let crack = 1.-smoothstep(0.012, 0.055, abs(lattice_fbm(space*9.)-0.51));
         color = color*0.18+vec3f(4, 0.43, 0.02)*crack;
         heat = max(heat, crack);
     }
