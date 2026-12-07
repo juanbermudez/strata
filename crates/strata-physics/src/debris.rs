@@ -16,6 +16,34 @@ pub struct DebrisBody {
     pub bounces: u8,
 }
 
+impl DebrisBody {
+    pub fn is_sleeping(&self, terrain: &TerrainField) -> bool {
+        self.active
+            && self.vel == Vec3::ZERO
+            && self.ang_vel == Vec3::ZERO
+            && (self.pos.y - terrain.sample_height(self.pos.x, self.pos.z) - 0.16 * self.scale)
+                .abs()
+                <= 0.0001
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DebrisSurface {
+    pub impact_retention: f32,
+    pub resting_retention: f32,
+    pub restitution_scale: f32,
+}
+
+impl Default for DebrisSurface {
+    fn default() -> Self {
+        Self {
+            impact_retention: 0.62,
+            resting_retention: 0.72,
+            restitution_scale: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DebrisPool<const MAX_DEBRIS: usize> {
     pub bodies: [DebrisBody; MAX_DEBRIS],
@@ -55,6 +83,9 @@ impl<const MAX_DEBRIS: usize> DebrisPool<MAX_DEBRIS> {
         }
         let slot = self.cursor % MAX_DEBRIS;
         self.cursor = self.cursor.wrapping_add(1);
+        if !self.bodies[slot].active {
+            self.active_count += 1;
+        }
         self.bodies[slot] = DebrisBody {
             active: true,
             mesh_id,
@@ -78,8 +109,42 @@ impl<const MAX_DEBRIS: usize> DebrisPool<MAX_DEBRIS> {
         fx_out: &mut FxEventRing<M>,
         bounce_kind: u8,
     ) {
+        self.step_contacts(
+            dt,
+            terrain,
+            fx_out,
+            bounce_kind,
+            |_| DebrisSurface::default(),
+            Vec3::sim_to_gl,
+        );
+    }
+
+    /// Integrates debris and emits contact events in the terrain's coordinate frame.
+    pub fn step_with_materials<const M: usize>(
+        &mut self,
+        dt: f32,
+        terrain: &TerrainField,
+        fx_out: &mut FxEventRing<M>,
+        bounce_kind: u8,
+        surface: impl Fn(u8) -> DebrisSurface,
+    ) {
+        self.step_contacts(dt, terrain, fx_out, bounce_kind, surface, |v| v);
+    }
+
+    fn step_contacts<const M: usize>(
+        &mut self,
+        dt: f32,
+        terrain: &TerrainField,
+        fx_out: &mut FxEventRing<M>,
+        bounce_kind: u8,
+        surface: impl Fn(u8) -> DebrisSurface,
+        event_frame: impl Fn(Vec3) -> Vec3,
+    ) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         let drag = exp_f32(-0.35 * dt);
-        let mut active = 0usize;
+        let mut active = 0;
         for b in &mut self.bodies {
             if !b.active {
                 continue;
@@ -90,44 +155,59 @@ impl<const MAX_DEBRIS: usize> DebrisPool<MAX_DEBRIS> {
                 continue;
             }
             active += 1;
+            if b.is_sleeping(terrain) {
+                continue;
+            }
 
             b.vel.y -= 15.5 * dt;
             b.vel = b.vel.scale(drag);
+            let start = b.pos;
             b.pos = b.pos + b.vel.scale(dt);
             b.rot = b.rot.integrate_ang_vel(b.ang_vel, dt);
 
+            let radius = 0.16 * b.scale;
+            let vertical = Vec3::new(0.0, radius, 0.0);
+            if start.y > terrain.sample_height(start.x, start.z) + radius + 0.0001 {
+                if let Some((_, hit, _)) = terrain.sweep_segment(start - vertical, b.pos - vertical)
+                {
+                    b.pos = hit + vertical;
+                }
+            }
             let surf = terrain.sample_terrain(b.pos.x, b.pos.z);
-            let floor_y = surf.height_m + 0.16 * b.scale;
-            if b.pos.y <= floor_y {
-                b.pos.y = floor_y;
-                let vn = b.vel.dot(surf.normal);
-                if vn < -1.1 {
-                    let v_n = surf.normal.scale(vn);
-                    let v_t = b.vel - v_n;
-                    b.vel = v_t.scale(0.62) - v_n.scale(b.restitution);
-                    b.ang_vel = b.ang_vel.scale(0.65);
-                    if b.bounces < 3 {
-                        b.bounces += 1;
-                        let gl_p = b.pos.sim_to_gl();
-                        let gl_n = surf.normal.sim_to_gl();
-                        fx_out.push(FxEvent32B {
-                            kind: bounce_kind,
-                            material: surf.material,
-                            sub_id: b.mesh_id,
-                            pos_x: gl_p.x,
-                            pos_y: gl_p.y,
-                            pos_z: gl_p.z,
-                            dir_x: gl_n.x,
-                            dir_y: gl_n.y,
-                            dir_z: gl_n.z,
-                            intensity: clamp_f32(-vn / 14.0, 0.2, 1.0),
-                        });
-                    }
-                } else {
-                    b.vel.x *= 0.72;
-                    b.vel.z *= 0.72;
-                    b.vel.y = 0.0;
-                    b.ang_vel = b.ang_vel.scale(0.75);
+            let floor_y = surf.height_m + radius;
+            if b.pos.y > floor_y + 0.0001 {
+                continue;
+            }
+
+            b.pos.y = floor_y;
+            let response = surface(surf.material);
+            let vn = b.vel.dot(surf.normal);
+            let tangential = b.vel - surf.normal.scale(vn);
+            if vn < -1.1 {
+                let restitution = (b.restitution * response.restitution_scale).clamp(0.0, 1.0);
+                b.vel = tangential.scale(response.impact_retention.clamp(0.0, 1.0))
+                    - surf.normal.scale(vn * restitution);
+                b.ang_vel = b.ang_vel.scale(0.65);
+                if b.bounces < 3 {
+                    b.bounces += 1;
+                    fx_out.push(FxEvent32B::new(
+                        bounce_kind,
+                        b.mesh_id,
+                        surf.material,
+                        event_frame(b.pos),
+                        event_frame(surf.normal),
+                        clamp_f32(-vn / 14.0, 0.2, 1.0),
+                    ));
+                }
+            } else {
+                let retention = response.resting_retention.clamp(0.0, 1.0);
+                b.vel.x *= retention;
+                b.vel.z *= retention;
+                b.vel.y = 0.0;
+                b.ang_vel = b.ang_vel.scale(0.75);
+                if b.vel.len_sq() <= 0.0025 && b.ang_vel.len_sq() <= 0.0025 {
+                    b.vel = Vec3::ZERO;
+                    b.ang_vel = Vec3::ZERO;
                 }
             }
         }

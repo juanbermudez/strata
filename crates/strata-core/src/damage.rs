@@ -52,7 +52,16 @@ impl SlotRuntime {
 
     #[inline]
     pub const fn part_state(self) -> PartState {
-        PartState::from_u8(self.state_and_flags & 0b11)
+        PartState::from_u8(self.state_and_flags)
+    }
+
+    #[inline]
+    pub const fn flags(self) -> u8 {
+        self.state_and_flags >> 2
+    }
+
+    pub fn set_flags(&mut self, flags: u8) {
+        self.state_and_flags = (self.state_and_flags & 0b11) | (flags << 2);
     }
 
     #[inline]
@@ -61,20 +70,46 @@ impl SlotRuntime {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalizedDamageState<const N: usize> {
     pub slots: [SlotRuntime; N],
     pub flags: u64,
 }
-#[derive(Clone, Copy, Default)]
-pub struct ScarDecal {
+impl<const N: usize> LocalizedDamageState<N> {
+    pub const fn new(max_hp: [u16; N]) -> Self {
+        let mut slots = [SlotRuntime::new(0); N];
+        let mut index = 0;
+        while index < N {
+            slots[index] = SlotRuntime::new(max_hp[index]);
+            index += 1;
+        }
+        Self { slots, flags: 0 }
+    }
+}
+
+impl<const N: usize> Default for LocalizedDamageState<N> {
+    fn default() -> Self {
+        Self {
+            slots: [SlotRuntime::default(); N],
+            flags: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScarDecal3D {
     pub owner: u32,
     pub generation: u32,
+    /// Contact point in the owning bone’s local frame.
     pub position: crate::Vec3,
+    /// Surface normal in the owning bone’s local frame.
     pub normal: crate::Vec3,
     pub radius: f32,
     pub heat: f32,
     pub age: f32,
 }
+pub use ScarDecal3D as ScarDecal;
+
 pub struct ScarDecalRing<const M: usize> {
     entries: [ScarDecal; M],
     written: usize,
@@ -101,7 +136,28 @@ impl<const M: usize> ScarDecalRing<M> {
             self.written += 1
         }
     }
-    pub fn iter(&self) -> impl Iterator<Item = &ScarDecal> {
+    pub fn len(&self) -> usize {
+        self.written
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.written == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.start = 0;
+        self.written = 0;
+    }
+
+    pub fn advance_age(&mut self, dt: f32) {
+        if dt.is_finite() && dt > 0.0 {
+            for i in 0..self.written {
+                self.entries[(self.start + i) % M].age += dt;
+            }
+        }
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &ScarDecal> {
         (0..self.written).map(|i| &self.entries[(self.start + i) % M])
     }
 }

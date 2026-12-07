@@ -104,6 +104,11 @@ impl<const MAX_FX_EVENTS: usize> FxEventRing<MAX_FX_EVENTS> {
     }
 
     #[inline]
+    pub fn as_slice(&self) -> &[FxEvent32B] {
+        &self.events[..self.len]
+    }
+
+    #[inline]
     pub fn clear(&mut self) {
         self.len = 0;
         self.dropped = 0;
@@ -142,17 +147,32 @@ impl<const MAX_POSE_INSTANCES: usize, const MAX_MESH_IDS: usize>
     #[inline]
     pub fn clear(&mut self) {
         self.count = 0;
+        self.mesh_ranges.fill([0; 2]);
     }
 
     #[inline]
     pub fn push(&mut self, inst: PoseInstance80B) {
-        if MAX_MESH_IDS > 0 && self.count < MAX_POSE_INSTANCES {
-            self.raw[self.count] = inst;
-            self.count += 1;
+        self.try_push(inst);
+    }
+
+    /// Returns false when this buffer has no room for another pose.
+    pub fn try_push(&mut self, inst: PoseInstance80B) -> bool {
+        if MAX_MESH_IDS == 0 || self.count >= MAX_POSE_INSTANCES {
+            return false;
         }
+        self.raw[self.count] = inst;
+        self.count += 1;
+        true
+    }
+
+    pub fn sorted_slice(&self) -> &[PoseInstance80B] {
+        &self.sorted[..self.count]
     }
 
     pub fn finalize_sorted(&mut self) {
+        if MAX_MESH_IDS == 0 {
+            return;
+        }
         let mut counts = [0u32; MAX_MESH_IDS];
         for i in 0..self.count {
             let mid = (self.raw[i].meta0[0] as usize).min(MAX_MESH_IDS - 1);

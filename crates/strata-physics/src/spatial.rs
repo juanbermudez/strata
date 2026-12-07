@@ -65,7 +65,26 @@ pub struct ObstacleRecord {
     pub floor_height: f32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObstacleCollision {
+    SteppableTop,
+    SolidBlocker,
+}
+
 impl ObstacleRecord {
+    /// Height above the obstacle base, including the highest point of a ramp.
+    pub fn top_height(&self) -> f32 {
+        self.half_extents.y + self.half_extents.x * self.ramp_slope_x.abs()
+    }
+
+    pub fn collision(&self, max_step_height: f32) -> ObstacleCollision {
+        if self.top_height() <= max_step_height {
+            ObstacleCollision::SteppableTop
+        } else {
+            ObstacleCollision::SolidBlocker
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: u32,
@@ -172,6 +191,9 @@ impl TerrainField {
     }
 
     pub fn stamp_crater(&mut self, x: f32, z: f32, radius_m: f32, depth_m: f32) {
+        if !(x.is_finite() && z.is_finite() && radius_m.is_finite() && depth_m.is_finite()) {
+            return;
+        }
         let rec = CraterRecord {
             x,
             z,
@@ -188,7 +210,7 @@ impl TerrainField {
     }
 
     #[inline]
-    pub fn sample_height(&self, x: f32, z: f32) -> f32 {
+    fn base_height(&self, x: f32, z: f32) -> f32 {
         let u = clamp_f32(
             (x - self.x_min) / max_f32(1e-3, self.x_max - self.x_min),
             0.0,
@@ -210,30 +232,26 @@ impl TerrainField {
         let h10 = self.height_mm[iz0 * TERRAIN_NX + ix1] as f32 * 0.001;
         let h01 = self.height_mm[iz1 * TERRAIN_NX + ix0] as f32 * 0.001;
         let h11 = self.height_mm[iz1 * TERRAIN_NX + ix1] as f32 * 0.001;
-        let mut h = lerp_f32(lerp_f32(h00, h10, fx), lerp_f32(h01, h11, fx), fz);
+        lerp_f32(lerp_f32(h00, h10, fx), lerp_f32(h01, h11, fx), fz)
+    }
 
-        for i in 0..self.crater_count {
-            let c = &self.craters[i];
-            let dx = x - c.x;
-            let dz = z - c.z;
-            let lim = c.radius_m * 1.35;
-            if abs_f32(dx) > lim || abs_f32(dz) > lim {
+    pub fn sample_height(&self, x: f32, z: f32) -> f32 {
+        let mut height = self.base_height(x, z);
+        for crater in &self.craters[..self.crater_count] {
+            if crater.radius_m <= 0.0 {
                 continue;
             }
-            let r = sqrt_f32(dx * dx + dz * dz) / c.radius_m;
-            if r < 1.35 {
-                let bowl = if r < 1.0 {
-                    let t = 1.0 - r * r;
-                    -c.depth_m * t * t
-                } else {
-                    0.0
-                };
-                let rim_offset = (r - 0.92) / 0.22;
-                let rim = 0.22 * c.depth_m * exp_f32(-rim_offset * rim_offset);
-                h += bowl + rim;
+            let dx = x - crater.x;
+            let dz = z - crater.z;
+            let limit = crater.radius_m * 1.35;
+            if dx.abs() <= limit && dz.abs() <= limit {
+                let r = sqrt_f32(dx * dx + dz * dz) / crater.radius_m;
+                if r < 1.35 {
+                    height += crater_bowl(r, crater.depth_m) + crater_rim(r, crater.depth_m);
+                }
             }
         }
-        h
+        height
     }
 
     #[inline]
@@ -262,38 +280,180 @@ impl TerrainField {
         }
     }
 
-    pub fn raycast_segment(&self, p0: Vec3, p1: Vec3) -> Option<(f32, Vec3, Vec3)> {
-        let f0 = p0.y - self.sample_height(p0.x, p0.z);
-        let f1 = p1.y - self.sample_height(p1.x, p1.z);
-        if f0 > 0.0 && f1 > 0.0 {
-            let mid = p0.lerp(p1, 0.5);
-            if mid.y - self.sample_height(mid.x, mid.z) > 0.0 {
+    /// First intersection with the height field, including the clamped terrain beyond its grid.
+    /// The result is the segment fraction, surface point, and sampled surface normal.
+    pub fn sweep_segment(&self, from: Vec3, to: Vec3) -> Option<(f32, Vec3, Vec3)> {
+        if !from.is_finite() || !to.is_finite() || !(to - from).is_finite() {
+            return None;
+        }
+        let mut x = GridCrossings::new(from.x, to.x, self.x_min, self.x_max, TERRAIN_NX);
+        let mut z = GridCrossings::new(from.z, to.z, self.z_min, self.z_max, TERRAIN_NZ);
+        let mut lo = 0.0;
+        loop {
+            let hi = x.next.min(z.next).min(1.0);
+            if let Some(t) = self.contact_in_span(from, to, lo, hi, 0) {
+                let point = from.lerp(to, t);
+                let surface = self.sample_terrain(point.x, point.z);
+                return Some((
+                    t,
+                    Vec3::new(point.x, surface.height_m, point.z),
+                    surface.normal,
+                ));
+            }
+            if hi == 1.0 {
                 return None;
             }
+            lo = hi;
+            x.advance_past(hi);
+            z.advance_past(hi);
         }
-        if f0 <= 0.0 {
-            let s = self.sample_terrain(p0.x, p0.z);
-            return Some((0.0, Vec3::new(p0.x, s.height_m + 0.04, p0.z), s.normal));
+    }
+
+    pub fn raycast_segment(&self, p0: Vec3, p1: Vec3) -> Option<(f32, Vec3, Vec3)> {
+        let (t, mut point, normal) = self.sweep_segment(p0, p1)?;
+        // Preserve the legacy effect placement above the physical surface.
+        point.y += 0.04;
+        Some((t, point, normal))
+    }
+
+    fn contact_in_span(&self, from: Vec3, to: Vec3, lo: f32, hi: f32, depth: u8) -> Option<f32> {
+        let a = from.lerp(to, lo);
+        if a.y <= self.sample_height(a.x, a.z) {
+            return Some(lo);
         }
-        let mut lo = 0.0f32;
-        let mut hi = 1.0f32;
-        for _ in 0..5 {
-            let mid_t = 0.5 * (lo + hi);
-            let pm = p0.lerp(p1, mid_t);
-            if pm.y - self.sample_height(pm.x, pm.z) > 0.0 {
-                lo = mid_t;
+        let mid = (lo + hi) * 0.5;
+        let m = from.lerp(to, mid);
+        let b = from.lerp(to, hi);
+        let base_gap = |p: Vec3| p.y - self.base_height(p.x, p.z);
+        let (g0, gm, g1) = (base_gap(a), base_gap(m), base_gap(b));
+        // On a single grid cell, the bilinear height along a line is quadratic.
+        let q = 2.0 * (g0 + g1 - 2.0 * gm);
+        let r = g1 - g0 - q;
+        let turn = if q > 0.0 {
+            (-r / (2.0 * q)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let g_min = g0.min(g1).min((q * turn + r) * turn + g0);
+        let upper: f32 = self.craters[..self.crater_count]
+            .iter()
+            .map(|crater| crater_upper(*crater, a, b))
+            .sum();
+        if g_min > upper {
+            return None;
+        }
+
+        if self.crater_count == 0 {
+            let t_min = lerp_f32(lo, hi, turn);
+            // Refine toward the first crossing, including a crest inside a cell.
+            let end = if turn > 0.0 && (q * turn + r) * turn + g0 <= 0.0 {
+                t_min
             } else {
-                hi = mid_t;
+                hi
+            };
+            return Some(self.refine_contact(from, to, lo, end));
+        }
+
+        if depth == 14 || mid == lo || mid == hi {
+            // A remaining interval is narrower than the contact resolution.
+            // Retain a conservative contact for a grazing hit on a crater rim.
+            return Some(hi);
+        }
+        self.contact_in_span(from, to, lo, mid, depth + 1)
+            .or_else(|| self.contact_in_span(from, to, mid, hi, depth + 1))
+    }
+
+    fn refine_contact(&self, from: Vec3, to: Vec3, mut lo: f32, mut hi: f32) -> f32 {
+        for _ in 0..18 {
+            let t = (lo + hi) * 0.5;
+            let p = from.lerp(to, t);
+            if p.y > self.base_height(p.x, p.z) {
+                lo = t;
+            } else {
+                hi = t;
             }
         }
-        let t = 0.5 * (lo + hi);
-        let hit = p0.lerp(p1, t);
-        let s = self.sample_terrain(hit.x, hit.z);
-        Some((
-            t,
-            Vec3::new(hit.x, max_f32(hit.y, s.height_m + 0.04), hit.z),
-            s.normal,
-        ))
+        hi
+    }
+}
+
+fn crater_bowl(r: f32, depth: f32) -> f32 {
+    let bowl = (1.0 - r * r).max(0.0);
+    -depth * bowl * bowl
+}
+
+fn crater_rim(r: f32, depth: f32) -> f32 {
+    let offset = (r - 0.92) / 0.22;
+    0.22 * depth * exp_f32(-offset * offset)
+}
+
+fn crater_upper(crater: CraterRecord, a: Vec3, b: Vec3) -> f32 {
+    if crater.radius_m <= 0.0 {
+        return 0.0;
+    }
+    let offset = Vec3::new(a.x - crater.x, 0.0, a.z - crater.z);
+    let step = Vec3::new(b.x - a.x, 0.0, b.z - a.z);
+    let len_sq = step.len_sq();
+    let t = if len_sq > 0.0 {
+        (-offset.dot(step) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let near = (offset + step.scale(t)).len() / crater.radius_m;
+    if near >= 1.35 {
+        return 0.0;
+    }
+    let far = offset.len().max((offset + step).len()) / crater.radius_m;
+    let upper = crater_bowl(far, crater.depth_m)
+        + crater_rim(0.92f32.clamp(near, far.max(near)), crater.depth_m);
+    if far < 1.35 {
+        upper
+    } else {
+        upper.max(0.0)
+    }
+}
+
+struct GridCrossings {
+    origin: f32,
+    delta: f32,
+    min: f32,
+    spacing: f32,
+    last: i32,
+    edge: i32,
+    step: i32,
+    next: f32,
+}
+
+impl GridCrossings {
+    fn new(origin: f32, end: f32, min: f32, max: f32, samples: usize) -> Self {
+        let last = samples as i32 - 1;
+        let spacing = (max - min).max(1e-3) / last as f32;
+        let delta = end - origin;
+        let step = if delta > 0.0 { 1 } else { -1 };
+        let edge = if step > 0 { 0 } else { last };
+        let mut crossings = Self {
+            origin,
+            delta,
+            min,
+            spacing,
+            last,
+            edge,
+            step,
+            next: 0.0,
+        };
+        crossings.advance_past(0.0);
+        crossings
+    }
+
+    fn advance_past(&mut self, t: f32) {
+        while self.next <= t {
+            if self.delta == 0.0 || !(0..=self.last).contains(&self.edge) {
+                self.next = f32::INFINITY;
+                break;
+            }
+            self.next = (self.min + self.edge as f32 * self.spacing - self.origin) / self.delta;
+            self.edge += self.step;
+        }
     }
 }
 
@@ -353,7 +513,7 @@ impl ObstacleRegistry {
                 continue;
             }
 
-            if o.half_extents.y > max_step_h {
+            if o.collision(max_step_h) == ObstacleCollision::SolidBlocker {
                 continue;
             }
             let (lx, lz) = o.world_to_local_xz(x, z);
@@ -363,7 +523,11 @@ impl ObstacleRegistry {
                 let bevel = min_f32(edge_x, edge_z);
                 let raw_top = o.surface_top_at_local_x(lx);
                 let top_h = lerp_f32(base_h, raw_top, bevel * bevel * (3.0 - 2.0 * bevel));
-                if top_h > best_h {
+                if top_h > best_h
+                    || (top_h == best_h
+                        && best_obs >= 0
+                        && o.id < self.records[best_obs as usize].id)
+                {
                     best_h = top_h;
                     best_mat = o.material;
                     best_obs = i as i16;
@@ -383,13 +547,20 @@ impl ObstacleRegistry {
     ) -> TerrainSample {
         let r = clamp_f32(foot_radius * 0.65, 0.25, 0.75);
         let (hc, mat_c, obs_c) = self.sample_point_surface(terrain, x, z, max_step_h);
-        let (hx0, _, _) = self.sample_point_surface(terrain, x - r, z, max_step_h);
-        let (hx1, _, _) = self.sample_point_surface(terrain, x + r, z, max_step_h);
-        let (hz0, _, _) = self.sample_point_surface(terrain, x, z - r, max_step_h);
-        let (hz1, _, _) = self.sample_point_surface(terrain, x, z + r, max_step_h);
-
-        let rim_max = max_f32(max_f32(hx0, hx1), max_f32(hz0, hz1));
-        let h_support = max_f32(hc, lerp_f32(hc, rim_max, 0.55));
+        let rim = [
+            self.sample_point_surface(terrain, x - r, z, max_step_h),
+            self.sample_point_surface(terrain, x + r, z, max_step_h),
+            self.sample_point_surface(terrain, x, z - r, max_step_h),
+            self.sample_point_surface(terrain, x, z + r, max_step_h),
+        ];
+        let [(hx0, _, _), (hx1, _, _), (hz0, _, _), (hz1, _, _)] = rim;
+        let mut support = (hc, mat_c, obs_c);
+        for tap in rim {
+            if tap.0 > support.0 {
+                support = tap;
+            }
+        }
+        let h_support = lerp_f32(hc, support.0, 0.55);
         let n = Vec3::new(hx0 - hx1, 2.0 * r, hz0 - hz1).normalize_or_zero();
 
         TerrainSample {
@@ -399,16 +570,16 @@ impl ObstacleRegistry {
             } else {
                 Vec3::new(0.0, 1.0, 0.0)
             },
-            material: mat_c,
-            is_obstacle: obs_c >= 0,
-            obstacle_idx: obs_c,
+            material: support.1,
+            is_obstacle: support.2 >= 0,
+            obstacle_idx: support.2,
         }
     }
 
     pub fn is_inside_solid(&self, x: f32, z: f32, margin: f32, max_step_h: f32) -> bool {
         for i in 0..self.count {
             let o = &self.records[i];
-            if !o.active || o.half_extents.y <= max_step_h {
+            if !o.active || o.collision(max_step_h) == ObstacleCollision::SteppableTop {
                 continue;
             }
             let (lx, lz) = o.world_to_local_xz(x, z);
@@ -430,7 +601,7 @@ impl ObstacleRegistry {
         for _ in 0..2 {
             for i in 0..self.count {
                 let o = &self.records[i];
-                if !o.active || o.half_extents.y <= max_step_h {
+                if !o.active || o.collision(max_step_h) == ObstacleCollision::SteppableTop {
                     continue;
                 }
                 let (lx, lz) = o.world_to_local_xz(x, z);
@@ -471,7 +642,7 @@ impl ObstacleRegistry {
         for _ in 0..2 {
             for i in 0..self.count {
                 let o = &self.records[i];
-                if !o.active || o.half_extents.y <= max_step_h {
+                if !o.active || o.collision(max_step_h) == ObstacleCollision::SteppableTop {
                     continue;
                 }
                 let (lx, lz) = o.world_to_local_xz(x, z);
@@ -539,28 +710,29 @@ impl ObstacleRegistry {
                 continue;
             }
             if o.floor_height > 0.0 {
-                let mut cells = o.facade;
                 let width = o.half_extents.x / 4.0;
-                t_min = f32::INFINITY;
-                while cells != 0 {
-                    let cell = cells.trailing_zeros();
-                    cells &= cells - 1;
-                    let x = min.x + (cell % 8) as f32 * width;
-                    let y = (cell / 8) as f32 * o.floor_height;
-                    if let Some((t, n)) = raycast_aabb_segment(
-                        start,
-                        end,
-                        Vec3::new(x, y, min.z),
-                        Vec3::new(x + width, y + o.floor_height, o.half_extents.z),
-                    ) {
-                        if t < t_min {
-                            t_min = t;
-                            hit_n_local = n;
-                        }
-                    }
+                let grid = |point: Vec3| {
+                    Vec3::new(
+                        (point.x - min.x) / width,
+                        point.y / o.floor_height,
+                        (point.z - min.z) / (o.half_extents.z - min.z),
+                    )
+                };
+                let Some(hit) = crate::voxel_hit(
+                    strata_core::Bitboard64::<strata_core::Planar8x8>::from_bits(o.facade),
+                    grid(start),
+                    grid(end),
+                ) else {
+                    continue;
+                };
+                t_min = hit.t;
+                if hit.normal != Vec3::ZERO {
+                    hit_n_local = hit.normal;
                 }
             }
-            if t_min <= nearest {
+            if best.is_none_or(|hit| {
+                t_min < hit.t || (t_min == hit.t && o.id < self.records[hit.obstacle_idx].id)
+            }) {
                 let (wnx, wnz) = o.local_to_world_vec_xz(hit_n_local.x, hit_n_local.z);
                 let normal = Vec3::new(wnx, hit_n_local.y, wnz).normalize_or_zero();
                 best = Some(ObstacleRayHit {
@@ -579,7 +751,7 @@ pub fn raycast_aabb_segment(p0: Vec3, p1: Vec3, min_b: Vec3, max_b: Vec3) -> Opt
     let d = p1 - p0;
     let mut t_min = 0.0f32;
     let mut t_max = 1.0f32;
-    let mut normal = Vec3::new(0.0, 1.0, 0.0);
+    let mut normal = None;
 
     let axes = [
         (p0.x, d.x, min_b.x, max_b.x, 0u8),
@@ -587,26 +759,33 @@ pub fn raycast_aabb_segment(p0: Vec3, p1: Vec3, min_b: Vec3, max_b: Vec3) -> Opt
         (p0.z, d.z, min_b.z, max_b.z, 2u8),
     ];
     for (o, dir, bmin, bmax, axis) in axes {
-        if abs_f32(dir) < 1e-6 {
+        if !o.is_finite()
+            || !dir.is_finite()
+            || !bmin.is_finite()
+            || !bmax.is_finite()
+            || bmin > bmax
+        {
+            return None;
+        }
+        if dir == 0.0 {
             if o < bmin || o > bmax {
                 return None;
             }
         } else {
-            let inv = 1.0 / dir;
-            let mut t1 = (bmin - o) * inv;
-            let mut t2 = (bmax - o) * inv;
+            let mut t1 = (bmin - o) / dir;
+            let mut t2 = (bmax - o) / dir;
             let mut s = -1.0f32;
-            if t1 > t2 {
+            if dir < 0.0 {
                 core::mem::swap(&mut t1, &mut t2);
                 s = 1.0;
             }
-            if t1 > t_min {
+            if t1 > t_min || (t1 == t_min && normal.is_none()) {
                 t_min = t1;
-                normal = match axis {
+                normal = Some(match axis {
                     0 => Vec3::new(s, 0.0, 0.0),
                     1 => Vec3::new(0.0, s, 0.0),
                     _ => Vec3::new(0.0, 0.0, s),
-                };
+                });
             }
             t_max = min_f32(t_max, t2);
             if t_min > t_max {
@@ -614,7 +793,7 @@ pub fn raycast_aabb_segment(p0: Vec3, p1: Vec3, min_b: Vec3, max_b: Vec3) -> Opt
             }
         }
     }
-    Some((t_min, normal))
+    Some((t_min, normal.unwrap_or(Vec3::new(0.0, 1.0, 0.0))))
 }
 
 pub fn raycast_sphere_segment(

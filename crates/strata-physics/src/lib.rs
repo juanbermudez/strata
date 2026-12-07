@@ -10,3 +10,8 @@ pub use spatial::*;
 pub use tow::*;
 pub mod sweep;
 pub use sweep::*;
+
+mod impulse;
+pub use impulse::*;
+
+pub const FIXED_SUBSTEP_SECONDS: f32 = 1.0 / 120.0;

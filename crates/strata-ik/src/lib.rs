@@ -20,6 +20,16 @@ pub enum FootMode {
     Disabled = 4,
 }
 
+impl FootMode {
+    pub fn support_load(self) -> f32 {
+        match self {
+            Self::Planted => 1.0,
+            Self::PreSwingTransfer => 0.5,
+            _ => 0.0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct LegRigSpec {
@@ -149,6 +159,34 @@ pub fn sim_heading_basis(yaw: f32) -> (Vec3, Vec3) {
 }
 
 impl BipedalGaitState {
+    pub fn suspension_contacts(
+        &self,
+        origin: Vec3,
+        yaw: f32,
+        rig: &LegRigSpec,
+    ) -> [SuspensionContact; 2] {
+        let (fwd, right) = sim_heading_basis(yaw);
+        core::array::from_fn(|i| {
+            let forward = rig.hip_fwd_m;
+            let lateral = if i == 0 {
+                -rig.hip_lat_m
+            } else {
+                rig.hip_lat_m
+            };
+            let hip = origin + fwd.scale(forward) + right.scale(lateral);
+            let foot = self.legs[i].world_pos - Vec3::new(0.0, origin.y, 0.0);
+            let rest_length = rig.stand_waist_y_m + rig.hip_up_m - rig.sole_offset_m;
+            SuspensionContact::from_leg(
+                forward,
+                lateral,
+                foot,
+                hip,
+                rest_length,
+                self.legs[i].mode.support_load(),
+            )
+        })
+    }
+
     pub fn reset_standing(
         &mut self,
         x: f32,
@@ -263,23 +301,8 @@ impl BipedalGaitState {
             self.reset_standing(chassis_x, chassis_z, heading_yaw, rig, terrain, obstacles);
         }
 
-        let any_special = immobile
-            || matches!(self.legs[0].mode, FootMode::Airborne | FootMode::Disabled)
-            || matches!(self.legs[1].mode, FootMode::Airborne | FootMode::Disabled);
-        if !any_special {
-            let d0 = sqrt_f32(
-                (self.legs[0].world_pos.x - chassis_x) * (self.legs[0].world_pos.x - chassis_x)
-                    + (self.legs[0].world_pos.z - chassis_z)
-                        * (self.legs[0].world_pos.z - chassis_z),
-            );
-            let d1 = sqrt_f32(
-                (self.legs[1].world_pos.x - chassis_x) * (self.legs[1].world_pos.x - chassis_x)
-                    + (self.legs[1].world_pos.z - chassis_z)
-                        * (self.legs[1].world_pos.z - chassis_z),
-            );
-            if d0 > 7.5 && d1 > 7.5 {
-                self.reset_standing(chassis_x, chassis_z, heading_yaw, rig, terrain, obstacles);
-            }
+        if !dt_frame.is_finite() || dt_frame <= 0.0 {
+            return GaitTickOutput::default();
         }
 
         let mut out = GaitTickOutput::default();
@@ -398,7 +421,7 @@ impl BipedalGaitState {
             *lag = sqrt_f32(dx * dx + dz * dz);
         }
 
-        for (i, &d_leg) in d_legs.iter().enumerate() {
+        for i in 0..2 {
             let other_lag = stance_lag[1 - i];
             let leg = &mut self.legs[i];
             let side = if i == 0 { -1.0 } else { 1.0 };
@@ -456,6 +479,7 @@ impl BipedalGaitState {
                     leg.swing_t = 0.0;
                     leg.planted_time = 0.0;
                     leg.world_pos = leg.target_pos;
+                    leg.foot_vel = Vec3::ZERO;
                     leg.world_normal = leg.target_normal;
                     leg.foot_yaw = leg.target_yaw;
                     leg.heel_lift_m = 0.0;
@@ -554,17 +578,6 @@ impl BipedalGaitState {
                 }
             } else {
                 leg.planted_time += dt;
-                let surf = obstacles.sample_surface(
-                    terrain,
-                    leg.world_pos.x,
-                    leg.world_pos.z,
-                    rig.foot_radius_m,
-                    rig.max_step_height_m,
-                );
-                leg.world_pos.y = surf.height_m;
-                leg.world_normal = surf.normal;
-                leg.surface_mat = surf.material;
-
                 let (f_foot, r_foot) = sim_heading_basis(leg.foot_yaw);
                 let side = if i == 0 { -1.0 } else { 1.0 };
                 let hip_x = chassis_x + right.x * (side * rig.hip_lat_m) + fwd.x * rig.hip_fwd_m;
@@ -639,7 +652,6 @@ impl BipedalGaitState {
                     clamp_f32(leg.toe_front_ang + leg.toe_front_vel * dt, -0.58, 0.58);
                 leg.toe_back_ang = clamp_f32(leg.toe_back_ang + leg.toe_back_vel * dt, -0.58, 0.58);
             }
-            let _ = d_leg;
         }
 
         self.active_swing_speed = lerp_f32(
@@ -653,8 +665,10 @@ impl BipedalGaitState {
             8.0,
         );
 
-        let both_planted =
-            self.legs[0].mode == FootMode::Planted && self.legs[1].mode == FootMode::Planted;
+        let both_planted = self
+            .legs
+            .iter()
+            .all(|leg| matches!(leg.mode, FootMode::Planted | FootMode::PreSwingTransfer));
 
         if both_planted && !immobile {
             if self.transfer.active {
@@ -667,6 +681,7 @@ impl BipedalGaitState {
                     let d_other = d_legs[other];
 
                     let (tx, tz) = ideal_target(idx, est_swing_dur);
+                    self.legs[idx].mode = FootMode::Planted;
                     let start = self.legs[idx].world_pos;
                     let span =
                         sqrt_f32((tx - start.x) * (tx - start.x) + (tz - start.z) * (tz - start.z));
@@ -716,6 +731,7 @@ impl BipedalGaitState {
                         leg.start_pitch = leg.foot_pitch;
                         leg.target_pos = Vec3::new(tx, surf_t.height_m, tz);
                         leg.target_normal = surf_t.normal;
+                        leg.surface_mat = surf_t.material;
                         leg.target_yaw = heading_yaw;
                         leg.swing_duration = clamp_f32(dur, 0.19, 0.70);
                         leg.arc_clearance_m = clamp_f32(h_clear, 0.65, 2.25);
@@ -771,6 +787,7 @@ impl BipedalGaitState {
                 }
 
                 if let Some(c) = chosen {
+                    self.legs[c].mode = FootMode::PreSwingTransfer;
                     self.transfer.active = true;
                     self.transfer.swing_leg_idx = c as u8;
                     self.transfer.t = 0.0;
@@ -780,6 +797,11 @@ impl BipedalGaitState {
             }
         } else {
             self.transfer.active = false;
+            for leg in &mut self.legs {
+                if leg.mode == FootMode::PreSwingTransfer {
+                    leg.mode = FootMode::Planted;
+                }
+            }
         }
 
         out
@@ -794,6 +816,8 @@ pub struct MultiLegGaitState<const N: usize> {
     pub swinging: [bool; N],
     pub pair_parity: u8,
     pub initialized: bool,
+    pub modes: [FootMode; N],
+    transfer_time: f32,
 }
 
 impl<const N: usize> Default for MultiLegGaitState<N> {
@@ -806,6 +830,8 @@ impl<const N: usize> Default for MultiLegGaitState<N> {
             swinging: [false; N],
             pair_parity: 0,
             initialized: false,
+            modes: [FootMode::Planted; N],
+            transfer_time: 0.0,
         }
     }
 }
@@ -825,6 +851,16 @@ pub struct SolvedLeg3D {
     pub knee_piston_b: Vec3,
     pub ankle_piston_a: Vec3,
     pub ankle_piston_b: Vec3,
+}
+
+impl SolvedLeg3D {
+    pub fn knee_piston(self, radius: f32) -> PistonSocket {
+        PistonSocket::between(self.knee_piston_a, self.knee_piston_b, radius)
+    }
+
+    pub fn ankle_piston(self, radius: f32) -> PistonSocket {
+        PistonSocket::between(self.ankle_piston_a, self.ankle_piston_b, radius)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -850,13 +886,16 @@ pub fn solve_analytical_leg_3d(
 
     let f0 = Vec3::new(cos_f32(foot_yaw), 0.0, sin_f32(foot_yaw));
     let mut f_slope = f0.project_onto_plane(n).normalize_or_zero();
-    if f_slope.len_sq() < 0.01 {
-        f_slope = f0;
+    if f_slope == Vec3::ZERO {
+        f_slope = pelvis_fwd_gl.project_onto_plane(n).normalize_or_zero();
+        if f_slope == Vec3::ZERO {
+            f_slope = n
+                .least_aligned_axis()
+                .project_onto_plane(n)
+                .normalize_or_zero();
+        }
     }
-    let mut r_foot = f_slope.cross(n).normalize_or_zero();
-    if r_foot.len_sq() < 0.01 {
-        r_foot = pelvis_right_gl;
-    }
+    let r_foot = f_slope.cross(n).normalize_or_zero();
     let u_foot = r_foot.cross(f_slope).normalize_or_zero();
 
     let q_pitch = Quat::from_axis_angle(r_foot, -foot_pitch);
@@ -864,49 +903,22 @@ pub fn solve_analytical_leg_3d(
     let u_tilted = q_pitch.rotate_vec3(u_foot).normalize_or_zero();
 
     let ankle_raw = foot_gl + u_tilted.scale(rig.sole_offset_m) + Vec3::new(0.0, heel_lift_m, 0.0);
-    let v = ankle_raw - hip_gl;
-    let d_raw = v.len();
-    let min_d = abs_f32(rig.l1_thigh_m - rig.l2_shin_m) + 0.12;
-    let max_d = 0.992 * (rig.l1_thigh_m + rig.l2_shin_m);
-    let d = clamp_f32(d_raw, min_d, max_d);
-    let d_hat = if d_raw > 1e-5 {
-        v.scale(1.0 / d_raw)
-    } else {
-        Vec3::new(0.0, -1.0, 0.0)
-    };
-    let ankle_gl = hip_gl + d_hat.scale(d);
-
     let mut f_leg = (pelvis_fwd_gl + f_slope).normalize_or_zero();
     if f_leg.len_sq() < 0.01 {
         f_leg = pelvis_fwd_gl;
     }
-    let pole_raw = if rig.pole_mode == 0 {
+    let pole = if rig.pole_mode == 0 {
         -f_leg
     } else {
-        (Vec3::new(0.0, 1.0, 0.0) + radial_hint_gl.scale(0.35)).normalize_or_zero()
+        Vec3::new(0.0, 1.0, 0.0) + radial_hint_gl.scale(0.35)
     };
-    let mut b = pole_raw - d_hat.scale(pole_raw.dot(d_hat));
-    if b.len_sq() < 1e-6 {
-        b = -pelvis_fwd_gl + pelvis_right_gl.scale(0.05);
-        b = b - d_hat.scale(b.dot(d_hat));
-    }
-    let b_hat = b.normalize_or_zero();
-    let mut n_hinge = if rig.pole_mode == 0 {
-        b_hat.cross(d_hat).normalize_or_zero()
-    } else {
-        d_hat.cross(b_hat).normalize_or_zero()
-    };
-    if n_hinge.len_sq() < 0.01 {
-        n_hinge = pelvis_right_gl;
-    } else if rig.pole_mode == 0 && n_hinge.dot(pelvis_right_gl) < 0.0 {
+    let (l1, l2) = (rig.l1_thigh_m, rig.l2_shin_m);
+    let chain = solve_two_link(hip_gl, ankle_raw, pole, pelvis_right_gl, l1, l2);
+    let (knee_gl, ankle_gl) = (chain.knee, chain.end);
+    let mut n_hinge = chain.bend.cross(chain.direction).normalize_or_zero();
+    if rig.pole_mode != 0 || n_hinge.dot(pelvis_right_gl) < 0.0 {
         n_hinge = -n_hinge;
     }
-
-    let l1 = rig.l1_thigh_m;
-    let l2 = rig.l2_shin_m;
-    let x_k = (d * d + l1 * l1 - l2 * l2) / (2.0 * d);
-    let y_k = sqrt_f32(max_f32(0.0, l1 * l1 - x_k * x_k));
-    let knee_gl = hip_gl + d_hat.scale(x_k) + b_hat.scale(y_k);
 
     let y1 = (hip_gl - knee_gl).normalize_or_zero();
     let x1 = y1.cross(n_hinge).normalize_or_zero();
@@ -1042,22 +1054,36 @@ pub fn step_airborne_leg(
     leg.foot_vel = leg.foot_vel + acc.scale(dt);
     leg.world_pos = leg.world_pos + leg.foot_vel.scale(dt);
 
-    let max_reach = (rig.l1_thigh_m + rig.l2_shin_m) * 0.94;
+    let support = obstacles.sample_surface(
+        terrain,
+        leg.world_pos.x,
+        leg.world_pos.z,
+        rig.foot_radius_m,
+        rig.max_step_height_m,
+    );
+    if leg.world_pos.y < support.height_m {
+        leg.world_pos.y = support.height_m;
+        leg.foot_vel.y = leg.foot_vel.y.max(0.0);
+    }
+
+    // Reach is the hard constraint even if the terrain is above the reachable cap.
+    let max_reach = (rig.l1_thigh_m + rig.l2_shin_m).max(0.0) * 0.94;
     let from_hip = leg.world_pos - hip_world;
     let dist_hip = from_hip.len();
-    if dist_hip > max_reach && dist_hip > 1e-4 {
-        leg.world_pos = hip_world + from_hip.scale(max_reach / dist_hip);
-        let radial_v = leg.foot_vel.dot(from_hip.scale(1.0 / dist_hip));
-        if radial_v > 0.0 {
-            leg.foot_vel = leg.foot_vel - from_hip.scale(radial_v / dist_hip);
-        }
+    if dist_hip > max_reach {
+        let direction = from_hip.scale(dist_hip.recip());
+        leg.world_pos = hip_world + direction.scale(max_reach);
+        let radial_v = leg.foot_vel.dot(direction).max(0.0);
+        leg.foot_vel = leg.foot_vel - direction.scale(radial_v);
     }
-    if leg.world_pos.y < surf.height_m {
-        leg.world_pos.y = surf.height_m;
-        if leg.foot_vel.y < 0.0 {
-            leg.foot_vel.y = 0.0;
-        }
-    }
+    let surf = obstacles.sample_surface(
+        terrain,
+        leg.world_pos.x,
+        leg.world_pos.z,
+        rig.foot_radius_m,
+        rig.max_step_height_m,
+    );
+    leg.mode = FootMode::Airborne;
     leg.world_normal = surf.normal;
     leg.surface_mat = surf.material;
     leg.foot_yaw = heading_yaw;
@@ -1077,3 +1103,8 @@ pub fn step_airborne_leg(
 
 mod multi_leg;
 pub use multi_leg::FootLayout;
+
+mod suspension;
+pub use suspension::*;
+mod geometry;
+pub use geometry::*;

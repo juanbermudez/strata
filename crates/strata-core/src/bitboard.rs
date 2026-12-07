@@ -137,6 +137,11 @@ impl<L: BitboardLayout> Bitboard64<L> {
         (hit, shed)
     }
 
+    /// Low then high word, matching the GPU storage layout.
+    pub const fn to_u32_words(self) -> [u32; 2] {
+        [self.bits as u32, (self.bits >> 32) as u32]
+    }
+
     /// Splits the 64-bit occupancy into 4 lossless `u16` words (100% exact inside IEEE-754 `f32`).
     #[inline]
     pub const fn to_u16_words(self) -> [u16; 4] {
@@ -177,14 +182,15 @@ impl Bitboard64<Planar8x8> {
         }
     }
 
-    /// Carves a circular blast centered at `(cx, cy)` with Manhattan/Euclidean radius `r_cells`.
+    /// Carves a circle centered at `(cx, cy)` in Euclidean cell units.
     pub fn blast_circle(&mut self, cx: i32, cy: i32, r_cells: i32) -> (u64, u64) {
-        let r2 = r_cells * r_cells;
+        let r = i128::from(r_cells);
+        let r2 = r * r;
         let mut mask = 0u64;
         for y in 0..8i32 {
             for x in 0..8i32 {
-                let dx = x - cx;
-                let dy = y - cy;
+                let dx = i128::from(x) - i128::from(cx);
+                let dy = i128::from(y) - i128::from(cy);
                 if dx * dx + dy * dy <= r2 {
                     mask |= 1u64 << ((y as u32) * 8 + (x as u32));
                 }
@@ -206,6 +212,12 @@ impl Bitboard64<Volumetric4x4x4> {
             return false;
         }
         (self.bits & (1u64 << Self::bit_index_3d(x, y, z))) != 0
+    }
+
+    pub fn set_3d(&mut self, x: u8, y: u8, z: u8) {
+        if x < 4 && y < 4 && z < 4 {
+            self.bits |= 1u64 << Self::bit_index_3d(x, y, z);
+        }
     }
 
     #[inline]
@@ -285,6 +297,10 @@ impl BuildingState16B {
         (hit.count_ones(), shed.count_ones())
     }
 
+    pub const fn to_u32_words(&self) -> [u32; 2] {
+        Bitboard64::<Planar8x8>::from_bits(self.occupancy).to_u32_words()
+    }
+
     /// Lossless 16-bit words for flat `f32` snapshot streaming.
     #[inline]
     pub const fn to_u16_words(&self) -> [u16; 4] {
@@ -296,6 +312,16 @@ impl BuildingState16B {
         ]
     }
 }
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<BuildingState16B>() == 16);
+    assert!(offset_of!(BuildingState16B, occupancy) == 0);
+    assert!(offset_of!(BuildingState16B, entity_id) == 8);
+    assert!(offset_of!(BuildingState16B, archetype_id) == 12);
+    assert!(offset_of!(BuildingState16B, layout_and_flags) == 14);
+    assert!(offset_of!(BuildingState16B, intact_count) == 15);
+};
 
 #[cfg(test)]
 mod tests {

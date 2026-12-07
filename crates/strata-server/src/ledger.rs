@@ -64,9 +64,6 @@ impl<A: Copy + Ord, B: Copy + Ord> Ledger<A, B> {
         if key.trim().is_empty() {
             return Err(LedgerError::EmptyKey);
         }
-        if postings.is_empty() {
-            return Err(LedgerError::EmptyPostings);
-        }
         if let Some(tx) = self.receipt(key) {
             return if tx.postings == postings && tx.reason == reason {
                 Ok(tx.tx_id)
@@ -74,14 +71,23 @@ impl<A: Copy + Ord, B: Copy + Ord> Ledger<A, B> {
                 Err(LedgerError::Conflict)
             };
         }
+        if postings.is_empty() {
+            return Err(LedgerError::EmptyPostings);
+        }
         let mut sums = BTreeMap::new();
         let mut changes = BTreeMap::new();
         for p in &postings {
             if p.delta == 0 {
                 return Err(LedgerError::ZeroPosting);
             }
-            *sums.entry(p.asset).or_insert(0i128) += i128::from(p.delta);
-            *changes.entry((p.account, p.asset)).or_insert(0i128) += i128::from(p.delta);
+            let sum = sums.entry(p.asset).or_insert(0i128);
+            *sum = sum
+                .checked_add(i128::from(p.delta))
+                .ok_or(LedgerError::Overflow)?;
+            let change = changes.entry((p.account, p.asset)).or_insert(0i128);
+            *change = change
+                .checked_add(i128::from(p.delta))
+                .ok_or(LedgerError::Overflow)?;
         }
         for (asset, sum) in sums {
             if sum != 0 {
@@ -91,9 +97,12 @@ impl<A: Copy + Ord, B: Copy + Ord> Ledger<A, B> {
         let mut next = Vec::with_capacity(changes.len());
         for ((account, asset), delta) in changes {
             let current = self.balance(account, asset);
-            let new = i128::from(current) + delta;
+            let new = i128::from(current)
+                .checked_add(delta)
+                .ok_or(LedgerError::Overflow)?;
             if new < 0 && protected(account) {
-                return Err(LedgerError::Insufficient(account, asset, current, -delta));
+                let debit = delta.checked_neg().ok_or(LedgerError::Overflow)?;
+                return Err(LedgerError::Insufficient(account, asset, current, debit));
             }
             next.push((
                 (account, asset),
