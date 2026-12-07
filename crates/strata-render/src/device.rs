@@ -27,6 +27,13 @@ pub enum GpuRecoveryState {
     Lost,
     Exhausted,
 }
+pub struct FrameTarget {
+    view: gpu::TextureView,
+    size: [u32; 2],
+}
+
+pub struct FrameFence(gpu::SubmissionIndex);
+
 pub struct WgpuRenderer {
     pub adapter: gpu::AdapterInfo,
     instance: gpu::Instance,
@@ -299,6 +306,67 @@ impl WgpuRenderer {
             triangles: (f.vertices.len() / 3 * f.poses.len().max(1)) as u64,
         })
     }
+    /// Run a batch with wgpu validation errors returned to the caller.
+    pub fn validated<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.device.push_error_scope(gpu::ErrorFilter::Validation);
+        let result = operation(self);
+        if let Some(error) = pollster::block_on(self.device.pop_error_scope()) {
+            return Err(error.to_string());
+        }
+        result
+    }
+
+    /// Allocate a reusable full-resolution output for rendering without CPU readback.
+    pub fn create_frame_target(&self, width: u32, height: u32) -> Result<FrameTarget, String> {
+        let max = self.device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max || height > max {
+            return Err("invalid frame dimensions".into());
+        }
+        let texture = self.device.create_texture(&gpu::TextureDescriptor {
+            label: Some("frame output"),
+            size: gpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: gpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: gpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        Ok(FrameTarget {
+            view: texture.create_view(&Default::default()),
+            size: [width, height],
+        })
+    }
+
+    pub fn submit_frame(
+        &self,
+        frame: &FramePacket,
+        target: &FrameTarget,
+    ) -> Result<FrameFence, String> {
+        let _serial = self.submission.lock().unwrap();
+        let start = Instant::now();
+        if self.recovery_state() != GpuRecoveryState::Ready {
+            return Err("device lost; call recover".into());
+        }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let counts = self.encode(&mut enc, frame, target.size, &target.view)?;
+        let fence = FrameFence(self.queue.submit(Some(enc.finish())));
+        self.record(start, counts);
+        Ok(fence)
+    }
+
+    pub fn wait_frame(&self, fence: FrameFence) {
+        self.device
+            .poll(gpu::Maintain::WaitForSubmissionIndex(fence.0));
+    }
+
     pub fn render_offscreen_rgba(
         &self,
         frame: &FramePacket,

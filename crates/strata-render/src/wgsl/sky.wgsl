@@ -1,6 +1,9 @@
 fn aerial_streaks(d: vec3f) -> vec3f {
     var radiance = vec3f(0);
-    if f.sun.w<=0. {
+    // All twelve trajectories stay in this elevation band. Outside five
+    // Gaussian widths their contribution rounds to zero on the HDR target.
+    let width = max(0.00055, 0.50/f.viewport.y);
+    if f.sun.w<=0. || d.y < 0.07-5.*width || d.y > 0.19+5.*width {
         return radiance;
     }
     for (var j = 0;j<12;j++) {
@@ -12,7 +15,6 @@ fn aerial_streaks(d: vec3f) -> vec3f {
         let delta = d-head;
         let along = clamp(dot(delta, axis), -0.026, 0.);
         let distance_to_line = length(delta-axis*along);
-        let width = max(0.00055, 0.50/f.viewport.y);
         let pulse = sin(3.14159*t);
         radiance+=vec3f(2.4, 0.71, 0.24)*exp(-distance_to_line*distance_to_line/(width*width))*(1.+along/0.026)*pulse*f.sun.w;
     }

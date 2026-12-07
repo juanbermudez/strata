@@ -495,48 +495,6 @@ impl ObstacleRegistry {
         Some(idx)
     }
 
-    fn sample_point_surface(
-        &self,
-        terrain: &TerrainField,
-        x: f32,
-        z: f32,
-        max_step_h: f32,
-    ) -> (f32, u8, i16) {
-        let base_h = terrain.sample_height(x, z);
-        let mut best_h = base_h;
-        let mut best_mat = terrain.sample_material(x, z);
-        let mut best_obs: i16 = -1;
-
-        for i in 0..self.count {
-            let o = &self.records[i];
-            if !o.active || o.half_extents.y <= 0.02 {
-                continue;
-            }
-
-            if o.collision(max_step_h) == ObstacleCollision::SolidBlocker {
-                continue;
-            }
-            let (lx, lz) = o.world_to_local_xz(x, z);
-            if abs_f32(lx) <= o.half_extents.x && abs_f32(lz) <= o.half_extents.z {
-                let edge_x = clamp_f32((o.half_extents.x - abs_f32(lx)) / 0.35, 0.0, 1.0);
-                let edge_z = clamp_f32((o.half_extents.z - abs_f32(lz)) / 0.35, 0.0, 1.0);
-                let bevel = min_f32(edge_x, edge_z);
-                let raw_top = o.surface_top_at_local_x(lx);
-                let top_h = lerp_f32(base_h, raw_top, bevel * bevel * (3.0 - 2.0 * bevel));
-                if top_h > best_h
-                    || (top_h == best_h
-                        && best_obs >= 0
-                        && o.id < self.records[best_obs as usize].id)
-                {
-                    best_h = top_h;
-                    best_mat = o.material;
-                    best_obs = i as i16;
-                }
-            }
-        }
-        (best_h, best_mat, best_obs)
-    }
-
     pub fn sample_surface(
         &self,
         terrain: &TerrainField,
@@ -546,13 +504,50 @@ impl ObstacleRegistry {
         max_step_h: f32,
     ) -> TerrainSample {
         let r = clamp_f32(foot_radius * 0.65, 0.25, 0.75);
-        let (hc, mat_c, obs_c) = self.sample_point_surface(terrain, x, z, max_step_h);
-        let rim = [
-            self.sample_point_surface(terrain, x - r, z, max_step_h),
-            self.sample_point_surface(terrain, x + r, z, max_step_h),
-            self.sample_point_surface(terrain, x, z - r, max_step_h),
-            self.sample_point_surface(terrain, x, z + r, max_step_h),
-        ];
+        // Resolve the footprint against each candidate once. Preserve tap order
+        // and each tap's original terrain height when blending overlapping ramps.
+        let coords = [(x, z), (x - r, z), (x + r, z), (x, z - r), (x, z + r)];
+        let base = coords.map(|(px, pz)| terrain.sample_height(px, pz));
+        let mut taps = core::array::from_fn::<_, 5, _>(|j| {
+            (
+                base[j],
+                terrain.sample_material(coords[j].0, coords[j].1),
+                -1i16,
+            )
+        });
+        for (i, o) in self.records[..self.count].iter().enumerate() {
+            if !o.active
+                || o.half_extents.y <= 0.02
+                || o.collision(max_step_h) == ObstacleCollision::SolidBlocker
+            {
+                continue;
+            }
+            let reach = o.half_extents.x + o.half_extents.z + r + 0.001;
+            if (x - o.center.x).abs() > reach || (z - o.center.z).abs() > reach {
+                continue;
+            }
+            for (j, &(px, pz)) in coords.iter().enumerate() {
+                let (lx, lz) = o.world_to_local_xz(px, pz);
+                if abs_f32(lx) <= o.half_extents.x && abs_f32(lz) <= o.half_extents.z {
+                    let edge_x = clamp_f32((o.half_extents.x - abs_f32(lx)) / 0.35, 0.0, 1.0);
+                    let edge_z = clamp_f32((o.half_extents.z - abs_f32(lz)) / 0.35, 0.0, 1.0);
+                    let bevel = min_f32(edge_x, edge_z);
+                    let h = lerp_f32(
+                        base[j],
+                        o.surface_top_at_local_x(lx),
+                        bevel * bevel * (3.0 - 2.0 * bevel),
+                    );
+                    let (best, _, previous) = taps[j];
+                    if h > best
+                        || (h == best && previous >= 0 && o.id < self.records[previous as usize].id)
+                    {
+                        taps[j] = (h, o.material, i as i16);
+                    }
+                }
+            }
+        }
+        let [(hc, mat_c, obs_c), left, right, back, front] = taps;
+        let rim = [left, right, back, front];
         let [(hx0, _, _), (hx1, _, _), (hz0, _, _), (hz1, _, _)] = rim;
         let mut support = (hc, mat_c, obs_c);
         for tap in rim {

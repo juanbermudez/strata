@@ -458,18 +458,22 @@ impl Graph {
         draw_screen(
             e,
             &self.p.post,
-            &targets.exterior,
+            if f.cockpit.is_some() {
+                &targets.exterior
+            } else {
+                out
+            },
             post_bind(&targets.main.hdr, &targets.main.aux, &pyramid),
             &mut counts,
         );
-        draw_screen(
-            e,
-            &self.p.copy,
-            out,
-            post_bind(&targets.exterior, dummy, dummy),
-            &mut counts,
-        );
         if let Some(cabin) = &f.cockpit {
+            draw_screen(
+                e,
+                &self.p.copy,
+                out,
+                post_bind(&targets.exterior, dummy, dummy),
+                &mut counts,
+            );
             let mut cabin_frame = Uniform::new(f, cabin.camera, size, shadow, 2.);
             let sun = c
                 .view
