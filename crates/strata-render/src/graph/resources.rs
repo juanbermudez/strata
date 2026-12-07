@@ -254,6 +254,17 @@ impl Graph {
         levels: Vec<image::RgbaImage>,
         srgb: bool,
     ) -> Result<TextureHandle, String> {
+        let texture = Self::make_texture(d, q, levels, srgb)?;
+        let id = TextureHandle(self.textures.len());
+        self.textures.push(texture);
+        Ok(id)
+    }
+    fn make_texture(
+        d: &g::Device,
+        q: &g::Queue,
+        levels: Vec<image::RgbaImage>,
+        srgb: bool,
+    ) -> Result<Texture, String> {
         let (w, h) = levels.first().ok_or("empty mip chain")?.dimensions();
         if levels.len() > 32
             || levels.len() as u32 > w.max(h).checked_ilog2().unwrap_or(0) + 1
@@ -306,15 +317,77 @@ impl Graph {
                 },
             );
         }
-        let id = TextureHandle(self.textures.len());
-        self.textures.push(Texture {
+        Ok(Texture {
             view: texture.create_view(&Default::default()),
             texture,
             levels,
             srgb,
-        });
-        Ok(id)
+        })
     }
+    fn replace_texture(
+        &mut self,
+        d: &g::Device,
+        q: &g::Queue,
+        id: TextureHandle,
+        image: image::RgbaImage,
+    ) -> Result<(), String> {
+        self.textures[id.0] = Self::make_texture(d, q, vec![image], true)?;
+        // Material bind groups capture a view of the previous allocation.
+        for i in 0..self.materials.len() {
+            let m = self.materials[i].desc;
+            if [m.albedo, m.normal, m.metal_rough, m.occlusion, m.emissive].contains(&Some(id)) {
+                self.materials[i] = self.make_material(d, m)?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn ui_image(
+        d: &g::Device,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<image::RgbaImage, String> {
+        let limit = d.limits().max_texture_dimension_2d;
+        if width == 0
+            || height == 0
+            || width > limit
+            || height > limit
+            || u64::from(width) * u64::from(height) * 4 != pixels.len() as u64
+        {
+            return Err("invalid UI texture dimensions or byte length".into());
+        }
+        let mut image = image::RgbaImage::new(width, height);
+        encode_ui_rgba(pixels, &mut image);
+        Ok(image)
+    }
+
+    pub(crate) fn update_ui_texture(
+        &mut self,
+        d: &g::Device,
+        q: &g::Queue,
+        handle: TextureHandle,
+        width: u32,
+        height: u32,
+        premul_rgba: &[u8],
+    ) -> Result<(), String> {
+        let t = self.textures.get_mut(handle.0).ok_or("unknown texture")?;
+        if !t.srgb || t.levels.len() != 1 {
+            return Err("UI updates require a single-level sRGB texture".into());
+        }
+        if t.levels[0].dimensions() == (width, height) {
+            if premul_rgba.len() != t.levels[0].len() {
+                return Err("invalid UI texture byte length".into());
+            }
+            encode_ui_rgba(premul_rgba, &mut t.levels[0]);
+            t.write_base(q);
+        } else {
+            let image = Self::ui_image(d, width, height, premul_rgba)?;
+            self.replace_texture(d, q, handle, image)?;
+        }
+        self.invalidate_panorama(handle);
+        Ok(())
+    }
+
     pub(crate) fn update_texture(
         &mut self,
         q: &g::Queue,
@@ -325,28 +398,28 @@ impl Graph {
         if t.levels.len() != 1 || t.levels[0].dimensions() != src.dimensions() {
             return Err("texture update dimensions differ".into());
         }
-        q.write_texture(
-            t.texture.as_image_copy(),
-            &src,
-            g::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(src.width() * 4),
-                rows_per_image: Some(src.height()),
-            },
-            t.texture.size(),
-        );
         t.levels[0] = src;
+        t.write_base(q);
+        self.invalidate_panorama(id);
+        Ok(())
+    }
+    fn invalidate_panorama(&mut self, id: TextureHandle) {
         let env = self.environment.get_mut().unwrap();
         if env.key.as_ref().and_then(|k| k.first()).copied() == Some(id.0 as u32 + 1) {
             env.key = None;
         }
-        Ok(())
     }
     pub(crate) fn register_material(
         &mut self,
         d: &g::Device,
         desc: MaterialDesc,
     ) -> Result<MaterialHandle, String> {
+        let material = self.make_material(d, desc)?;
+        let id = MaterialHandle(self.materials.len());
+        self.materials.push(material);
+        Ok(id)
+    }
+    fn make_material(&mut self, d: &g::Device, desc: MaterialDesc) -> Result<Material, String> {
         let data = [
             desc.color,
             [
@@ -388,12 +461,10 @@ impl Graph {
             view(&env.brdf),
             env.sh.as_entire_binding(),
         ]);
-        let id = MaterialHandle(self.materials.len());
-        self.materials.push(Material {
+        Ok(Material {
             binding: bind(d, &self.layouts.material, &items),
             desc,
-        });
-        Ok(id)
+        })
     }
     pub(crate) fn register_mesh(
         &mut self,
@@ -428,6 +499,22 @@ impl Graph {
         q.write_buffer(&mesh.vb, (first * 44) as u64, bytemuck::cast_slice(verts));
         dst.copy_from_slice(verts);
         Ok(())
+    }
+}
+
+impl Texture {
+    fn write_base(&self, q: &g::Queue) {
+        let src = &self.levels[0];
+        q.write_texture(
+            self.texture.as_image_copy(),
+            src,
+            g::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(src.width() * 4),
+                rows_per_image: Some(src.height()),
+            },
+            self.texture.size(),
+        );
     }
 }
 

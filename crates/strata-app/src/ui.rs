@@ -29,44 +29,9 @@ pub fn premultiplied_rgba_bytes(surface: &impl SingleUiSurface) -> &[u8] {
 /// Encode premultiplied linear RGB as sRGB for an `Rgba8UnormSrgb` texture.
 /// Alpha stays linear. Sample the texture with premultiplied-alpha blending.
 pub fn write_wgpu_rgba_bytes(surface: &impl SingleUiSurface, upload: &mut Vec<u8>) {
-    use std::sync::OnceLock;
-    static TABLE: OnceLock<Box<[u8; 65536]>> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut table = Box::new([0; 65536]);
-        for alpha in 1..=255 {
-            for premul in 0..=alpha {
-                let linear = srgb_to_linear(premul as f32 / alpha as f32) * alpha as f32 / 255.0;
-                let encoded = if linear <= 0.003_130_8 {
-                    12.92 * linear
-                } else {
-                    1.055 * linear.powf(1.0 / 2.4) - 0.055
-                };
-                table[alpha * 256 + premul] = (encoded * 255.0).round() as u8;
-            }
-        }
-        table
-    });
     let source = surface.pixels();
-    upload.clear();
-    upload.reserve(source.len());
-    for sample in source.chunks_exact(4) {
-        let alpha = sample[3];
-        let row = usize::from(alpha) * 256;
-        upload.extend(
-            sample[..3]
-                .iter()
-                .map(|value| table[row + usize::from((*value).min(alpha))]),
-        );
-        upload.push(alpha);
-    }
-}
-
-fn srgb_to_linear(srgb: f32) -> f32 {
-    if srgb <= 0.04045 {
-        srgb / 12.92
-    } else {
-        ((srgb + 0.055) / 1.055).powf(2.4)
-    }
+    upload.resize(source.len(), 0);
+    strata_render::encode_ui_rgba(source, upload);
 }
 
 pub(crate) fn svg_options() -> usvg::Options<'static> {

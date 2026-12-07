@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use strata_render::{device::WindowSurface, FramePacket, WgpuRenderer};
+use strata_render::{FramePacket, WgpuRenderer};
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, MouseScrollDelta, WindowEvent},
@@ -257,6 +257,7 @@ pub trait DesktopAppCallbacks {
         alpha: f32,
         viewport: Viewport,
         renderer: &mut WgpuRenderer,
+        audio: &mut SpatialAudioEngine,
         ui: &mut VectorUiCompositor,
     );
 
@@ -289,7 +290,14 @@ impl<A: HostApp> DesktopAppCallbacks for LegacyApp<A> {
     fn on_fixed_step(&mut self, _: f32) {
         self.0.step();
     }
-    fn on_render(&mut self, _: f32, _: Viewport, _: &mut WgpuRenderer, _: &mut VectorUiCompositor) {
+    fn on_render(
+        &mut self,
+        _: f32,
+        _: Viewport,
+        _: &mut WgpuRenderer,
+        _: &mut SpatialAudioEngine,
+        _: &mut VectorUiCompositor,
+    ) {
     }
     fn frame(&self) -> FramePacket<'_> {
         self.0.frame()
@@ -300,7 +308,6 @@ struct DesktopHost<A> {
     app: A,
     title: String,
     window: Option<Arc<Window>>,
-    surface: Option<WindowSurface>,
     renderer: Option<WgpuRenderer>,
     audio: SpatialAudioEngine,
     ui: VectorUiCompositor,
@@ -467,23 +474,21 @@ impl<A: DesktopAppCallbacks> DesktopHost<A> {
 
     fn init(&mut self, window: Arc<Window>) -> Result<(), String> {
         let size = window.inner_size();
-        self.surface = Some(WindowSurface::open(
-            window.clone(),
-            size.width,
-            size.height,
-        )?);
+        let first_init = self.renderer.is_none();
+        let renderer = match self.renderer.as_mut() {
+            Some(renderer) => renderer,
+            None => self.renderer.insert(WgpuRenderer::open()?),
+        };
+        renderer.attach_surface(window.clone(), size.width, size.height)?;
         self.focused = window.has_focus();
         self.occluded = false;
         self.window = Some(window);
-        if matches!(self.mode, HostMode::Desktop) && self.renderer.is_none() {
-            let mut renderer = WgpuRenderer::open()?;
+        if matches!(self.mode, HostMode::Desktop) && first_init {
             self.audio = SpatialAudioEngine::open_default();
             if size.width > 0 && size.height > 0 {
                 self.ui.resize(size.width, size.height)?;
             }
-            self.app
-                .on_init(&mut renderer, &mut self.audio, &mut self.ui);
-            self.renderer = Some(renderer);
+            self.app.on_init(renderer, &mut self.audio, &mut self.ui);
         }
         self.reset_time();
         self.sync_controls();
@@ -492,8 +497,8 @@ impl<A: DesktopAppCallbacks> DesktopHost<A> {
     }
 
     fn resize(&mut self, width: u32, height: u32) {
-        if let Some(surface) = &mut self.surface {
-            surface.resize(width, height);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.resize(width, height);
         }
         self.reset_time();
         if let Some(window) = &self.window {
@@ -531,7 +536,8 @@ impl<A: DesktopAppCallbacks> DesktopHost<A> {
             }
         }
 
-        if let Some(renderer) = &mut self.renderer {
+        let renderer = self.renderer.as_mut().ok_or("renderer not initialized")?;
+        if matches!(self.mode, HostMode::Desktop) {
             let viewport = Viewport {
                 width_px: size.width,
                 height_px: size.height,
@@ -547,31 +553,24 @@ impl<A: DesktopAppCallbacks> DesktopHost<A> {
             } else {
                 0.0
             };
-            self.app.on_render(alpha, viewport, renderer, &mut self.ui);
+            self.app
+                .on_render(alpha, viewport, renderer, &mut self.audio, &mut self.ui);
         }
-        if let Some(surface) = &mut self.surface {
-            let mut frame = self.app.frame();
-            if frame.vertices.is_empty() {
-                // Keep the surface's vertex buffer valid for clear-only frames.
-                frame.vertices = &CLEAR_TRIANGLE;
-            }
-            match surface.present(&frame) {
-                Ok(()) => self.rebuild_attempted = false,
-                Err(error) if self.rebuild_attempted => return Err(error),
-                Err(_) => {
-                    self.rebuild_attempted = true;
-                    self.surface = None;
-                    self.surface = Some(WindowSurface::open(
-                        window.clone(),
-                        size.width,
-                        size.height,
-                    )?);
-                    if let Some(renderer) = &mut self.renderer {
-                        *renderer = WgpuRenderer::open()?;
-                        self.app.on_renderer_reset(renderer);
-                    }
-                    self.reset_time();
-                }
+        let mut frame = self.app.frame();
+        if frame.camera_desc.is_none() && frame.vertices.is_empty() {
+            frame.vertices = &CLEAR_TRIANGLE;
+        }
+        match renderer.present_frame_packet(&frame) {
+            Ok(()) => self.rebuild_attempted = false,
+            Err(error) if self.rebuild_attempted => return Err(error),
+            Err(_) => {
+                self.rebuild_attempted = true;
+                renderer.detach_surface();
+                let mut replacement = WgpuRenderer::open()?;
+                replacement.attach_surface(window.clone(), size.width, size.height)?;
+                self.app.on_renderer_reset(&mut replacement);
+                *renderer = replacement;
+                self.reset_time();
             }
         }
         self.sync_controls();
@@ -599,7 +598,9 @@ impl<A: DesktopAppCallbacks> ApplicationHandler for DesktopHost<A> {
         self.release_pointer();
         self.reset_inputs();
         self.reset_time();
-        self.surface = None;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.detach_surface();
+        }
         self.window = None;
         self.focused = false;
     }
@@ -706,7 +707,6 @@ fn run_native(
         app,
         title: config.title,
         window: None,
-        surface: None,
         renderer: None,
         audio: SpatialAudioEngine::default(),
         ui: VectorUiCompositor::default(),

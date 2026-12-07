@@ -3,6 +3,8 @@ pub mod effects;
 pub mod geometry;
 mod graph;
 mod ibl;
+mod ui_texture;
+pub use ui_texture::encode_ui_rgba;
 pub mod shading;
 pub use device::{GpuRecoveryState, RenderTelemetry, WgpuRenderer};
 pub use effects::*;

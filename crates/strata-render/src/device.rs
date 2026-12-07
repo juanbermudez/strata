@@ -152,6 +152,36 @@ impl WgpuRenderer {
         self.graph
             .register_texture(&self.device, &self.queue, image, srgb)
     }
+    /// Upload tightly packed RGBA8 with premultiplied sRGB channels, as produced by tiny-skia.
+    pub fn upload_ui_rgba_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        premul_rgba: &[u8],
+    ) -> Result<TextureHandle, String> {
+        let image = Graph::ui_image(&self.device, width, height, premul_rgba)?;
+        self.register_texture(image, true)
+    }
+
+    /// Refresh a single-level sRGB texture from rasterizer bytes. Same-size updates
+    /// reuse the texture and its CPU recovery copy. A resize preserves the handle.
+    pub fn update_rgba_texture(
+        &mut self,
+        handle: TextureHandle,
+        width: u32,
+        height: u32,
+        premul_rgba: &[u8],
+    ) -> Result<(), String> {
+        self.graph.update_ui_texture(
+            &self.device,
+            &self.queue,
+            handle,
+            width,
+            height,
+            premul_rgba,
+        )
+    }
+
     pub fn register_atlas(
         &mut self,
         atlas: geometry::HeroAtlas,
@@ -378,6 +408,10 @@ impl WgpuRenderer {
         ));
         Ok(())
     }
+    pub fn detach_surface(&mut self) {
+        self.surface = None;
+    }
+
     pub fn resize(&mut self, w: u32, h: u32) {
         if let Some(s) = &mut self.surface {
             s.visible = w > 0 && h > 0;
@@ -389,6 +423,11 @@ impl WgpuRenderer {
         }
     }
     pub fn present_frame(&mut self, f: &FramePacket) -> Result<(), String> {
+        self.present_frame_packet(f)
+    }
+
+    /// Present the same composed frame graph used by offscreen readback.
+    pub fn present_frame_packet(&mut self, f: &FramePacket) -> Result<(), String> {
         self.recover()?;
         let start = Instant::now();
         let s = self.surface.as_ref().ok_or("surface not attached")?;

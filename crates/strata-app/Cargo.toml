@@ -13,3 +13,6 @@ rodio.workspace = true
 resvg.workspace = true
 usvg.workspace = true
 tiny-skia.workspace = true
+
+[dev-dependencies]
+glam.workspace = true
