@@ -463,7 +463,10 @@ impl Graph {
                 }
             }
         }
-        let post_bind = |source: &g::TextureView, aux: &g::TextureView, bloom: &g::TextureView| {
+        let post_bind = |source: &g::TextureView,
+                         aux: &g::TextureView,
+                         bloom: &g::TextureView,
+                         glare: &g::TextureView| {
             bind(
                 d,
                 &self.layouts.post,
@@ -472,6 +475,7 @@ impl Graph {
                     view(aux),
                     view(bloom),
                     g::BindingResource::Sampler(&self.clamp),
+                    view(glare),
                 ],
             )
         };
@@ -499,12 +503,21 @@ impl Graph {
                     &self.p.down
                 },
                 &dest,
-                post_bind(&prev, &targets.main.aux, dummy),
+                post_bind(&prev, &targets.main.aux, dummy, dummy),
                 &mut counts,
             );
             prev = dest;
         }
         let pyramid = targets.bloom.create_view(&Default::default());
+        // All glare taps read the half-resolution bloom pyramid. Filter at its
+        // native size before the full-resolution lens and optics pass.
+        draw_screen(
+            e,
+            &self.p.glare,
+            &targets.glare,
+            post_bind(dummy, dummy, &pyramid, dummy),
+            &mut counts,
+        );
         draw_screen(
             e,
             &self.p.post,
@@ -513,7 +526,12 @@ impl Graph {
             } else {
                 out
             },
-            post_bind(&targets.main.hdr, &targets.main.aux, &pyramid),
+            post_bind(
+                &targets.main.hdr,
+                &targets.main.aux,
+                &pyramid,
+                &targets.glare,
+            ),
             &mut counts,
         );
         if let Some(cabin) = &f.cockpit {
@@ -521,7 +539,7 @@ impl Graph {
                 e,
                 &self.p.copy,
                 out,
-                post_bind(&targets.exterior, dummy, dummy),
+                post_bind(&targets.exterior, dummy, dummy, dummy),
                 &mut counts,
             );
             let mut cabin_frame = Uniform::new(f, cabin.camera, size, shadow, 2.);

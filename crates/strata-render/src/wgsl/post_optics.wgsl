@@ -2,6 +2,7 @@
 @group(3) @binding(1) var thermal: texture_2d<f32>;
 @group(3) @binding(2) var bloom: texture_2d<f32>;
 @group(3) @binding(3) var linear: sampler;
+@group(3) @binding(4) var filtered_glare: texture_2d<f32>;
 fn sample_src(uv: vec2f) -> vec3f {
     return textureSampleLevel(source, linear, uv, 0.0).rgb;
 }
@@ -104,13 +105,8 @@ fn filtered(uv: vec2f) -> vec3f {
     return sample_src(uv+normal*max(edge, 0.75*fraction*fraction));
 }
 
-@fragment fn post(i: Screen) -> @location(0) vec4f {
+@fragment fn glare_filter(i: Screen) -> @location(0) vec4f {
     let uv = i.uv;
-    let r = uv-0.5;
-    let ca = r*dot(r, r)*f.lens.w;
-    var c = filtered(uv);
-    c+=vec3f(sample_src(uv+ca).r-sample_src(uv).r, 0, sample_src(uv-ca).b-sample_src(uv).b);
-    c = max(c, vec3f(0));
     var glow = vec3f(0);
     for (var j = 0;j<4;j++) {
         let b = textureSampleLevel(bloom, linear, uv, f32(j)).rgb;
@@ -121,7 +117,17 @@ fn filtered(uv: vec2f) -> vec3f {
         let off = vec2f(f32(j*j)*2./f.viewport.x, 0);
         streak+=max(vec3f(0), (textureSampleLevel(bloom, linear, uv+off, 2.0).rgb+textureSampleLevel(bloom, linear, uv-off, 2.0).rgb)*0.5-0.65)/6.;
     }
-    c = (c+glow*f.lens.y+streak*f.lens.z)*f.optics.y;
+    return vec4f(glow*f.lens.y+streak*f.lens.z, 1.);
+}
+
+@fragment fn post(i: Screen) -> @location(0) vec4f {
+    let uv = i.uv;
+    let r = uv-0.5;
+    let ca = r*dot(r, r)*f.lens.w;
+    var c = filtered(uv);
+    c+=vec3f(sample_src(uv+ca).r-sample_src(uv).r, 0, sample_src(uv-ca).b-sample_src(uv).b);
+    c = max(c, vec3f(0));
+    c = (c+textureSampleLevel(filtered_glare, linear, uv, 0.).rgb)*f.optics.y;
     let avg = luma(textureSampleLevel(bloom, linear, uv, 3.0).rgb);
     let gain = f.optics.z/clamp(0.12+avg, 0.18, 1.8);
     if f.optics.x<0.5 {

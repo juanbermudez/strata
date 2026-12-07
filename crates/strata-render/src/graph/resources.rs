@@ -59,7 +59,7 @@ impl Layouts {
                     sampled(g::TextureViewDimension::D3, false),
                 ],
             ),
-            post: layout(d, &[tex, tex, tex, samp]),
+            post: layout(d, &[tex, tex, tex, samp, tex]),
             empty: layout(d, &[]),
         }
     }
@@ -216,6 +216,7 @@ pub(super) struct Targets {
     pub mirror: Layer,
     pub near: g::TextureView,
     pub bloom: g::Texture,
+    pub glare: g::TextureView,
     pub exterior: g::TextureView,
     pub shadow: g::TextureView,
 }
@@ -231,6 +232,7 @@ impl Targets {
             main: Layer::new(d, size, samples),
             mirror: Layer::new(d, half, 1),
             near: view("near field depth", size, DEPTH),
+            glare: view("filtered glare", half, HDR),
             bloom: image_target(d, "bloom pyramid", half, HDR, 1, levels, 1),
             exterior: view("frozen exterior", size, FORMAT),
             shadow: view("sun shadow", [2048, 2048], DEPTH),
