@@ -183,15 +183,21 @@ impl Layer {
     pub fn colors(
         &self,
         load: g::LoadOp<g::Color>,
+        final_pass: bool,
     ) -> [Option<g::RenderPassColorAttachment<'_>>; 2] {
         std::array::from_fn(|j| {
             let resolved = [&self.hdr, &self.aux][j];
             Some(g::RenderPassColorAttachment {
                 view: self.msaa.as_ref().map_or(resolved, |m| &m[j]),
-                resolve_target: self.msaa.as_ref().map(|_| resolved),
+                resolve_target: self.msaa.as_ref().filter(|_| final_pass).map(|_| resolved),
                 ops: g::Operations {
                     load,
-                    store: g::StoreOp::Store,
+                    // Only the final resolved images are sampled after this pass.
+                    store: if self.msaa.is_some() && final_pass {
+                        g::StoreOp::Discard
+                    } else {
+                        g::StoreOp::Store
+                    },
                 },
             })
         })

@@ -380,7 +380,7 @@ impl Graph {
                 let mut p = begin(
                     e,
                     "opaque HDR",
-                    &layer.colors(CLEAR),
+                    &layer.colors(CLEAR, fx.is_empty()),
                     Some((&layer.depth, g::LoadOp::Clear(1.))),
                 );
                 p.set_pipeline(&pipes.sky);
@@ -426,7 +426,7 @@ impl Graph {
             let mut p = begin(
                 e,
                 "transmissive and emissive volumes",
-                &layer.colors(g::LoadOp::Load),
+                &layer.colors(g::LoadOp::Load, true),
                 Some((&layer.depth, g::LoadOp::Load)),
             );
             self.bind_world(
