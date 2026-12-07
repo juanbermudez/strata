@@ -1,0 +1,140 @@
+fn visibility(w: vec3f, nl: f32) -> f32 {
+    if f.misc.x==2. {
+        return 1.;
+    }
+    let q = f.shadow*vec4f(w, 1);
+    let p = q.xyz/q.w;
+    let uv = p.xy*vec2f(0.5, -0.5)+0.5;
+    if (any(uv<vec2f(0))||any(uv>vec2f(1))||p.z>1.||p.z<0.) {
+        return 1.;
+    }
+    var v = 0.;
+    for (var j = 0;j<9;j++) {
+        let a = f32(j)*2.399963;
+        let o = vec2f(cos(a), sin(a))*sqrt((f32(j)+0.5)/9.)*1.8/2048.;
+        v+=textureSampleCompareLevel(shadow_map, pcf, uv+o, p.z-max(0.00013, 0.00065*(1.-nl)));
+    }
+    return v/9.;
+}
+
+fn direct(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metal: f32, r: f32) -> vec3f {
+    let h = normalize(v+l);
+    let nl = max(dot(n, l), 0.);
+    let nv = max(dot(n, v), 0.001);
+    let nh = max(dot(n, h), 0.);
+    let a2 = pow(r, 4.);
+    let d = a2/(3.14159*pow(nh*nh*(a2-1.)+1., 2.));
+    let k = pow(r+1., 2.)/8.;
+    let g = 0.25/((nl*(1.-k)+k)*(nv*(1.-k)+k));
+    let f0 = mix(vec3f(0.04), base, metal);
+    let fres = f0+(1.-f0)*pow(1.-max(dot(h, v), 0.), 5.);
+    return ((1.-fres)*(1.-metal)*base/3.14159+d*g*fres)*nl;
+}
+
+fn irradiance(n: vec3f) -> vec3f {
+    return max(vec3f(0), sh[0].rgb*0.282095+0.488603*(sh[1].rgb*n.y+sh[2].rgb*n.z+sh[3].rgb*n.x)+1.092548*(sh[4].rgb*n.x*n.y+sh[5].rgb*n.y*n.z+sh[7].rgb*n.x*n.z)+sh[6].rgb*0.315392*(3.*n.z*n.z-1.)+sh[8].rgb*0.546274*(n.x*n.x-n.y*n.y));
+}
+
+fn shade(i: Vary, ground: bool) -> Output {
+    if f.misc.x==1. && i.world.y<f.horizon.w {
+        discard;
+    }
+    let p = poses[i.index];
+    let space = select(i.local, i.world, ground);
+    let uv = i.uv;
+    let ns = normalize(i.n);
+    let t = normalize(i.t.xyz);
+    let bt = cross(ns, t)*i.t.w;
+    var tex = textureSample(albedo, surf_sampler, uv);
+    var nt = textureSample(normals, surf_sampler, uv).xyz*2.-1.;
+    var n = normalize(ns*nt.z+(t*nt.x+bt*nt.y)*mat.maps.x);
+    if mat.factors.w>0.||ground {
+        let coord = space*max(mat.factors.w, 0.3);
+        let ln = normalize(select(i.local_n, i.n, ground));
+        let weights = pow(abs(ln), vec3f(4));
+        let w = weights/max(dot(weights, vec3f(1)), 0.0001);
+        let a = coord.zy*vec2f(sign(ln.x), 1);
+        let b = coord.xz*vec2f(sign(ln.y), 1);
+        let c = coord.xy*vec2f(sign(ln.z), 1);
+        tex = textureSample(albedo, surf_sampler, a)*w.x+textureSample(albedo, surf_sampler, b)*w.y+textureSample(albedo, surf_sampler, c)*w.z;
+        let nx = textureSample(normals, surf_sampler, a).xy*2.-1.;
+        let ny = textureSample(normals, surf_sampler, b).xy*2.-1.;
+        let nz = textureSample(normals, surf_sampler, c).xy*2.-1.;
+        let perturb = w.x*vec3f(0, nx.y, nx.x*sign(ln.x))+w.y*vec3f(ny.x*sign(ln.y), 0, ny.y)+w.z*vec3f(nz.x*sign(ln.z), nz.y, 0);
+        let local = normalize(ln+(perturb-ln*dot(perturb, ln))*mat.maps.x);
+        let m = transpose(mat3x3f(p.r0.xyz, p.r1.xyz, p.r2.xyz));
+        let adj = mat3x3f(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
+        n = select(normalize(adj*local)*sign(determinant(m)), local, ground);
+    }
+    if mat.atlas.z>0. && abs(i.local_n.x)>0.6 {
+        let a = textureSample(albedo, surf_sampler, mat.atlas.xy+clamp(i.local.zy*0.5+0.5, vec2f(0), vec2f(1))*mat.atlas.zw);
+        tex = vec4f(mix(tex.rgb, a.rgb, a.a), tex.a);
+    }
+    var base = tex.rgb*mat.color.rgb;
+    let mra = textureSample(mr, surf_sampler, uv);
+    let metal = mat.factors.y*select(mra.b, mra.r, mat.maps.z>0.5);
+    var rough = clamp(mat.factors.x*mra.g, 0.045, 1.);
+    var wet = 0.;
+    if ground {
+        let fine_uv = i.world.xz*max(mat.factors.w, 0.3)*4.7;
+        let fine_color = textureSample(albedo, surf_sampler, fine_uv).rgb*mat.color.rgb;
+        base = mix(base, fine_color, 0.27);
+        let detail = textureSample(normals, surf_sampler, fine_uv).xy*2.-1.;
+        n = normalize(n+vec3f(detail.x, 0, detail.y)*mat.maps.x*0.24);
+        let grain = noise(i.world*19.);
+        let broad = fbm(i.world*0.33);
+        wet = smoothstep(0.3, 0.66, broad)*f.weather.w;
+        let cracks = smoothstep(0.015, 0.085, abs(broad-0.52));
+        base*=mix(0.36, 1.0, cracks)*(0.6+0.4*grain)*i.ao;
+        rough = mix(0.62, 0.10, wet);
+    }
+    let v = normalize(f.eye.xyz-i.world);
+    let nv = max(dot(n, v), 0.001);
+    let l = f.sun_dir.xyz;
+    var color = direct(n, v, l, base, metal, rough)*f.sun.rgb*visibility(i.world, max(dot(n, l), 0.));
+    for (var j = 0u;j<arrayLength(&lights);j++) {
+        let light = lights[j];
+        let d = light.pr.xyz-i.world;
+        let len = length(d);
+        if len<light.pr.w && len>0.0001 {
+            let dir = d/len;
+            let spot = select(1., smoothstep(light.dc.w, min(1., light.dc.w+0.08), dot(-dir, light.dc.xyz)), dot(light.dc.xyz, light.dc.xyz)>0.);
+            color+=direct(n, v, dir, base, metal, rough)*light.ci.rgb*light.ci.w*pow(1.-pow(len/light.pr.w, 4.), 2.)/(1.+len*len)*spot;
+        }
+    }
+    let ao = i.ao*mix(1., select(textureSample(occlusion, surf_sampler, uv).r, mra.b, mat.maps.z>0.5), mat.maps.y);
+    let spec = textureSampleLevel(env, clamp_sampler, reflect(-v, n), rough*5.).rgb;
+    let brdf = textureSampleLevel(lut, clamp_sampler, vec2f(nv, rough), 0.0).rg;
+    color+=ao*(base*(1.-metal)*irradiance(n)/3.14159+spec*(mix(vec3f(0.04), base, metal)*brdf.x+brdf.y));
+    if ground {
+        let ripple = vec2f(sin(i.world.z*33.+f.eye.w), cos(i.world.x*41.-f.eye.w))*0.0015*f.weather.w;
+        color = mix(color, textureSampleLevel(planar, clamp_sampler, i.pos.xy/f.viewport.xy+ripple+n.xz*0.025, 0.0).rgb, wet*(0.14+0.78*pow(1.-nv, 3.)));
+    }
+    color+=mat.emission.rgb*textureSample(emissive, surf_sampler, uv).rgb;
+    var heat = max(mat.factors.z, p.m0.z);
+    for (var j = 0u;j<arrayLength(&scars);j++) {
+        let s = scars[j];
+        if s.pr.w>0. && s.owner==u32(p.m1.z) && s.part==u32(p.m0.x) {
+            let d = length(i.local-s.pr.xyz)/s.pr.w;
+            let face = smoothstep(0., 0.6, dot(normalize(i.local_n), s.n.xyz));
+            let pit = (1.-smoothstep(0.65, 1., d))*face;
+            let ember = pit*s.heat*exp(-s.age*0.12)*(0.4+0.6*noise(i.local*38.));
+            color = mix(color, color*0.07, pit)+vec3f(7., 0.85, 0.045)*ember;
+            heat = max(heat, ember);
+        }
+    }
+    if p.m1.y>3.5 {
+        let crack = 1.-smoothstep(0.012, 0.055, abs(fbm(space*9.)-0.51));
+        color = color*0.18+vec3f(4, 0.43, 0.02)*crack;
+        heat = max(heat, crack);
+    }
+    let z = distance_z(i.world);
+    let height = max(i.world.y-f.horizon.w, 0.);
+    let density = select(f.weather.y, 0., f.misc.x==2.)*(exp(-height*0.27)+0.25*exp(-height*0.034));
+    color = mix(f.horizon.rgb, color, exp(-max(z, 0.)*density));
+    return output(color, heat, z, 1.);
+}
+
+@fragment fn pbr(i: Vary) -> Output {
+    return shade(i, false);
+}
