@@ -109,7 +109,7 @@ fn soft_bloom_threshold(c: vec3f) -> vec3f {
 // `source` = previous 1x1 exposure state, `bloom` = downsample bloom pyramid (.a = log2 luminance).
 @fragment fn adapt_exposure(i: Screen) -> @location(0) vec4f {
     let speed = f.stage3.y;
-    if speed <= 0.0001 || f.optics.x >= 0.5 {
+    if speed <= 0.0001 || f.optics.x >= 1.5 {
         return vec4f(1.0, -2.47, 0.0, 1.0);
     }
     let last_mip = max(f.stage3b.z - 1.0, 0.0);
@@ -138,14 +138,55 @@ fn soft_bloom_threshold(c: vec3f) -> vec3f {
     return vec4f(adapted, avg_log, 1.0, 1.0);
 }
 
+fn display_linear(c: vec3f) -> vec3f {
+    return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
+}
+
 fn iron(h: f32) -> vec3f {
-    var c = mix(vec3f(4, 2, 18), vec3f(20, 8, 58), smoothstep(0., 0.16, h));
-    c = mix(c, vec3f(76, 14, 108), smoothstep(0.16, 0.38, h));
-    c = mix(c, vec3f(181, 38, 88), smoothstep(0.38, 0.62, h));
-    c = mix(c, vec3f(239, 104, 20), smoothstep(0.62, 0.76, h));
-    c = mix(c, vec3f(255, 214, 54), smoothstep(0.76, 0.89, h));
-    c = mix(c, vec3f(255, 254, 242), smoothstep(0.89, 0.98, h))/255.;
-    return select(pow((c+0.055)/1.055, vec3f(2.4)), c/12.92, c<=vec3f(0.04045));
+    let stops = array<f32, 7>(0.0, 0.18, 0.36, 0.54, 0.70, 0.86, 1.0);
+    let colors = array<vec3f, 7>(
+        vec3f(2, 2, 10), vec3f(38, 13, 76), vec3f(118, 23, 135), vec3f(191, 32, 62),
+        vec3f(234, 97, 18), vec3f(255, 204, 43), vec3f(255, 255, 239)
+    );
+    var j = 0u;
+    while j < 5u && h > stops[j + 1u] { j++; }
+    let t = (h - stops[j]) / (stops[j + 1u] - stops[j]);
+    return mix(colors[j], colors[j + 1u], t) / 255.0;
+}
+
+fn thermal_view(i: Screen, last_mip: f32) -> vec3f {
+    let radiance = vec4f(
+        textureSampleLevel(bloom, linear, vec2f(0.25, 0.25), last_mip).a,
+        textureSampleLevel(bloom, linear, vec2f(0.75, 0.25), last_mip).a,
+        textureSampleLevel(bloom, linear, vec2f(0.25, 0.75), last_mip).a,
+        textureSampleLevel(bloom, linear, vec2f(0.75, 0.75), last_mip).a
+    );
+    let mean = dot(radiance, vec4f(0.25));
+    let deviation = radiance - mean;
+    let sigma = sqrt(dot(deviation, deviation) * 0.25);
+    let black = clamp(0.50 * mean - 0.20 * sigma, 0.020, 0.075);
+    let span = clamp(0.27 + mean * 0.5 + sigma * 2.5, 0.30, 1.1);
+    let px = 1.0 / vec2f(textureDimensions(thermal));
+    let dx = vec2f(px.x, 0.);
+    let dy = vec2f(0., px.y);
+    let raw = textureSampleLevel(thermal, linear, i.uv, 0.0).r;
+    let neighbors = textureSampleLevel(thermal, linear, i.uv - dx, 0.0).r
+                  + textureSampleLevel(thermal, linear, i.uv + dx, 0.0).r
+                  + textureSampleLevel(thermal, linear, i.uv - dy, 0.0).r
+                  + textureSampleLevel(thermal, linear, i.uv + dy, 0.0).r;
+    let sharpened = raw + 0.12 * (raw - 0.25 * neighbors);
+    let sensor = (ign(i.pos.xy + floor(f.eye.w * 60.0) * 0.7549) - 0.5) * 0.014;
+    let column = (ign(vec2f(floor(i.pos.x), 3.0)) - 0.5) * 0.006;
+    let h = clamp((sharpened - black) * f.optics.z / span + sensor + column, 0.0, 1.0);
+    var phosphor = vec3f(pow(h, 1.15)) * mix(vec3f(1.0), vec3f(0.95, 0.98, 1.0), h);
+    if f.optics.x > 2.5 {
+        phosphor = iron(h);
+    }
+    var c = display_linear(phosphor);
+    if f.optics.w > 0.0 {
+        c *= 1.0 - 0.85 * (1.0 - smoothstep(0.0, 0.035, abs(i.uv.y - f.optics.w)));
+    }
+    return c;
 }
 
 // Quality edge search with subpixel blending. Estimate contrast in perceptual luminance.
@@ -236,6 +277,11 @@ fn filtered(uv: vec2f) -> vec3f {
         return vec4f(clamp(sample_src(uv), vec3f(0.0), vec3f(1.0)), 1.0);
     }
     let r = uv - 0.5;
+    let vignette = 1.0 - f.lens.x * smoothstep(0.25, 0.72, length(r));
+    let last_mip = max(f.stage3b.z - 1.0, 0.0);
+    if f.optics.x >= 1.5 {
+        return vec4f(thermal_view(i, last_mip) * vignette, 1.0);
+    }
     let ca = r * dot(r, r) * f.lens.w;
     var c = filtered(uv);
     c += vec3f(sample_src(uv + ca).r - sample_src(uv).r, 0.0, sample_src(uv - ca).b - sample_src(uv).b);
@@ -244,33 +290,22 @@ fn filtered(uv: vec2f) -> vec3f {
     let adapted_exp = select(1.0, clamp(textureSampleLevel(exposure_tex, linear, vec2f(0.5), 0.0).r, 0.25, 4.0), f.stage3.y > 0.0001);
     c = (c + textureSampleLevel(filtered_glare, linear, uv, 0.0).rgb) * f.optics.y * adapted_exp;
 
-    let last_mip = max(f.stage3b.z - 1.0, 0.0);
-    let avg = luma(textureSampleLevel(bloom, linear, uv, last_mip).rgb);
-    let gain = f.optics.z / clamp(0.12 + avg, 0.18, 1.8);
     if f.optics.x < 0.5 {
-        c = tonemap_filmic(c);
-    } else if f.optics.x < 1.5 {
-        let d = length(vec2f(min(abs(uv.x - 0.31), abs(uv.x - 0.69)) * 1.6, r.y));
-        c = vec3f(0.16, 0.93, 0.27) * (1.0 - exp(-luma(c) * gain * 3.0)) * (1.0 - smoothstep(0.39, 0.57, d)) * (0.96 + 0.06 * noise(vec3f(i.pos.xy, f.eye.w)));
-    } else {
-        // Estimate the operating range using only radiometric samples.
-        var mean = 0.0;
-        var square = 0.0;
-        for (var j = 0u; j < 16u; j++) {
-            let meter = (vec2f(f32(j % 4u), f32(j / 4u)) + 0.5) * 0.25;
-            let heat = textureSampleLevel(bloom, linear, meter, last_mip).a;
-            mean += heat / 16.0;
-            square += heat * heat / 16.0;
-        }
-        let span = clamp(0.55 + 2.8 * sqrt(max(0.0, square - mean * mean)), 0.55, 1.35);
-        let black = clamp(mean * 0.13, 0.01, 0.08);
-        let h = clamp((textureSampleLevel(thermal, linear, uv, 0.0).r - black) * f.optics.z / span, 0.0, 1.0);
-        c = select(vec3f(h * h), iron(h), f.optics.x > 2.5);
-        if f.optics.w > 0.0 {
-            c *= 1.0 - 0.85 * (1.0 - smoothstep(0.0, 0.035, abs(uv.y - f.optics.w)));
-        }
+        return vec4f(tonemap_filmic(c) * vignette, 1.0);
     }
-    return vec4f(c * (1.0 - f.lens.x * smoothstep(0.25, 0.72, length(r))), 1.0);
+
+    let log_luma = textureSampleLevel(bloom, linear, uv, last_mip).a;
+    let gain = f.optics.z * clamp(inverseSqrt(exp2(log_luma) * adapted_exp + 0.018), 0.55, 6.0);
+    let x = max(0.0, luma(c) * gain * 2.2);
+    let y = x / (1.0 + 0.85 * x);
+    let grain = ign(i.pos.xy + floor(f.eye.w * 60.0) * 0.7549) - 0.5;
+    let signal = clamp(0.85 * y + grain * mix(0.032, 0.003, min(y, 1.0)), 0.0, 1.0);
+    let shadow = vec3f(0.02, 0.14, 0.05) * smoothstep(0.0, 0.15, signal);
+    let green = mix(shadow, vec3f(0.18, 0.82, 0.34), smoothstep(0.035, 0.66, signal));
+    let mint = mix(green, vec3f(0.76, 0.99, 0.82), smoothstep(0.62, 1.0, signal));
+    let scan = 0.995 + 0.005 * cos(i.pos.y * 3.14159);
+    let edge = 1.0 - 0.22 * smoothstep(0.28, 0.73, length(r * vec2f(0.94, 1.0)));
+    return vec4f(display_linear(mint) * scan * edge * vignette, 1.0);
 }
 
 @fragment fn copy_color(i: Screen) -> @location(0) vec4f {

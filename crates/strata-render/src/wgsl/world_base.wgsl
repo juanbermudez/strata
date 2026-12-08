@@ -276,6 +276,26 @@ fn direct(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metal: f32, r: f32) -> vec3
     return ((1.-fres)*(1.-metal)*base/3.14159+d*g*fres)*nl;
 }
 
+fn local_lighting(world: vec3f, n: vec3f, v: vec3f, base: vec3f, metal: f32, rough: f32) -> vec3f {
+    var color = vec3f(0.0);
+    for (var j = 0u;j<arrayLength(&lights);j++) {
+        let light = lights[j];
+        let d = light.pr.xyz-world;
+        let len = length(d);
+        if len<light.pr.w && len>0.0001 {
+            let dir = d/len;
+            let spot = select(1., smoothstep(light.dc.w, min(1., light.dc.w+0.08), dot(-dir, light.dc.xyz)), dot(light.dc.xyz, light.dc.xyz)>0.);
+            color+=direct(n, v, dir, base, metal, rough)*light.ci.rgb*light.ci.w*pow(1.-pow(len/light.pr.w, 4.), 2.)/(1.+len*len)*spot;
+        }
+    }
+    return color;
+}
+
+fn thermal_emissivity(n: vec3f, v: vec3f, rough: f32, metal: f32, ao: f32) -> f32 {
+    let contour = 0.72 + 0.22 * pow(max(dot(n, v), 0.0), 0.7) + 0.08 * clamp(n.y, -0.5, 1.0);
+    return contour * mix(0.74, 1.10, rough) * mix(1.0, 0.77, metal) * mix(0.70, 1.0, ao);
+}
+
 fn irradiance(n: vec3f) -> vec3f {
     return max(vec3f(0), sh[0].rgb*0.282095+0.488603*(sh[1].rgb*n.y+sh[2].rgb*n.z+sh[3].rgb*n.x)+1.092548*(sh[4].rgb*n.x*n.y+sh[5].rgb*n.y*n.z+sh[7].rgb*n.x*n.z)+sh[6].rgb*0.315392*(3.*n.z*n.z-1.)+sh[8].rgb*0.546274*(n.x*n.x-n.y*n.y));
 }

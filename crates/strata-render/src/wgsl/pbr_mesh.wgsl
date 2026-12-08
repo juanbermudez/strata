@@ -1,3 +1,45 @@
+fn water_surface(i: Vary) -> Output {
+    let to_eye = f.eye.xyz - i.world;
+    let dist = length(to_eye);
+    let v = to_eye / max(dist, 0.0001);
+    let z = distance_z(i.world);
+    let n = water_wave_normal(i.world.xz, f.eye.w, dist, mat.water.x, mat.water.y);
+    let fresnel = 0.0204 + 0.9796 * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 5.0);
+    // An absent depth channel (constant zero UV) represents open water.
+    let depth = select(1.0, clamp(i.uv.y, 0.0, 1.0), i.uv.y > 0.0 || fwidth(i.uv.y) > 0.0);
+    let trans = exp(-vec3f(2.2, 1.2, 0.75) * max(mat.water.z, 0.0) * depth * 18.0);
+    let body = mix(vec3f(0.009, 0.026, 0.052), vec3f(0.10, 0.19, 0.17), trans) * mat.color.rgb * 2.0;
+    if f.extra.y > 0.5 {
+        return output(body, 0.0, z, 1.0);
+    }
+
+    let rough = mix(0.055, 0.12, smoothstep(14.0, 260.0, dist));
+    let reflection_dir = reflect(-v, n);
+    var reflection = textureSampleLevel(env, clamp_sampler, reflection_dir, rough * 5.0).rgb;
+    if f.extra.x > 0.5 && f.misc.x == 0.0 {
+        let uv = i.pos.xy / f.viewport.xy + n.xz * 0.027;
+        let border = min(uv, 1.0 - uv);
+        let valid = smoothstep(0.0, 0.02, min(border.x, border.y))
+                  * (1.0 - smoothstep(0.08, 0.5, abs(i.world.y - f.horizon.w)));
+        reflection = mix(reflection, textureSampleLevel(planar, clamp_sampler, uv, 0.0).rgb, valid);
+    }
+    let sun = f.sun_dir.xyz;
+    let shadow = visibility(i.world, vec3f(0., 1., 0.), max(sun.y, 0.), z, i.pos.xy);
+    // A pure specular GGX lobe with the air/water normal-incidence reflectance.
+    let f0 = vec3f(0.0204);
+    let direct_glint = direct(n, v, sun, f0, 1.0, rough) * f.sun.rgb * shadow
+                     + local_lighting(i.world, n, v, f0, 1.0, rough);
+    let wash = 0.5 + 0.5 * sin(depth * 93.0 - f.eye.w * 1.7 + n.x * 3.0);
+    let foam = (1.0 - smoothstep(0.012, 0.080, depth)) * smoothstep(0.5, 0.95, wash);
+    let illumination = irradiance(n) / 3.14159 + f.sun.rgb * max(dot(n, sun), 0.0) * shadow;
+    var color = mix(mix(body, vec3f(0.52, 0.60, 0.59), foam * 0.58) * illumination, reflection, fresnel)
+              + direct_glint * max(mat.water.w, 0.0);
+    let mist = (1.0 - exp(-dist * 0.00065)) * (1.0 - smoothstep(0.01, 0.15, abs(v.y)));
+    color = mix(color, f.horizon.rgb, mist * 0.72);
+    let heat = mix(0.105 - 0.015 * depth + 0.009 * n.x, 0.05, fresnel);
+    return output_ssr(apply_atmosphere_fog(i.world, color, z), heat, z, clamp(fresnel * 0.95, 0., 1.), 1.);
+}
+
 fn shade(i: Vary, ground: bool) -> Output {
     if f.misc.x==1. && i.world.y<f.horizon.w {
         discard;
@@ -12,6 +54,9 @@ fn shade(i: Vary, ground: bool) -> Output {
     var tex = textureSample(albedo, surf_sampler, uv);
     if !ground && mat.maps.w > 0.0 && tex.a < mat.maps.w {
         discard;
+    }
+    if mat.emission.w > 0.5 {
+        return water_surface(i);
     }
     let nt_raw = textureSample(normals, surf_sampler, uv).xyz*2.-1.;
     var nt_ts = normalize(vec3f(nt_raw.xy*mat.maps.x, max(nt_raw.z, 0.001)));
@@ -44,7 +89,7 @@ fn shade(i: Vary, ground: bool) -> Output {
     }
     var base = tex.rgb*mat.color.rgb;
     let mra = textureSample(mr, surf_sampler, surf_uv);
-    let metal = mat.factors.y*select(mra.b, mra.r, mat.maps.z>0.5);
+    var metal = mat.factors.y*select(mra.b, mra.r, mat.maps.z>0.5);
     var rough = clamp(mat.factors.x*mra.g, 0.045, 1.);
 
     // Micro-Detail Normal & Roughness Layering (Reoriented Normal Mapping — RNM).
@@ -88,6 +133,47 @@ fn shade(i: Vary, ground: bool) -> Output {
         rough = mix(0.62, 0.10, wet);
     }
 
+    var ao = i.ao*mix(1., select(textureSample(occlusion, surf_sampler, surf_uv).r, mra.b, mat.maps.z>0.5), mat.maps.y);
+
+    var scar_glow = 0.0;
+    var scar_heat = 0.0;
+    for (var j = 0u; j < arrayLength(&scars); j++) {
+        let s = scars[j];
+        if s.pr.w <= 0.0 || s.owner != u32(p.m1.z) || s.part != u32(p.m0.x) {
+            continue;
+        }
+        let delta = (i.local - s.pr.xyz) / s.pr.w;
+        let d = length(delta);
+        if d >= 1.5 || dot(s.n.xyz, s.n.xyz) < 1e-8 {
+            continue;
+        }
+        let face = smoothstep(0.18, 0.55, dot(normalize(i.local_n), normalize(s.n.xyz)));
+        if face <= 0.0 {
+            continue;
+        }
+        let grain = lattice_noise(delta * 2.3 + s.pr.xyz);
+        let r = max(d + 0.18 * (2.0 * grain - 1.0), 0.0);
+        let mask = face * (1.0 - smoothstep(1.35, 1.5, d));
+        let pit = mask * (1.0 - smoothstep(0.40, 0.75, r));
+        let rim = mask * smoothstep(0.55, 0.73, r) * (1.0 - smoothstep(0.81, 0.99, r));
+        let soot = mask * (1.0 - smoothstep(0.90, 1.45, r));
+        base *= 1.0 - 0.28 * soot;
+        base = mix(base, base * 0.09, pit);
+        base = mix(base, vec3f(0.54, 0.52, 0.48), rim);
+        ao *= 1.0 - 0.60 * pit;
+        rough = mix(mix(rough, 0.82, pit), 0.28, rim);
+        metal = mix(mix(metal, 0.05, pit), 0.85, rim);
+
+        let radial = vec3f(dot(p.r0.xyz, delta), dot(p.r1.xyz, delta), dot(p.r2.xyz, delta));
+        let tangent = radial - ns * dot(ns, radial);
+        let wall = mask * smoothstep(0.16, 0.42, r) * (1.0 - smoothstep(0.52, 0.76, r));
+        n = normalize(n + tangent / max(length(tangent), 0.0001) * (0.16 * rim - 0.28 * wall));
+        let core = pit * (1.0 - smoothstep(0.22, 0.66, r)) * max(s.heat, 0.0);
+        let age = max(s.age, 0.0);
+        scar_glow = max(scar_glow, core * (0.32 + 0.68 * grain) * exp(-age * 0.28));
+        scar_heat = max(scar_heat, core * exp(-age * 0.06));
+    }
+
     let z = distance_z(i.world);
     // Diagnostic PBR Albedo Luminance Calibration mode (--debug-albedo).
     if f.extra.y > 0.5 {
@@ -117,17 +203,7 @@ fn shade(i: Vary, ground: bool) -> Output {
         color += (wrap_diffuse + back_trans) * f.sun.rgb * mix(0.28, 1.0, sun_vis);
     }
 
-    for (var j = 0u;j<arrayLength(&lights);j++) {
-        let light = lights[j];
-        let d = light.pr.xyz-i.world;
-        let len = length(d);
-        if len<light.pr.w && len>0.0001 {
-            let dir = d/len;
-            let spot = select(1., smoothstep(light.dc.w, min(1., light.dc.w+0.08), dot(-dir, light.dc.xyz)), dot(light.dc.xyz, light.dc.xyz)>0.);
-            color+=direct(n, v, dir, base, metal, rough)*light.ci.rgb*light.ci.w*pow(1.-pow(len/light.pr.w, 4.), 2.)/(1.+len*len)*spot;
-        }
-    }
-    let ao = i.ao*mix(1., select(textureSample(occlusion, surf_sampler, surf_uv).r, mra.b, mat.maps.z>0.5), mat.maps.y);
+    color += local_lighting(i.world, n, v, base, metal, rough);
     let spec = textureSampleLevel(env, clamp_sampler, reflect(-v, n), rough*5.).rgb;
     let brdf = textureSampleLevel(lut, clamp_sampler, vec2f(nv, rough), 0.0).rg;
     let indirect_ao = vec3f(ao) * gtao_multibounce(ss_ao_contact.x, base);
@@ -154,23 +230,8 @@ fn shade(i: Vary, ground: bool) -> Output {
     let accent_tint = select(base, mat.emission.rgb, any(mat.emission.rgb>vec3f(0)));
     color+=accent_tint*emission_map*max(p.m1.w, 0.)*i.accent;
     color*=mix(0.72, 1., clamp(ao, 0., 1.));
-    var heat = max(mat.factors.z, p.m0.z);
-    for (var j = 0u;j<arrayLength(&scars);j++) {
-        let s = scars[j];
-        if s.pr.w>0. && s.owner==u32(p.m1.z) && s.part==u32(p.m0.x) {
-            let d = length(i.local-s.pr.xyz)/s.pr.w;
-            let face = smoothstep(0., 0.6, dot(normalize(i.local_n), s.n.xyz));
-            let pit = (1.-smoothstep(0.65, 1., d))*face;
-            let ember = pit*s.heat*exp(-s.age*0.12)*(0.4+0.6*lattice_noise(i.local*38.));
-            color = mix(color, color*0.07, pit)+vec3f(7., 0.85, 0.045)*ember;
-            heat = max(heat, ember);
-        }
-    }
-    if p.m1.y>3.5 {
-        let crack = 1.-smoothstep(0.012, 0.055, abs(lattice_fbm(space*9.)-0.51));
-        color = color*0.18+vec3f(4, 0.43, 0.02)*crack;
-        heat = max(heat, crack);
-    }
+    color += vec3f(5.2, 0.68, 0.045) * scar_glow;
+    let heat = max(scar_heat, max(mat.factors.z, p.m0.z) * thermal_emissivity(n, v, rough, metal, ao));
     color = apply_atmosphere_fog(i.world, color, z);
     return output_ssr(color, heat, z, ssr_weight, 1.);
 }

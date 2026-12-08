@@ -24,6 +24,7 @@ struct Frame {
     stage3: vec4f,
     // x: ssr_strength, y: dt_sec, z: bloom_levels, w: has_scene_hdr_copy
     stage3b: vec4f,
+    landscape: vec4f, // ridge opacity, HDR panorama horizon crop, reserved, reserved
 }
 
 @group(0) @binding(0) var<uniform> f: Frame;
@@ -120,23 +121,125 @@ fn tonemap_filmic(c: vec3f) -> vec3f {
     return pow(max(vec3f(0.0), aces(c) - 0.00042), vec3f(1.04));
 }
 
-fn sky_color(d: vec3f) -> vec3f {
-    // True linear 32-bit Radiance HDR equirectangular panorama (360 x 180).
+
+// Integrated sinusoidal slopes. Each octave fades before its projected wavelength
+// becomes subpixel; the long swells remain resolved much farther than the chop.
+fn wave_slope(p: vec2f, footprint: vec2f, dir: vec2f, k: f32, phase: f32, amplitude: f32) -> vec2f {
+    let bandwidth = dot(abs(dir), footprint) * k;
+    return dir * (amplitude * cos(dot(p, dir) * k + phase) * (1.0 - smoothstep(0.65, 2.8, bandwidth)));
+}
+
+fn water_wave_normal(p_xz: vec2f, time: f32, dist: f32, wave_scale: f32, wave_strength: f32) -> vec3f {
+    let p = p_xz * wave_scale;
+    let footprint = max(fwidth(p), vec2f(dist * abs(wave_scale) * 0.00015));
+    let drift = sin(dot(p, vec2f(0.032, 0.019)) + time * 0.26);
+    var slope = wave_slope(p, footprint, vec2f(0.91, 0.415), 0.095, time * 0.54, 0.24);
+    slope += wave_slope(p, footprint, vec2f(-0.38, 0.925), 0.73, -time * 1.28, 0.18);
+    slope += wave_slope(p, footprint, vec2f(0.74, -0.673), 2.75, time * 2.0 + drift, 0.14);
+    slope += wave_slope(p, footprint, vec2f(0.24, 0.971), 7.6, -time * 3.4 + drift, 0.095);
+    slope += wave_slope(p, footprint, vec2f(0.83, 0.558), 18.0, time * 5.6, 0.06);
+    return normalize(vec3f(-slope.x * wave_strength, 1.0, -slope.y * wave_strength));
+}
+
+fn sky_background(d: vec3f) -> vec3f {
+    let az = atan2(d.x, -d.z);
     if f.zenith.w > 1.5 {
-        let u = fract(atan2(d.x, -d.z) / 6.283185307 + 0.5);
-        let v = clamp(0.5 - asin(clamp(d.y, -1.0, 1.0)) / 3.141592654, 0.001, 0.999);
-        return max(textureSampleLevel(panorama, sky_sampler, vec2f(u, v), 0.0).rgb, vec3f(0.0));
+        let y = mix(d.y, max(d.y, 0.0), f.landscape.x);
+        let elevation = f.landscape.y + y * (1.0 - sign(y) * f.landscape.y);
+        let uv = vec2f(fract(az / 6.2831853 + 0.5), 0.5 - asin(elevation) / 3.14159265);
+        return textureSampleLevel(panorama, sky_sampler, uv, 0.0).rgb;
     }
-    // Legacy SDR backdrop or procedural sky gradient.
-    let phase = fract(atan2(d.x, -d.z)/1.57079633+0.5);
-    let v = clamp(0.52-asin(clamp(d.y, -1., 1.))*1.003737, 0.015, 0.985);
-    let water = smoothstep(0.562, 0.608, v);
-    let warp = water*0.0009*sin(v*210.-f.eye.w*0.52+phase*18.);
-    let water_v = mix(v, clamp(1.124-v, 0.015, 0.985), water);
-    let uv = vec2f(phase*0.88+warp, water_v+warp*0.3);
-    let a = textureSampleLevel(panorama, sky_sampler, uv, 0.0).rgb;
-    let b = textureSampleLevel(panorama, sky_sampler, uv+vec2f(0.88, 0.0), 0.0).rgb;
-    let gradient = mix(f.horizon.rgb, f.zenith.rgb, smoothstep(0., 0.72, abs(d.y)));
-    let sky = select(gradient, mix(b, a, smoothstep(0., 0.12, phase)), f.zenith.w>0.5);
-    return sky*mix(1., 0.77+warp*45., water)+f.sun.rgb*pow(max(dot(d, f.sun_dir.xyz), 0.), 700.);
+    var sky = mix(f.horizon.rgb, f.zenith.rgb, smoothstep(0., 0.72, abs(d.y)));
+    if f.zenith.w > 0.5 {
+        let phase = fract(az / 1.57079633 + 0.5);
+        let v = clamp(0.52 - asin(clamp(d.y, -1., 1.)) * 1.003737, 0.015, 0.985);
+        let uv = vec2f(phase * 0.88, mix(v, 1.124 - v, smoothstep(0.562, 0.608, v)));
+        let a = textureSampleLevel(panorama, sky_sampler, uv, 0.0).rgb;
+        let b = textureSampleLevel(panorama, sky_sampler, uv + vec2f(0.88, 0.), 0.0).rgb;
+        sky = mix(b, a, smoothstep(0., 0.12, phase));
+    }
+    return sky + f.sun.rgb * pow(max(dot(d, f.sun_dir.xyz), 0.), 700.);
+}
+
+// Height and azimuth slope from the same four lattice samples per octave.
+// The circle and its tangent are continuous through the azimuth wrap.
+fn ridge_profile(circle: vec2f, tangent: vec2f, layer: f32) -> vec2f {
+    var frequency = 2.4 + layer;
+    var p = circle * frequency + vec2f(5.3, 1.9) * layer;
+    var profile = vec2f(0.0);
+    var amp = 0.55;
+    for (var j = 0; j < 4; j++) {
+        let cell = bitcast<vec2u>(vec2i(floor(p)));
+        let seed = cell.x * 1597334677u + cell.y * 3812015801u;
+        var h = seed + vec4u(0u, 1597334677u, 3812015801u, 1114383182u);
+        h = (h ^ (h >> vec4u(16u))) * 2246822519u;
+        let corners = vec4f(h ^ (h >> vec4u(13u))) / 4294967295.0;
+        let t = fract(p);
+        let u = t*t*(3.0 - 2.0*t);
+        let rows = mix(corners.xz, corners.yw, u.x);
+        let value = 2.0 * mix(rows.x, rows.y, u.y) - 1.0;
+        let diff = vec2f(mix(corners.y - corners.x, corners.w - corners.z, u.y), rows.y - rows.x);
+        let slope = dot(diff * 6.0 * t * (1.0 - t), tangent) * frequency;
+        let ridge = 1.0 - abs(value);
+        profile += amp * vec2f(ridge*ridge, -4.0 * ridge * sign(value) * slope);
+        p = 2.17 * p + vec2f(8.3, 2.9);
+        frequency *= 2.17;
+        amp *= 0.48;
+    }
+    return profile;
+}
+
+// RGB is linear radiance, alpha is the independent thermal signal.
+// Screen derivatives resolve the visible silhouettes. The cube bake has its own angular footprint.
+fn sky_color(d: vec3f, screen_filter: bool) -> vec4f {
+    let background = sky_background(d);
+    let humidity = pow(1.0 - abs(d.y), 6.0);
+    var sky = vec4f(background, mix(0.025, 0.095, humidity));
+    if f.landscape.x <= 0.0 || d.y > 0.19 {
+        return sky;
+    }
+    let haze = mix(background, f.horizon.rgb, 0.50);
+    let water = vec4f(mix(haze * vec3f(0.42, 0.52, 0.60),
+                          background * vec3f(0.36, 0.47, 0.59), smoothstep(0., 0.5, -d.y)), 0.085);
+    if d.y < -0.06 {
+        return mix(sky, water, f.landscape.x);
+    }
+    let circle = d.xz / max(length(d.xz), 0.0001);
+    let tangent = vec2f(-circle.y, circle.x);
+    let heights = array<vec2f, 3>(vec2f(0.024, 0.155), vec2f(0.010, 0.092), vec2f(-0.006, 0.049));
+    let original = sky;
+    for (var j = 0; j < 3; j++) {
+        let range = heights[j];
+        let layer = f32(j);
+        if d.y > range.x + range.y + 0.008 {
+            continue;
+        }
+        let profile = range.y * ridge_profile(circle, tangent, layer);
+        let h = range.x + profile.x;
+        let offset = d.y - h;
+        var width = 0.005;
+        if screen_filter {
+            width = max(fwidth(offset) * 0.52, 0.00005);
+        }
+        let mask = 1.0 - smoothstep(-width, width, offset);
+        if mask > 0.0 {
+            let slope = profile.y;
+            let face = normalize(vec3f(-circle.x - slope*tangent.x, 0.65, -circle.y - slope*tangent.y));
+            let light = max(dot(face, f.sun_dir.xyz), 0.0);
+            let reflectance = vec3f(0.10, 0.15, 0.20) + vec3f(0.25, 0.21, 0.16) * light;
+            var rock = f.horizon.rgb * reflectance;
+            if j == 0 {
+                let frost = smoothstep(0.082, 0.145, d.y) * (0.3 + 0.7 * light);
+                rock = mix(rock, haze * 1.13, frost);
+            }
+            let mist = 0.72 - 0.27 * layer;
+            let brightness = clamp(-slope, -1.0, 1.0) * 0.006 + 0.004 * face.y;
+            sky = mix(sky, vec4f(mix(rock, haze, mist), 0.12 + 0.03 * layer + brightness), mask);
+        }
+    }
+    let shore_height = (d.y - 0.004) / 0.020;
+    let veil = exp(-shore_height * shore_height);
+    sky = vec4f(mix(sky.rgb, haze, 0.28 * veil), sky.a);
+    sky = mix(sky, water, 1.0 - smoothstep(-0.060, -0.005, d.y));
+    return mix(original, sky, f.landscape.x);
 }

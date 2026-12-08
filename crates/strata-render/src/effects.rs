@@ -1,7 +1,7 @@
 use crate::{CameraDesc, MeshHandle, MeshRange, PointLight3D, PoseInstance80B, TextureHandle};
 use glam::{Mat4, Vec3};
 pub use strata_core::FxEvent32B;
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OpticsMode {
     #[default]
     Standard,
@@ -163,3 +163,15 @@ pub struct UiOverlayQuad {
     pub tint: [f32; 4],
 }
 pub type UiQuadDraw = UiOverlayQuad;
+
+#[derive(Clone, Copy, Debug)]
+pub struct UiLine2D {
+    /// Normalized top-left screen-space start point.
+    pub start: [f32; 2],
+    /// Normalized top-left screen-space end point.
+    pub end: [f32; 2],
+    /// Thickness in physical output pixels.
+    pub thickness_px: f32,
+    /// Linear premultiplied RGBA color.
+    pub tint: [f32; 4],
+}

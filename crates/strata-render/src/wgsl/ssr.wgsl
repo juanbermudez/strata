@@ -65,14 +65,10 @@
     let n_vs = normalize(g.gba);
     let inv_view_rot = transpose(mat3x3f(f.view[0].xyz, f.view[1].xyz, f.view[2].xyz));
     var n_ws = normalize(inv_view_rot * n_vs);
-    // Subtle rain meniscus ripples on horizontal wet puddles.
-    let is_flat = smoothstep(0.82, 0.98, n_ws.y);
-    let ripple_amp = (0.004 + 0.012 * f.sun_dir.w) * is_flat;
-    n_ws = normalize(n_ws + vec3f(
-        sin(p_ws.x * 23.0 + p_ws.z * 17.0 + f.eye.w * 3.8) * ripple_amp,
-        0.0,
-        cos(p_ws.x * 31.0 - p_ws.z * 29.0 - f.eye.w * 3.2) * ripple_amp,
-    ));
+    let flat = smoothstep(0.9, 0.99, n_ws.y);
+    let near_plane = 1.0 - smoothstep(0.10, 0.6, abs(p_ws.y - f.horizon.w));
+    let wave = water_wave_normal(p_ws.xz, f.eye.w, scene_z / cos_ray, 1.0, 0.45);
+    n_ws = normalize(n_ws + vec3f(wave.x, 0.0, wave.z) * flat * mix(0.12, 0.55, near_plane));
 
     let refl_ws = reflect(r_ws, n_ws);
     let refl_vs = (f.view * vec4f(refl_ws, 0.0)).xyz;

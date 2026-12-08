@@ -355,17 +355,17 @@ impl Graph {
             counts.draw(p, m, start, n);
         }
     }
-    fn ranges_world(
+    fn ranges_world<'a>(
         &self,
         p: &mut g::RenderPass,
         opaque_pipe: &g::RenderPipeline,
         cutout_pipe: &g::RenderPipeline,
-        ranges: &[MeshRange],
+        ranges: impl Iterator<Item = &'a MeshRange> + Clone,
         counts: &mut Counts,
     ) {
         let mut has_cutout = false;
         p.set_pipeline(opaque_pipe);
-        for &(h, start, n) in ranges {
+        for &(h, start, n) in ranges.clone() {
             let m = &self.meshes[h.0];
             let mat = &self.materials[m.material.0];
             if mat.desc.alpha_cutoff > 0.0 {
@@ -388,15 +388,15 @@ impl Graph {
             }
         }
     }
-    fn ranges_depth_only(
+    fn ranges_depth_only<'a>(
         &self,
         p: &mut g::RenderPass,
         cutout_pipe: &g::RenderPipeline,
-        ranges: &[MeshRange],
+        ranges: impl Iterator<Item = &'a MeshRange> + Clone,
         counts: &mut Counts,
     ) {
         let mut has_cutout = false;
-        for &(h, start, n) in ranges {
+        for &(h, start, n) in ranges.clone() {
             let m = &self.meshes[h.0];
             if self.materials[m.material.0].desc.alpha_cutoff > 0.0 {
                 has_cutout = true;
@@ -430,9 +430,11 @@ impl Graph {
         is_hdr: bool,
         counts: &mut Counts,
     ) {
-        let mut key = [0; 13];
+        let mut key = [0; 15];
+        key[13] = u.landscape[0].to_bits();
+        key[14] = u.landscape[1].to_bits();
         key[0] = f.sky.panorama.map_or(0, |h| h.0 as u32 + 1);
-        for (out, v) in key[1..]
+        for (out, v) in key[1..13]
             .chunks_exact_mut(3)
             .zip([u.horizon, u.zenith, u.sun_dir, u.sun])
         {
@@ -590,9 +592,17 @@ impl Graph {
         };
 
         // Temporal auto-exposure ping-pong state (zero overhead & bit-deterministic when auto_exposure == 0).
-        let auto_exp_active = f.optics.auto_exposure > 0.0001 && matches!(f.optics.mode, OpticsMode::Standard);
-        let (dt_sec, prev_exp_idx, curr_exp_idx) = {
+        let auto_exp_active = f.optics.auto_exposure > 0.0001
+            && matches!(f.optics.mode, OpticsMode::Standard | OpticsMode::NightVision);
+        let (dt_sec, prev_exp_idx, curr_exp_idx, reset_exposure) = {
             let mut st = self.exposure_state.lock().unwrap();
+            let mode = auto_exp_active.then_some(f.optics.mode);
+            let reset = st.mode != mode;
+            if reset {
+                st.parity = 0;
+                st.last_time = None;
+            }
+            st.mode = mode;
             let dt = match st.last_time {
                 Some(prev) => {
                     let raw = f.sky.time - prev;
@@ -610,7 +620,7 @@ impl Graph {
                 st.last_time = Some(f.sky.time);
                 st.parity = curr;
             }
-            (dt, prev, curr)
+            (dt, prev, curr, reset)
         };
 
         let mut fx = self.effects.lock().unwrap();
@@ -679,6 +689,14 @@ impl Graph {
 
         // Pass 1: 3-Cascade Stabilized Directional Shadow Maps (3 x 1536x1536).
         let shadow_bind = self.world(d, &self.dummy_depth, dummy, dummy, &self.white_ao);
+        let is_water = |mesh: MeshHandle| {
+            self.materials[self.meshes[mesh.0].material.0].desc.surface_kind == SurfaceKind::Water
+        };
+        let world_ranges = |omit_water: bool| {
+            f.mesh_ranges
+                .iter()
+                .filter(move |&&(mesh, _, _)| !omit_water || !is_water(mesh))
+        };
         let shadow_frames = [&main, &shadow_c1, &shadow_c2];
         for (ci, shadow_cam) in shadow_frames.iter().enumerate() {
             let mut p = begin(
@@ -696,8 +714,8 @@ impl Graph {
                     world: &shadow_bind,
                 },
             );
-            self.ranges_depth_only(&mut p, &self.p.shadow_cutout, f.mesh_ranges, &mut counts);
-            if let Some(t) = f.terrain {
+            self.ranges_depth_only(&mut p, &self.p.shadow_cutout, world_ranges(true), &mut counts);
+            if let Some(t) = f.terrain.filter(|t| !is_water(t.mesh)) {
                 p.set_pipeline(&self.p.shadow);
                 p.set_bind_group(2, &ground, &[]);
                 counts.draw(&mut p, &self.meshes[t.mesh.0], 0, 1);
@@ -750,13 +768,15 @@ impl Graph {
                 return false;
             }
             let mat = &self.materials[self.meshes[m.0].material.0].desc;
-            mat.roughness < 0.28 || mat.metal_rough.is_some()
+            mat.surface_kind == SurfaceKind::Water
+                || mat.roughness < 0.28
+                || mat.metal_rough.is_some()
         });
         let has_ssr = !planar_reflections
             && matches!(f.optics.mode, OpticsMode::Standard)
             && !f.debug_albedo
             && f.optics.ssr_strength > 0.001
-            && (has_wet_ground || has_glossy_mesh);
+            && (has_wet_ground || has_glossy_mesh || f.terrain.is_some_and(|t| is_water(t.mesh)));
         let gtao_active = !f.debug_albedo
             && f.optics.gtao_strength > 0.001
             && (f.terrain.is_some() || !f.mesh_ranges.is_empty());
@@ -809,7 +829,12 @@ impl Graph {
                             world: &prepass_world,
                         },
                     );
-                    self.ranges_depth_only(&mut p, &pipes.depth_prepass_cutout, f.mesh_ranges, &mut counts);
+                    self.ranges_depth_only(
+                        &mut p,
+                        &pipes.depth_prepass_cutout,
+                        f.mesh_ranges.iter(),
+                        &mut counts,
+                    );
                     if let Some(t) = f.terrain {
                         p.set_pipeline(&pipes.depth_prepass);
                         p.set_bind_group(2, &ground, &[]);
@@ -891,11 +916,18 @@ impl Graph {
                     },
                 );
                 counts.simple(&mut p, 3);
-                self.ranges_world(&mut p, &pipes.mesh, &pipes.mesh_cutout, f.mesh_ranges, &mut counts);
+                self.ranges_world(
+                    &mut p,
+                    &pipes.mesh,
+                    &pipes.mesh_cutout,
+                    world_ranges(mirrored),
+                    &mut counts,
+                );
                 if !mirrored {
                     if let Some(t) = f.terrain {
                         let mesh = &self.meshes[t.mesh.0];
-                        if let Some(layered) = &mesh.terrain_layers_gpu {
+                        let layers = mesh.terrain_layers_gpu.as_ref().filter(|_| !is_water(t.mesh));
+                        if let Some(layered) = layers {
                             p.set_pipeline(&pipes.terrain_layered);
                             p.set_bind_group(1, &layered.binding, &[]);
                         } else {
@@ -1149,7 +1181,11 @@ impl Graph {
                 &self.p.adapt_exposure,
                 &self.exposure_views[curr_exp_idx],
                 post_bind(
-                    &self.exposure_views[prev_exp_idx],
+                    if reset_exposure {
+                        &self.black_tex
+                    } else {
+                        &self.exposure_views[prev_exp_idx]
+                    },
                     dummy,
                     &pyramid,
                     dummy,
@@ -1288,7 +1324,7 @@ impl Graph {
         }
 
         // Composite UI overlays directly onto full native presentation resolution for razor-sharp typography.
-        if !f.ui_overlays.is_empty() {
+        if !f.ui_overlays.is_empty() || !f.ui_lines.is_empty() {
             let mut p = begin(e, "UI", &color(out, g::LoadOp::Load), None);
             p.set_pipeline(&dest_pipes.ui);
             for (i, ui) in f.ui_overlays.iter().enumerate() {
@@ -1296,6 +1332,33 @@ impl Graph {
                 let m = Mat4::from_translation(Vec3::new(2. * x + w - 1., 1. - 2. * y - h, 0.))
                     * Mat4::from_scale(Vec3::new(w, h, 1.));
                 let group = self.quad_group(d, q, 9 + i, m, ui.tint, ui.texture, f.sky.time);
+                p.set_bind_group(0, &group, &[]);
+                counts.simple(&mut p, 6);
+            }
+            let pixels = Vec2::new(surface_size[0] as f32, surface_size[1] as f32);
+            let ndc = Vec2::new(1., -1.);
+            for (i, line) in f.ui_lines.iter().enumerate() {
+                let start = Vec2::from(line.start);
+                let end = Vec2::from(line.end);
+                let delta = end - start;
+                let Some(unit) = (delta * pixels).try_normalize() else {
+                    continue;
+                };
+                if !line.thickness_px.is_finite() || line.thickness_px <= 0. {
+                    continue;
+                }
+                // Each column spans half a quad axis. Rotate the perpendicular in pixel space.
+                let along = delta * ndc;
+                let across = -unit.perp() * line.thickness_px / pixels * ndc;
+                let center = (start + end - Vec2::ONE) * ndc;
+                let matrix = Mat4::from_cols(
+                    along.extend(0.).extend(0.),
+                    across.extend(0.).extend(0.),
+                    Vec4::Z,
+                    center.extend(0.).extend(1.),
+                );
+                let slot = 9 + f.ui_overlays.len() + i;
+                let group = self.quad_group(d, q, slot, matrix, line.tint, TextureHandle(0), 0.);
                 p.set_bind_group(0, &group, &[]);
                 counts.simple(&mut p, 6);
             }

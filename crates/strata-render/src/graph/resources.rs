@@ -478,7 +478,7 @@ pub(super) struct Environment {
     pub cube_view: g::TextureView,
     pub brdf: g::TextureView,
     pub sh: g::Buffer,
-    pub key: Option<[u32; 13]>,
+    pub key: Option<[u32; 15]>,
 }
 
 impl Environment {
@@ -1210,7 +1210,7 @@ impl Graph {
                 desc.heat,
                 desc.triplanar_scale,
             ],
-            desc.emission.extend(0.).into(),
+            desc.emission.extend(desc.surface_kind as u32 as f32).into(),
             [
                 desc.normal_scale,
                 desc.occlusion_strength,
@@ -1224,6 +1224,7 @@ impl Graph {
                 desc.subsurface,
                 f32::from(desc.detail_slot & 3),
             ],
+            desc.water_params,
         ];
         let u = upload(d, "surface constants", &data, g::BufferUsages::UNIFORM);
         let mut items = vec![u.as_entire_binding()];

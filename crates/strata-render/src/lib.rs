@@ -94,6 +94,10 @@ pub struct SkyAtmosphereParams {
     pub panorama: Option<TextureHandle>,
     pub horizon: Vec3,
     pub zenith: Vec3,
+    /// Opacity of the procedural mountain ranges (0..1).
+    pub ridge_strength: f32,
+    /// Lowest sampled elevation (sine of latitude) in an HDR sky panorama.
+    pub panorama_horizon_crop: f32,
     pub water_y: f32,
     pub time: f32,
     pub weather: WeatherParams,
@@ -105,6 +109,8 @@ impl Default for SkyAtmosphereParams {
             panorama: None,
             horizon: Vec3::new(0.21, 0.28, 0.35),
             zenith: Vec3::new(0.004, 0.009, 0.025),
+            ridge_strength: 1.,
+            panorama_horizon_crop: 0.22,
             water_y: 0.,
             time: 0.,
             weather: Default::default(),
@@ -119,8 +125,19 @@ pub enum PbrMapLayout {
     /// Metallic, roughness, ambient occlusion and height in RGBA.
     BakedMrao,
 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SurfaceKind {
+    #[default]
+    Standard,
+    /// Horizontal water. UV.y encodes normalized depth (1 for open water).
+    /// Meshes with an entirely zero UV channel also render as open water.
+    Water,
+}
 #[derive(Clone, Copy, Debug)]
 pub struct MaterialDesc {
+    pub surface_kind: SurfaceKind,
+    /// Wave frequency, slope strength, absorption scale, and specular glint strength.
+    pub water_params: [f32; 4],
     pub color: [f32; 4],
     pub roughness: f32,
     pub metallic: f32,
@@ -150,6 +167,8 @@ pub struct MaterialDesc {
 impl Default for MaterialDesc {
     fn default() -> Self {
         Self {
+            surface_kind: SurfaceKind::Standard,
+            water_params: [1.0, 0.45, 0.14, 0.25],
             color: [0.5, 0.5, 0.5, 1.],
             roughness: 0.42,
             metallic: 0.05,
@@ -294,6 +313,7 @@ pub struct FramePacket<'a> {
     pub fx_billboards: &'a [BillboardFx3D],
     pub optics: OpticsParams,
     pub cockpit: Option<CockpitPassDesc<'a>>,
+    pub ui_lines: &'a [UiLine2D],
     pub ui_overlays: &'a [UiOverlayQuad],
     /// Optional per-frame override for 3-layer terrain Parallax Occlusion Mapping depth.
     pub terrain_pom_strength: Option<f32>,
@@ -324,6 +344,7 @@ impl<'a> FramePacket<'a> {
             fx_billboards: &[],
             optics: Default::default(),
             cockpit: None,
+            ui_lines: &[],
             ui_overlays: &[],
             terrain_pom_strength: None,
             terrain_puddle_level: None,

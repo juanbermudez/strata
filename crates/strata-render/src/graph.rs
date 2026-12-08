@@ -137,6 +137,7 @@ struct DecalGpu {
 struct ExposureState {
     parity: usize,
     last_time: Option<f32>,
+    mode: Option<OpticsMode>,
 }
 
 #[derive(Default)]
@@ -911,6 +912,7 @@ struct Uniform {
     extra: [f32; 4],
     stage3: [f32; 4],
     stage3b: [f32; 4],
+    landscape: [f32; 4],
 }
 
 /// Stabilized 3-cascade directional shadow map matrices and split depths.
@@ -1085,6 +1087,12 @@ impl Uniform {
                 dt_sec,
                 bloom_levels as f32,
                 if has_scene_hdr_copy { 1.0 } else { 0.0 },
+            ],
+            landscape: [
+                s.ridge_strength.clamp(0., 1.),
+                s.panorama_horizon_crop.clamp(0., 1.),
+                0.,
+                0.,
             ],
         }
     }

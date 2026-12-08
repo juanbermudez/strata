@@ -191,16 +191,7 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
     let ss_ao_contact = sample_ao_contact(i.pos.xy);
     let sun_vis = visibility(i.world, n, max(dot(n, l), 0.0), z, i.pos.xy) * ss_ao_contact.y;
     var color = direct(n, v, l, base, metal, rough) * f.sun.rgb * sun_vis;
-    for (var j = 0u; j < arrayLength(&lights); j++) {
-        let light = lights[j];
-        let d = light.pr.xyz - i.world;
-        let len = length(d);
-        if len < light.pr.w && len > 0.0001 {
-            let dir = d / len;
-            let spot = select(1.0, smoothstep(light.dc.w, min(1.0, light.dc.w + 0.08), dot(-dir, light.dc.xyz)), dot(light.dc.xyz, light.dc.xyz) > 0.0);
-            color += direct(n, v, dir, base, metal, rough) * light.ci.rgb * light.ci.w * pow(1.0 - pow(len / light.pr.w, 4.0), 2.0) / (1.0 + len * len) * spot;
-        }
-    }
+    color += local_lighting(i.world, n, v, base, metal, rough);
 
     let spec = textureSampleLevel(env, clamp_sampler, reflect(-v, n), rough * 5.0).rgb;
     let brdf = textureSampleLevel(lut, clamp_sampler, vec2f(nv, rough), 0.0).rg;
@@ -223,5 +214,8 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
 
     color *= mix(0.72, 1.0, ao);
     color = apply_atmosphere_fog(i.world, color, z);
-    return output_ssr(color, terrain_u.tint.a, z, ssr_weight, 1.0);
+    let dryness = (1.0 - dampness) * (0.85 + 0.15 * blended_h);
+    let dry_heat = terrain_u.tint.a * thermal_emissivity(n, v, rough, metal, ao) * (0.80 + 0.40 * dryness);
+    let heat = mix(dry_heat, dry_heat * 0.68, puddle_mask);
+    return output_ssr(color, heat, z, ssr_weight, 1.0);
 }

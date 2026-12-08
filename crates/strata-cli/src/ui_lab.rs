@@ -395,6 +395,7 @@ fn render_showcase(
             wetness: 0.45,
             rain_intensity: 0.0,
         },
+        ..Default::default()
     };
     frame.optics = OpticsParams {
         exposure: 1.05,

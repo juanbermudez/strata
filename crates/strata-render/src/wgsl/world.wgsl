@@ -1,11 +1,12 @@
 struct Mat {
     color: vec4f,
     factors: vec4f,
-    emission: vec4f,
+    emission: vec4f, // RGB radiance, w is SurfaceKind
     maps: vec4f,
     atlas: vec4f,
     // x: detail_scale, y: detail_strength, z: subsurface, w: detail_slot (0..3)
-    detail: vec4f
+    detail: vec4f,
+    water: vec4f,
 }
 
 @group(1) @binding(0) var<uniform> mat: Mat;

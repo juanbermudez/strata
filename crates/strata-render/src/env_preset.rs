@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub struct EnvironmentPreset {
     pub horizon: Vec3,
     pub zenith: Vec3,
+    pub ridge_strength: f32,
+    pub panorama_horizon_crop: f32,
     pub sun_direction: Vec3,
     pub sun_color: Vec3,
     pub shadow_extent: f32,
@@ -33,6 +35,8 @@ impl Default for EnvironmentPreset {
         Self {
             horizon: sky.horizon,
             zenith: sky.zenith,
+            ridge_strength: sky.ridge_strength,
+            panorama_horizon_crop: sky.panorama_horizon_crop,
             sun_direction: sun.direction,
             sun_color: sun.sun,
             shadow_extent: sun.shadow_extent,
@@ -66,7 +70,13 @@ impl EnvironmentPreset {
             || p.gtao_strength < 0.
             || p.volumetric_fog < 0.
             || p.ssr_strength < 0.
-            || [p.wetness, p.rain_intensity, p.vignette]
+            || [
+                p.wetness,
+                p.rain_intensity,
+                p.vignette,
+                p.ridge_strength,
+                p.panorama_horizon_crop,
+            ]
                 .iter()
                 .any(|x| !(0. ..=1.).contains(x))
             || [p.horizon, p.zenith, p.sun_color]
@@ -81,6 +91,8 @@ impl EnvironmentPreset {
     pub fn apply_to_frame(&self, frame: &mut FramePacket<'_>) {
         frame.sky.horizon = self.horizon;
         frame.sky.zenith = self.zenith;
+        frame.sky.ridge_strength = self.ridge_strength;
+        frame.sky.panorama_horizon_crop = self.panorama_horizon_crop;
         frame.sky.weather = WeatherParams {
             mode: self.weather_mode,
             wetness: self.wetness,

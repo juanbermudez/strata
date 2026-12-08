@@ -866,3 +866,251 @@ fn six_point_pyro_flipbooks_heat_haze_shockwaves_and_1080p_performance() {
         "1080p Stage 3+4 Metal frame exceeded 25ms debug safety bound ({median_ms:.2} ms)"
     );
 }
+
+#[test]
+fn water_animates_receives_light_and_skips_secondary_geometry_passes() {
+    let mut gpu = WgpuRenderer::open().unwrap();
+    let water = gpu
+        .register_material(MaterialDesc {
+            surface_kind: SurfaceKind::Water,
+            ..Default::default()
+        })
+        .unwrap();
+    let surface = TerrainMeshBuilder::build(
+        [2, 2],
+        Vec2::new(-30., -40.),
+        Vec2::new(60., 50.),
+        &[0.; 4],
+        &[],
+    )
+    .unwrap();
+    let mesh = gpu.register_mesh(surface, water).unwrap();
+    let ranges = [(mesh, 0, 1)];
+    let poses = [pose(Mat4::IDENTITY)];
+    let mut f = FramePacket::scene(CameraDesc::perspective(
+        Vec3::new(0., 1.5, 5.),
+        Vec3::new(0., 0., -6.),
+        0.75,
+        2.,
+        0.05,
+        100.,
+    ));
+    f.poses = &poses;
+    f.optics.gtao_strength = 0.;
+    f.optics.ssr_strength = 0.;
+    let render = |gpu: &mut WgpuRenderer, f: &FramePacket| {
+        gpu.validated(|g| g.render_offscreen_rgba(f, 192, 96))
+            .unwrap()
+    };
+    for planar in [false, true] {
+        gpu.set_render_scale_config(RenderScaleConfig {
+            planar_reflections: planar,
+            ..Default::default()
+        });
+        f.mesh_ranges = &[];
+        render(&mut gpu, &f);
+        render(&mut gpu, &f);
+        let empty_draws = gpu.telemetry().draw_calls;
+        f.mesh_ranges = &ranges;
+        let first = render(&mut gpu, &f);
+        assert_eq!(
+            gpu.telemetry().draw_calls,
+            empty_draws + 2,
+            "main depth and color only"
+        );
+        f.sky.time += 0.7;
+        let later = render(&mut gpu, &f);
+        assert!(diff_pixels(&first, &later, 2) > 100, "wave animation");
+    }
+    gpu.set_render_scale_config(RenderScaleConfig::default());
+    f.optics.ssr_strength = 1.;
+    render(&mut gpu, &f);
+    let ssr_draws = gpu.telemetry().draw_calls;
+    f.optics.ssr_strength = 0.;
+    let unlit = render(&mut gpu, &f);
+    assert!(ssr_draws > gpu.telemetry().draw_calls, "water enables SSR");
+
+    let lamp = [PointLight3D {
+        position_radius: [0., 1.4, -4., 15.],
+        color_intensity: [1., 0.26, 0.08, 18.],
+        ..Default::default()
+    }];
+    f.lights = &lamp;
+    assert!(
+        diff_pixels(&unlit, &render(&mut gpu, &f), 2) > 20,
+        "local glint"
+    );
+    f.optics.mode = OpticsMode::ThermalWhiteHot;
+    let thermal = render(&mut gpu, &f);
+    f.lights = &[];
+    f.lighting.sun = Vec3::ZERO;
+    assert_eq!(thermal, render(&mut gpu, &f));
+}
+
+#[test]
+fn impact_material_is_local_facing_and_keeps_a_cooling_tail() {
+    let mut gpu = WgpuRenderer::open().unwrap();
+    let material = gpu.register_material(MaterialDesc::default()).unwrap();
+    let mut panel = MeshBuilder::default();
+    panel.add_beveled_box(Vec3::new(1., 1., 0.035), 0.01);
+    let mesh = gpu.register_mesh(panel, material).unwrap();
+    let ranges = [(mesh, 0, 1)];
+    let camera = |z| CameraDesc::perspective(Vec3::Z * z, Vec3::ZERO, 0.85, 1., 0.05, 10.);
+    let mut f = FramePacket::scene(camera(3.));
+    f.mesh_ranges = &ranges;
+    let clean = [pose(Mat4::IDENTITY)];
+    f.poses = &clean;
+    let mut marked = clean;
+    marked[0].meta1[1] = 4.;
+    let render = |f: &FramePacket| gpu.render_offscreen_rgba(f, 128, 128).unwrap();
+    let baseline = render(&f);
+    f.poses = &marked;
+    assert_eq!(baseline, render(&f));
+    let fresh = BoneScar3D {
+        local_position_radius: [0., 0., 0.035, 0.32],
+        local_normal: [0., 0., 1., 0.],
+        heat: 1.,
+        ..Default::default()
+    };
+    f.scars = std::slice::from_ref(&fresh);
+    assert!(diff_pixels(&baseline, &render(&f), 3) > 40);
+    f.camera_desc = Some(camera(-3.));
+    let back = render(&f);
+    f.scars = &[];
+    assert_eq!(back, render(&f), "thin back face");
+    f.camera_desc = Some(camera(3.));
+    f.optics.mode = OpticsMode::ThermalWhiteHot;
+    let ambient = region_luma(&render(&f), 128, 62, 62, 66, 66);
+    let cooling = BoneScar3D { age: 24., ..fresh };
+    f.scars = std::slice::from_ref(&cooling);
+    let warm = region_luma(&render(&f), 128, 62, 62, 66, 66);
+    f.scars = std::slice::from_ref(&fresh);
+    let hot = region_luma(&render(&f), 128, 62, 62, 66, 66);
+    assert!(hot > warm + 10. && warm > ambient + 10.);
+}
+
+#[test]
+fn ui_lines_keep_pixel_width_after_upscale_and_draw_over_quads() {
+    let mut gpu = WgpuRenderer::open().unwrap();
+    gpu.set_render_scale_config(RenderScaleConfig {
+        max_internal_width: 96,
+        max_internal_height: 48,
+        ..Default::default()
+    });
+    let black = gpu
+        .register_texture(RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 255])), false)
+        .unwrap();
+    let mut f = FramePacket::scene(CameraDesc::perspective(
+        Vec3::Z,
+        Vec3::ZERO,
+        0.8,
+        2.,
+        0.1,
+        10.,
+    ));
+    let quad = [UiOverlayQuad {
+        rect: [0., 0., 1., 1.],
+        texture: black,
+        tint: [1.; 4],
+    }];
+    f.ui_overlays = &quad;
+    let lines = [
+        UiLine2D {
+            start: [0.75, 0.75],
+            end: [0.25, 0.25],
+            thickness_px: 3.,
+            tint: [1.; 4],
+        },
+        UiLine2D {
+            start: [0.25, 0.75],
+            end: [0.25, 0.75],
+            thickness_px: 3.,
+            tint: [1.; 4],
+        },
+    ];
+    f.ui_lines = &lines;
+    let pixels = gpu
+        .validated(|g| g.render_offscreen_rgba(&f, 192, 96))
+        .unwrap();
+    assert_eq!(gpu.telemetry().scene_size, [96, 48]);
+    let start = Vec2::new(48., 24.);
+    let axis = Vec2::new(96., 48.);
+    for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+        let delta = Vec2::new((i % 192) as f32 + 0.5, (i / 192) as f32 + 0.5) - start;
+        let along = delta.dot(axis.normalize());
+        let width = delta.dot(axis.normalize().perp()).abs();
+        if along > 0.01 && along < axis.length() - 0.01 && width < 1.49 {
+            assert_eq!(pixel, [255; 4]);
+        } else if along < -0.01 || along > axis.length() + 0.01 || width > 1.51 {
+            assert_eq!(pixel, [0, 0, 0, 255]);
+        }
+    }
+}
+
+#[test]
+fn ridge_preset_invalidates_reflections_and_camera_motion_reuses_them() {
+    let legacy = EnvironmentPreset::from_json("{}").unwrap();
+    assert_eq!(legacy.ridge_strength, 1.);
+    assert_eq!(legacy.panorama_horizon_crop, 0.22);
+    assert!(EnvironmentPreset::from_json(r#"{"panorama_horizon_crop":1.1}"#).is_err());
+    let studio =
+        EnvironmentPreset::from_json(r#"{"ridge_strength":0,"panorama_horizon_crop":0}"#).unwrap();
+    let gpu = WgpuRenderer::open().unwrap();
+    let camera = |x| {
+        CameraDesc::perspective(
+            Vec3::new(x, 0., 0.),
+            Vec3::new(x, 0., -1.),
+            0.6,
+            2.,
+            0.1,
+            100.,
+        )
+    };
+    let mut f = FramePacket::scene(camera(0.));
+    f.optics.mode = OpticsMode::ThermalIronbow;
+    let render = |f: &FramePacket| gpu.render_offscreen_rgba(f, 192, 96).unwrap();
+    let ridges = render(&f);
+    f.camera_desc = Some(camera(1.));
+    render(&f);
+    let cached_draws = gpu.telemetry().draw_calls;
+    studio.apply_to_frame(&mut f);
+    let smooth = render(&f);
+    assert!(gpu.telemetry().draw_calls > cached_draws);
+    assert!(diff_pixels(&ridges, &smooth, 6) > 100);
+    f.camera_desc = Some(camera(2.));
+    f.sky.time = 0.25;
+    render(&f);
+    assert_eq!(gpu.telemetry().draw_calls, cached_draws);
+}
+
+#[test]
+fn night_exposure_adapts_and_restarts_on_mode_entry() {
+    let gpu = WgpuRenderer::open().unwrap();
+    let mut f = FramePacket::scene(CameraDesc::perspective(
+        Vec3::Z,
+        Vec3::ZERO,
+        0.8,
+        1.,
+        0.1,
+        10.,
+    ));
+    f.optics.auto_exposure = 6.;
+    f.optics.mode = OpticsMode::NightVision;
+    f.sky.ridge_strength = 0.;
+    f.sky.horizon = Vec3::splat(1.4);
+    f.sky.zenith = Vec3::splat(0.9);
+    f.lighting.sun = Vec3::ZERO;
+    let render = |f: &FramePacket| gpu.render_offscreen_rgba(f, 96, 96).unwrap();
+    let first = render(&f);
+    for i in 1..=6 {
+        f.sky.time = i as f32 * 0.1;
+        render(&f);
+    }
+    let last = render(&f);
+    assert!(region_luma(&last, 96, 12, 12, 84, 84) + 2. < region_luma(&first, 96, 12, 12, 84, 84));
+    f.optics.mode = OpticsMode::Standard;
+    render(&f);
+    f.sky.time = 0.;
+    f.optics.mode = OpticsMode::NightVision;
+    assert_eq!(render(&f), first);
+}
