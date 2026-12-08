@@ -5,9 +5,57 @@ fn ribbon(i: FxVary, e: Effect) -> vec4f {
         let body = (1.-smoothstep(0.72, 1., x))*(1.-smoothstep(0.8, 1., abs(i.local.y)));
         return vec4f(e.color.rgb*vec3f(0.9, 0.51, 0.14)*(0.2+pow(max(0., 1.-abs(i.local.y-0.2)), 8.)*2.), body);
     }
-    let rings = select(0., pow(max(0., cos(i.uv.y*110.)), 12.), k==10);
-    let a = exp(-x*x*mix(8., 1., rings));
-    return vec4f(e.color.rgb*(0.7+3.*a+rings), e.color.a*a*(1.-smoothstep(0.94, 1., abs(i.local.y))));
+    let u = i.uv.y;
+    if k==11 || k==6 {
+        let hot = smoothstep(0.15, 0.91, u);
+        let transverse = (i.local.x-4.*u*(1.-u)*i.local.z)/mix(0.20,1.,u);
+        let taper = max(0., 1.-transverse*transverse);
+        let tint = mix(vec3f(1.8, 0.26, 0.035), vec3f(6., 4.8, 2.6), hot*hot);
+        return vec4f(e.color.rgb*tint, e.color.a*taper*taper*hot*(1.-smoothstep(0.9, 1., u)));
+    }
+    let phase = e.param.y;
+    let filament = lattice_noise(vec3f(u*22.-phase, i.local.x*1.7, phase*0.13));
+    let ripple = sin(u*96.-phase*5.+filament*5.);
+    let axis = i.local.x+0.075*ripple;
+    let core = pow(max(0., 1.-abs(axis)/max(0.02, e.core.w)), 7.)*6.;
+    let sheath = exp(-axis*axis*4.5)*(0.65+0.75*filament);
+    let flare = exp(-u*u*1900.)*(0.35+0.65*exp(-x*x*3.));
+    let fade = smoothstep(0., 0.015, u)*(1.-smoothstep(0.91, 1., u));
+    let tint = e.color.rgb*(sheath+flare)+e.core.rgb*(core+2.*flare);
+    return vec4f(tint, fade*min(1.,max(e.color.r,max(e.color.g,e.color.b)))*(1.-smoothstep(0.70, 1., x)));
+
+}
+
+// Trace the analytic torus inside its bounding sphere. This also preserves
+// the tube silhouette when viewing the ring edge-on.
+fn shock_ring(i: FxVary, e: Effect, opaque_z: f32) -> vec4f {
+    let axis = e.axis.xyz-e.origin.xyz;
+    let radius = max(length(axis), 0.0001);
+    let n = axis/radius;
+    let eye = f.eye.xyz-e.origin.xyz;
+    let rd = normalize(i.w-f.eye.xyz);
+    let tube = max(e.origin.w, 0.001);
+    let bound = radius+3.*tube;
+    let mid = -dot(eye, rd);
+    let half_chord = sqrt(max(0., bound*bound-dot(eye+rd*mid, eye+rd*mid)));
+    var t = max(0., mid-half_chord);
+    var closest = bound;
+    var hit = t;
+    for (var j=0; j<40; j++) {
+        let p = eye+rd*t;
+        let axial = dot(p,n);
+        let d = length(vec2f(length(p-axial*n)-radius, axial));
+        if d<closest { closest=d; hit=t; }
+        if d<tube*0.3 || t>mid+half_chord { break; }
+        t+=max(tube*0.2, d-tube*0.25);
+    }
+    let p = eye+rd*hit;
+    let axial = dot(p,n);
+    let normal = normalize(p-radius*normalize(p-n*axial+vec3f(0.000001))+vec3f(0.000001));
+    let rim = pow(1.-abs(dot(normal,rd)), 3.);
+    let glow = exp(-closest*closest/(tube*tube));
+    let z = distance_z(f.eye.xyz+rd*hit);
+    return vec4f(e.color.rgb*(1.6+1.3*rim+2.*glow), glow*smoothstep(0.,tube,opaque_z-z));
 }
 
 fn effect_color(i: FxVary) -> Output {
@@ -17,6 +65,10 @@ fn effect_color(i: FxVary) -> Output {
         discard;
     }
     let z = distance_z(i.w);
+    if k==8 || k==12 {
+        let rain = rain_streak(i,e);
+        return output(rain.rgb,0.11,z,rain.a);
+    }
     let uv = i.pos.xy/f.viewport.xy;
     let scene_z = textureSampleLevel(depths, clamp_sampler, uv, 0.0).g;
     var c: vec4f;
@@ -25,14 +77,17 @@ fn effect_color(i: FxVary) -> Output {
         c = shield_surface(i, e);
     } else if k==1 {
         c = cone(i, e, scene_z);
-    } else if k<6 {
+    } else if k==13 {
+        c = shock_ring(i,e,scene_z);
+        heat = 0.78;
+    } else if k<6 || k>=14 {
         c = cloud(i, e);
-        heat = select(select(0.18, 0.015, k==5), 0.96, k<4);
+        heat = select(select(0.18, 0.015, k==5), 0.96, k<4||k==14||k==15);
     } else {
         c = ribbon(i, e);
-        heat = select(0.94, 0.11, k==7||k==8||k==12);
+        heat = select(0.94, 0.11, k==7);
     }
-    if k!=1 && f.misc.x!=1. {
+    if k!=1 && k!=13 && f.misc.x!=1. {
         c.a*=clamp((scene_z-z)/max(0.06, e.origin.w*0.15), 0., 1.);
     }
     if c.a<0.003 {

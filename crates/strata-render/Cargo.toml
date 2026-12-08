@@ -8,7 +8,9 @@ license.workspace = true
 [dependencies]
 strata-core.workspace = true
 wgpu.workspace = true
-glam.workspace = true
+glam = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
 gltf.workspace = true
 image.workspace = true
 bytemuck.workspace = true

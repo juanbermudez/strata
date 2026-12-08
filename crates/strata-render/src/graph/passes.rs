@@ -181,7 +181,7 @@ impl Graph {
         };
         let empty_light = [PointLight3D::default()];
         let empty_scar = [BoneScar3D::default()];
-        let empty_fx = [[[0.; 4]; 4]];
+        let empty_fx = [EffectRaw::default()];
         let slices: [&[u8]; 4] = [
             bytemuck::cast_slice(pose_slice),
             bytemuck::cast_slice(if lights.is_empty() {
@@ -369,6 +369,9 @@ impl Graph {
                 counts.draw(&mut p, &self.meshes[t.mesh.0], 0, 1);
             }
         }
+        // Thin rain uses the hardware depth test. On tile GPUs it can stay
+        // in the opaque pass without storing multisample attachments to RAM.
+        let needs_soft_depth = fx.iter().any(|e| !matches!(e[3][0] as u32, 8 | 12));
         for mirrored in [true, false] {
             let (layer, pipes, camera, refl) = if mirrored {
                 (&targets.mirror, &self.p.mirror, &reflection, dummy)
@@ -380,7 +383,7 @@ impl Graph {
                 let mut p = begin(
                     e,
                     "opaque HDR",
-                    &layer.colors(CLEAR, fx.is_empty()),
+                    &layer.colors(CLEAR, !needs_soft_depth),
                     Some((&layer.depth, g::LoadOp::Clear(1.))),
                 );
                 p.set_pipeline(&pipes.sky);
@@ -404,8 +407,13 @@ impl Graph {
                         counts.draw(&mut p, mesh, 0, 1);
                     }
                 }
+                if !needs_soft_depth && !fx.is_empty() {
+                    p.set_pipeline(&pipes.fx);
+                    p.set_bind_group(2, &scene, &[]);
+                    counts.draw(&mut p, &self.quad, 0, fx.len() as u32);
+                }
             }
-            if fx.is_empty() {
+            if !needs_soft_depth {
                 continue;
             }
             if let (Some(msaa), Some(nearest)) = (&layer.msaa, &self.p.nearest) {
@@ -463,6 +471,38 @@ impl Graph {
                 }
             }
         }
+        let cabin_groups = if let Some(cabin) = &f.cockpit {
+            let mut cabin_frame = Uniform::new(f, cabin.camera, size, shadow, 2.);
+            let sun = c
+                .view
+                .transform_vector3(f.lighting.direction)
+                .normalize_or(Vec3::Y);
+            cabin_frame.sun_dir = sun.extend(0.).into();
+            let camera = self.frame_binding(d, q, 2, sky_texture, bytemuck::bytes_of(&cabin_frame));
+            let local = self.scene(d, q, 2, cabin.poses, cabin.lights, &[], &[])?;
+            if matches!(f.optics.mode, OpticsMode::Standard) {
+                let world = self.world(d, &self.dummy_depth, dummy, dummy);
+                let mut p = begin(
+                    e,
+                    "near field radiance",
+                    &color(&targets.main.hdr, g::LoadOp::Load),
+                    Some((&targets.near, g::LoadOp::Clear(1.))),
+                );
+                p.set_pipeline(&self.p.cabin_hdr);
+                self.bind_world(
+                    &mut p,
+                    Groups {
+                        camera: &camera,
+                        scene: &local,
+                        world: &world,
+                    },
+                );
+                self.ranges(&mut p, cabin.mesh_ranges, &mut counts);
+            }
+            Some((camera, local))
+        } else {
+            None
+        };
         let post_bind = |source: &g::TextureView,
                          aux: &g::TextureView,
                          bloom: &g::TextureView,
@@ -534,7 +574,8 @@ impl Graph {
             ),
             &mut counts,
         );
-        if let Some(cabin) = &f.cockpit {
+        if let (Some(cabin), Some((camera, local))) = (&f.cockpit, cabin_groups) {
+            let hdr = matches!(f.optics.mode, OpticsMode::Standard);
             draw_screen(
                 e,
                 &self.p.copy,
@@ -542,20 +583,19 @@ impl Graph {
                 post_bind(&targets.exterior, dummy, dummy, dummy),
                 &mut counts,
             );
-            let mut cabin_frame = Uniform::new(f, cabin.camera, size, shadow, 2.);
-            let sun = c
-                .view
-                .transform_vector3(f.lighting.direction)
-                .normalize_or(Vec3::Y);
-            cabin_frame.sun_dir = sun.extend(0.).into();
-            let camera = self.frame_binding(d, q, 2, sky_texture, bytemuck::bytes_of(&cabin_frame));
-            let local = self.scene(d, q, 2, cabin.poses, cabin.lights, &[], &[])?;
             let bindings = self.world(d, &self.dummy_depth, &targets.exterior, dummy);
             let mut p = begin(
                 e,
                 "near field",
                 &color(out, g::LoadOp::Load),
-                Some((&targets.near, g::LoadOp::Clear(1.))),
+                Some((
+                    &targets.near,
+                    if hdr {
+                        g::LoadOp::Load
+                    } else {
+                        g::LoadOp::Clear(1.)
+                    },
+                )),
             );
             p.set_pipeline(&self.p.cabin);
             self.bind_world(
@@ -566,7 +606,9 @@ impl Graph {
                     world: &bindings,
                 },
             );
-            self.ranges(&mut p, cabin.mesh_ranges, &mut counts);
+            if !hdr {
+                self.ranges(&mut p, cabin.mesh_ranges, &mut counts);
+            }
             if let Some((m, idx)) = cabin.canopy {
                 p.set_pipeline(&self.p.canopy);
                 counts.draw(&mut p, &self.meshes[m.0], idx, 1);

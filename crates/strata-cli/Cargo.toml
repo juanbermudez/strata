@@ -16,3 +16,5 @@ strata-spec.workspace = true
 strata-app.workspace = true
 strata-render.workspace = true
 serde.workspace = true
+glam.workspace = true
+image.workspace = true

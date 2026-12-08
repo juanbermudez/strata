@@ -14,7 +14,7 @@ pub struct Vertex44B {
     pub normal: [f32; 3],
     pub tangent: [i16; 4],
     pub uv: [f32; 2],
-    /// Cavity visibility, material tag, reserved, reserved.
+    /// Cavity visibility, emissive accent mask, reserved, reserved.
     pub surface: [u8; 4],
 }
 const _: () = assert!(size_of::<Vertex44B>() == 44);

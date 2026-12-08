@@ -224,7 +224,13 @@ impl WgpuRenderer {
         self.graph.update_vertices(&self.queue, id, first, vertices)
     }
     pub fn register_glb(&mut self, bytes: &[u8]) -> Result<Vec<MeshHandle>, String> {
-        let scene = geometry::load_glb_bytes(bytes)?;
+        self.register_scene(geometry::load_glb_bytes(bytes)?)
+    }
+
+    pub fn register_scene(
+        &mut self,
+        scene: geometry::ImportedScene,
+    ) -> Result<Vec<MeshHandle>, String> {
         let mut handles = std::collections::HashMap::new();
         let mut mats = Vec::new();
         for m in scene.materials {

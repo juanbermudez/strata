@@ -1,9 +1,11 @@
 pub mod device;
 pub mod effects;
+pub mod env_preset;
 pub mod geometry;
 mod graph;
 mod ibl;
 mod ui_texture;
+pub mod vfx;
 pub use ui_texture::encode_ui_rgba;
 pub mod shading;
 pub use device::{GpuRecoveryState, RenderTelemetry, WgpuRenderer};
@@ -26,6 +28,7 @@ pub struct CameraDesc {
     pub eye_pos: Vec3,
     pub near: f32,
     pub far: f32,
+    pub canopy_glass: CanopyGlass,
 }
 impl CameraDesc {
     pub fn perspective(
@@ -44,6 +47,7 @@ impl CameraDesc {
             eye_pos: eye,
             near,
             far,
+            canopy_glass: Default::default(),
         }
     }
 }
@@ -62,7 +66,8 @@ impl Default for LightingParams {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WeatherMode {
     #[default]
     Clear,
@@ -74,6 +79,7 @@ pub enum WeatherMode {
 pub struct WeatherParams {
     pub mode: WeatherMode,
     pub density: f32,
+    pub rain_intensity: f32,
     pub wetness: f32,
 }
 #[derive(Clone, Copy, Debug)]

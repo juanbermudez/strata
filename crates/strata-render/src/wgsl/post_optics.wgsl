@@ -18,8 +18,12 @@ fn downsample(i: Screen, first: bool) -> vec4f {
     var heat = 0.;
     for (var j = 0u;j<4u;j++) {
         let o = vec2f(f32(j&1u), f32(j>>1u))*2.-1.;
-        let s = sample_src(i.uv+o*px);
-        let w = 1./(1.+luma(s));
+        var s = sample_src(i.uv+o*px);
+        if first && f.optics.x!=1. {
+            let peak = max(s.r,max(s.g,s.b));
+            s*=max(0.,peak-1.8)/max(peak,0.001);
+        }
+        let w = 1./(1.+0.035*luma(s));
         total+=s*w;
         wt+=w;
         heat+=select(textureSampleLevel(source, linear, i.uv+o*px, 0.0).a, textureSampleLevel(thermal, linear, i.uv+o*px, 0.0).r, first)*0.25;
@@ -110,12 +114,12 @@ fn filtered(uv: vec2f) -> vec3f {
     var glow = vec3f(0);
     for (var j = 0;j<4;j++) {
         let b = textureSampleLevel(bloom, linear, uv, f32(j)).rgb;
-        glow+=max(b-0.28, vec3f(0))*0.25;
+        glow+=max(b-select(0.,0.28,f.optics.x==1.),vec3f(0))*(0.14+0.075*f32(j));
     }
     var streak = vec3f(0);
     for (var j = 1;j<=6;j++) {
         let off = vec2f(f32(j*j)*2./f.viewport.x, 0);
-        streak+=max(vec3f(0), (textureSampleLevel(bloom, linear, uv+off, 2.0).rgb+textureSampleLevel(bloom, linear, uv-off, 2.0).rgb)*0.5-0.65)/6.;
+        streak+=max(vec3f(0), (textureSampleLevel(bloom, linear, uv+off, 2.0).rgb+textureSampleLevel(bloom, linear, uv-off, 2.0).rgb)*0.5-select(0.,0.65,f.optics.x==1.))*(7.-f32(j))/21.;
     }
     return vec4f(glow*f.lens.y+streak*f.lens.z, 1.);
 }

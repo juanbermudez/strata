@@ -47,6 +47,7 @@ struct Pipes {
     nearest: Option<g::RenderPipeline>,
     shadow: g::RenderPipeline,
     cabin: g::RenderPipeline,
+    cabin_hdr: g::RenderPipeline,
     canopy: g::RenderPipeline,
     glare: g::RenderPipeline,
     extract: g::RenderPipeline,
@@ -194,6 +195,7 @@ impl Pipes {
                 None,
             ),
             cabin: build("mesh", Some("cabin"), &srgb, 1, Some(true), None, None),
+            cabin_hdr: build("mesh", Some("cabin_hdr"), &[HDR], 1, Some(true), None, None),
             canopy: build("mesh", Some("canopy"), &srgb, 1, Some(false), None, None),
             glare: fullscreen("glare_filter", HDR),
             extract: fullscreen("extract", HDR),
@@ -416,7 +418,12 @@ impl Uniform {
             view: view.to_cols_array(),
             shadow: shadow.to_cols_array(),
             eye: eye.extend(s.time).into(),
-            sun_dir: f.lighting.direction.normalize_or(Vec3::Y).extend(0.).into(),
+            sun_dir: f
+                .lighting
+                .direction
+                .normalize_or(Vec3::Y)
+                .extend(w.rain_intensity.clamp(0., 1.))
+                .into(),
             sun: f.lighting.sun.extend(s.aerial_activity).into(),
             horizon: s.horizon.extend(s.water_y).into(),
             zenith: s.zenith.extend(f32::from(s.panorama.is_some())).into(),
@@ -424,21 +431,22 @@ impl Uniform {
                 w.mode as u32 as f32,
                 w.density + density,
                 w.wetness,
-                f.terrain.map_or(w.wetness, |t| t.wetness),
+                // Weather can also wet an otherwise dry terrain surface.
+                f.terrain.map_or(w.wetness, |t| t.wetness.max(w.wetness)),
             ],
             viewport: [size[0] as f32, size[1] as f32, c.near, c.far],
             optics: [o.mode as u32 as f32, o.exposure, o.auto_gain, o.nuc_wipe],
             lens: [o.vignette, o.bloom, o.anamorphic, o.aberration],
             misc: [
                 mode,
-                0.,
-                0.,
+                c.canopy_glass.canopy_wiper_angle.unwrap_or(-4.),
+                c.canopy_glass.canopy_scratches,
                 f.cockpit.as_ref().map_or(0., |c| c.canopy_rain),
             ],
         }
     }
 }
-type EffectRaw = [[f32; 4]; 4];
+type EffectRaw = [[f32; 4]; 5];
 fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
     a.clear();
     for s in f.shields {
@@ -447,6 +455,7 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
             s.hit_direction.normalize_or(Vec3::Y).extend(0.).into(),
             s.color.extend(1.).into(),
             [0., s.ground_y, s.hit_age, 0.],
+            [0.; 4],
         ]);
     }
     for s in f.spotlights {
@@ -455,6 +464,7 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
             s.direction.extend(s.length).into(),
             s.color.extend(s.density).into(),
             [1., 0., 0., 0.],
+            [0.; 4],
         ]);
     }
     for s in f.fx_billboards {
@@ -462,26 +472,54 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
             s.center.extend(s.radius).into(),
             s.velocity.extend(0.).into(),
             s.color.extend(s.opacity).into(),
-            [2. + s.kind as u32 as f32, s.age, 0., 0.],
+            [
+                match s.kind {
+                    ParticleKind::ThrusterPlume => 14.,
+                    ParticleKind::MuzzleFlare => 15.,
+                    ParticleKind::ShockDisc => 16.,
+                    k => 2. + k as u32 as f32,
+                },
+                s.age,
+                0.,
+                0.,
+            ],
+            [0.; 4],
         ]);
     }
     for s in f.fx_beams {
+        let defaults = |tag| (tag, Vec3::ONE, 1., f.sky.time * 18.);
+        let (tag, core, fraction, phase) = match s.kind {
+            BeamKind::Tracer => defaults(9.),
+            BeamKind::Plasma => defaults(10.),
+            BeamKind::Spark => (11., Vec3::ZERO, 0., 0.),
+            BeamKind::SparkArc { bend } => (11., bend, 0., 0.),
+            BeamKind::Rain => defaults(12.),
+            BeamKind::ShockRing => defaults(13.),
+            BeamKind::LayeredPlasma {
+                core_color,
+                core_fraction,
+                phase,
+            } => (10., core_color, core_fraction, phase),
+        };
         a.push([
             s.start.extend(s.width).into(),
             s.end.extend(0.).into(),
             s.color.extend(1.).into(),
-            [9. + s.kind as u32 as f32, 0., 0., 0.],
+            [tag, phase, 0., 0.],
+            core.extend(fraction).into(),
         ]);
     }
-    let drops = match f.sky.weather.mode {
+    let default_drops = match f.sky.weather.mode {
         WeatherMode::Rain => 72,
         WeatherMode::Storm => 160,
         _ => 0,
     };
+    let drops =
+        default_drops.max((160. * f.sky.weather.rain_intensity.clamp(0., 1.)).ceil() as u32);
     for i in 0..drops {
         // Wrap a deterministic field around the camera as it crosses cells.
         let hash = |salt: u32| {
-            let mut n = (i as u32).wrapping_mul(0x85ebca6b) ^ salt;
+            let mut n = i.wrapping_mul(0x85ebca6b) ^ salt;
             n = (n ^ (n >> 16)).wrapping_mul(0xc2b2ae35);
             (n ^ (n >> 13)) as f32 / u32::MAX as f32
         };
@@ -500,6 +538,7 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
             (pos + velocity * 0.021).extend(0.).into(),
             [0.38, 0.52, 0.62, 0.25],
             [12., 0., 0., 0.],
+            [0.; 4],
         ]);
     }
     a.sort_by(|a, b| {
