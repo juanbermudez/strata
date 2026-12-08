@@ -1,0 +1,25 @@
+{
+  "layers": [
+    {
+      "type": "beam_ribbon", "lifetime": 0.60, "length": 6.8,
+      "core_width": 0.27, "core_color": [1, 1, 1],
+      "sheath_width": 0.37, "sheath_color": [0.045, 1.7, 3.9], "noise_speed": 24,
+      "intensity": [[0,0.32], [0.05,1], [0.25,0.94], [0.55,0.30], [1,0]]
+    },
+    {
+      "type": "shock_ring", "lifetime": 0.66, "count": 6, "spacing": 0.95,
+      "start_radius": 0.12, "end_radius": 0.59, "thickness": 0.040,
+      "color": [0.03,1.35,2.85], "drift_speed": 2.5, "intensity": [[0,1], [0.28,1], [1,0]]
+    },
+    {
+      "type": "volumetric_plume", "kind": "muzzle_flare", "lifetime": 0.20, "count": 1,
+      "tint": [1,2.1,3.2], "spread": 0, "upward_loft": 0, "min_deck_clearance": 0.015,
+      "radius": [[0,0.23], [0.16,0.76], [1,0.2]], "opacity": [[0,1], [0.28,1], [1,0]]
+    },
+    {
+      "type": "spark_arc", "lifetime": 0.62, "count": 26, "speed_min": 2.4, "speed_max": 8.5,
+      "gravity": 10, "streak_length": 0.24, "drag": 1.2, "color": [1,0.81,0.58], "intensity": [[0,1], [0.28,1], [1,0]]
+    },
+    { "type": "flash_light", "lifetime": 0.62, "radius": 11, "color": [0.16,0.7,1], "peak_intensity": 35, "decay_rate": 5 }
+  ]
+}

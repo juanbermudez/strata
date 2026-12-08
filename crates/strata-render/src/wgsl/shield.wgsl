@@ -13,6 +13,7 @@ struct FxVary {
     let right = vec3f(f.view[0].x, f.view[1].x, f.view[2].x);
     let up = vec3f(f.view[0].y, f.view[1].y, f.view[2].y);
     var w = origin;
+    var local = v.pos;
     if kind==0 {
         let dist = distance(normalize(v.pos), e.axis.xyz);
         let wave = exp(-pow((dist-e.param.z)*7., 2.))*exp(-e.param.z*1.5);
@@ -21,21 +22,30 @@ struct FxVary {
         let axis = normalize(e.axis.xyz);
         let side = normalize(cross(axis, select(vec3f(0, 1, 0), vec3f(1, 0, 0), abs(axis.y)>0.95)));
         w+=axis*(0.5-v.pos.y)*e.axis.w+(side*v.pos.x+cross(axis, side)*v.pos.z)*e.origin.w;
-    } else if kind>=9 {
+    } else if kind==13 {
+        let bound = distance(e.axis.xyz, origin)+3.*e.origin.w;
+        w+=(right*v.pos.x+up*v.pos.y)*bound;
+    } else if kind==16 {
+        w+=vec3f(v.pos.x, 0., v.pos.y)*e.origin.w;
+    } else if kind>=9 && kind<=12 {
         let dir = e.axis.xyz-origin;
         let across = normalize(cross(normalize(dir), normalize(f.eye.xyz-origin))+right*0.00001);
-        w+=dir*v.uv.y+across*v.pos.x*e.origin.w*mix(1., 0.24, v.uv.y);
+        if kind==11 {
+            local.z = dot(across,e.core.xyz)/max(e.origin.w,0.0001);
+            local.x *= 1.+abs(local.z);
+        }
+        w+=dir*v.uv.y+across*local.x*e.origin.w;
     } else {
         var a = right;
         var b = up;
         var stretch = 1.;
-        if kind==6||kind==8 {
+        if kind==6||kind==8||kind==14 {
             let dir = e.axis.xyz;
             let rel = vec2f(dot(dir, right), dot(dir, up));
             let t = normalize(rel+vec2f(0.00001, 0));
             b = right*t.x+up*t.y;
             a = right*t.y-up*t.x;
-            stretch = 1.+length(rel)*0.2;
+            stretch = select(1.+length(rel)*0.2, 2.8, kind==14);
         }
         if kind==7 {
             let angle = e.param.y*9.;
@@ -45,7 +55,7 @@ struct FxVary {
         }
         w+=(a*v.pos.x+b*v.pos.y*stretch)*e.origin.w;
     }
-    return FxVary(f.vp*vec4f(w, 1), w, v.pos, v.uv, i);
+    return FxVary(f.vp*vec4f(w, 1), w, local, v.uv, i);
 }
 
 fn shield_surface(i: FxVary, e: Effect) -> vec4f {

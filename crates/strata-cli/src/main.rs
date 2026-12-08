@@ -1,5 +1,7 @@
+mod lookdev;
+mod stage;
 mod ui_lab;
-
+mod vfx_lab;
 use std::{
     env, fs,
     io::Write,
@@ -15,7 +17,7 @@ use strata_server::{ServerConfig, ShardDrainState};
 const FIXTURE_TICKS: u32 = 120;
 const FIXTURE_HASH: u64 = 0xce55_a5f5_6b9e_bc2f;
 const USAGE: &str =
-    "usage: strata verify | sim [--ticks N] | pack [--lint] PATH | init DIR | dev [--port PORT] [--headless [--ticks N]] | ui-lab --out PATH [--width W] [--height H]";
+    "usage: strata verify | sim [--ticks N] | pack [--lint] PATH | init DIR | dev [--port PORT] [--headless [--ticks N]] | ui-lab --out PNG [--width W] [--height H] | vfx-lab <FILE | --builtin energy-beam|detonation> --out PNG | lookdev --out PNG [--glb FILE] [--interior] [--ref IMAGE]";
 use strata_render::FramePacket;
 fn fixture(ticks: u32) -> u64 {
     let mut rng = Pcg32::from_seed(1);
@@ -193,6 +195,8 @@ fn main() -> Result<(), String> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["verify"] => verify(),
+        ["vfx-lab", rest @ ..] => vfx_lab::run(rest),
+        ["lookdev", rest @ ..] => lookdev::run(rest),
         ["sim"] => {
             println!("{:016x}", fixture(FIXTURE_TICKS));
             Ok(())

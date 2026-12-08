@@ -58,6 +58,17 @@ pub enum BeamKind {
     Plasma,
     Spark,
     Rain,
+    ShockRing,
+    /// Offset of the curved streak midpoint from the straight chord.
+    SparkArc {
+        bend: Vec3,
+    },
+    /// Recipe-controlled variant of the plasma shader.
+    LayeredPlasma {
+        core_color: Vec3,
+        core_fraction: f32,
+        phase: f32,
+    },
 }
 #[derive(Clone, Copy, Debug)]
 pub struct BeamFx3D {
@@ -76,6 +87,9 @@ pub enum ParticleKind {
     Spark,
     Casing,
     Rain,
+    ThrusterPlume,
+    MuzzleFlare,
+    ShockDisc,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct BillboardFx3D {
@@ -92,6 +106,19 @@ pub type VfxParticle = BillboardFx3D;
 pub struct DisplayQuad {
     pub transform: Mat4,
     pub texture: TextureHandle,
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CanopyGlass {
+    /// Radians from vertical about the lower pivot. None parks the wiper.
+    pub canopy_wiper_angle: Option<f32>,
+    pub canopy_scratches: f32,
+}
+
+impl CockpitPassDesc<'_> {
+    pub fn with_glass(mut self, glass: CanopyGlass) -> Self {
+        self.camera.canopy_glass = glass;
+        self
+    }
 }
 pub struct CockpitPassDesc<'a> {
     pub camera: CameraDesc,

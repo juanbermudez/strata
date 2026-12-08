@@ -110,7 +110,12 @@ fn shade(i: Vary, ground: bool) -> Output {
         let ripple = vec2f(sin(i.world.z*33.+f.eye.w), cos(i.world.x*41.-f.eye.w))*0.0015*f.weather.w;
         color = mix(color, textureSampleLevel(planar, clamp_sampler, i.pos.xy/f.viewport.xy+ripple+n.xz*0.025, 0.0).rgb, wet*(0.14+0.78*pow(1.-nv, 3.)));
     }
-    color+=mat.emission.rgb*textureSample(emissive, surf_sampler, uv).rgb;
+    let emission_map = textureSample(emissive, surf_sampler, uv).rgb;
+    color+=mat.emission.rgb*emission_map;
+    // The accent mask opts a surface into per-instance emission.
+    let accent_tint = select(base, mat.emission.rgb, any(mat.emission.rgb>vec3f(0)));
+    color+=accent_tint*emission_map*max(p.m1.w, 0.)*i.accent;
+    color*=mix(0.72, 1., clamp(ao, 0., 1.));
     var heat = max(mat.factors.z, p.m0.z);
     for (var j = 0u;j<arrayLength(&scars);j++) {
         let s = scars[j];

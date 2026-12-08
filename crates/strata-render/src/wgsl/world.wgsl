@@ -40,7 +40,8 @@ struct Effect {
     origin: vec4f,
     axis: vec4f,
     color: vec4f,
-    param: vec4f
+    param: vec4f,
+    core: vec4f
 }
 
 @group(2) @binding(0) var<storage, read> poses: array<Pose>;
@@ -72,7 +73,8 @@ struct Vary {
     @location(4) uv: vec2f,
     @location(5) ao: f32,
     @location(6) @interpolate(flat) index: u32,
-    @location(7) local_n: vec3f
+    @location(7) local_n: vec3f,
+    @location(8) accent: f32
 }
 
 fn transform(p: Pose, v: vec3f) -> vec3f {
@@ -88,7 +90,7 @@ fn transform(p: Pose, v: vec3f) -> vec3f {
     let s = sign(determinant(m));
     let n = normalize(adj*v.normal)*s;
     let t = m*v.tangent.xyz;
-    return Vary(f.vp*vec4f(w, 1), w, v.pos, n, vec4f(normalize(t-n*dot(n, t)), v.tangent.w*s), v.uv, v.surface.x, i, v.normal);
+    return Vary(f.vp*vec4f(w, 1), w, v.pos, n, vec4f(normalize(t-n*dot(n, t)), v.tangent.w*s), v.uv, v.surface.x, i, v.normal, v.surface.y);
 }
 
 @vertex fn shadow_vertex(v: Vertex, @builtin(instance_index) i: u32) -> @builtin(position) vec4f {
