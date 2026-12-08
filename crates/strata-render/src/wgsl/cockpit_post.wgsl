@@ -1,5 +1,5 @@
 @fragment fn cabin(i: Vary) -> @location(0) vec4f {
-    return vec4f(aces(shade(i, false).color.rgb), 1);
+    return vec4f(tonemap_filmic(shade(i, false).color.rgb), 1);
 }
 
 @fragment fn cabin_hdr(i: Vary) -> @location(0) vec4f {

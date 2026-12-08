@@ -18,6 +18,11 @@ pub struct EnvironmentPreset {
     pub bloom: f32,
     pub anamorphic: f32,
     pub vignette: f32,
+    pub tonemap: TonemapMode,
+    pub auto_exposure: f32,
+    pub gtao_strength: f32,
+    pub volumetric_fog: f32,
+    pub ssr_strength: f32,
 }
 
 impl Default for EnvironmentPreset {
@@ -39,6 +44,11 @@ impl Default for EnvironmentPreset {
             bloom: lens.bloom,
             anamorphic: lens.anamorphic,
             vignette: lens.vignette,
+            tonemap: lens.tonemap,
+            auto_exposure: lens.auto_exposure,
+            gtao_strength: lens.gtao_strength,
+            volumetric_fog: lens.volumetric_fog,
+            ssr_strength: lens.ssr_strength,
         }
     }
 }
@@ -52,6 +62,10 @@ impl EnvironmentPreset {
             || p.exposure < 0.
             || p.bloom < 0.
             || p.anamorphic < 0.
+            || p.auto_exposure < 0.
+            || p.gtao_strength < 0.
+            || p.volumetric_fog < 0.
+            || p.ssr_strength < 0.
             || [p.wetness, p.rain_intensity, p.vignette]
                 .iter()
                 .any(|x| !(0. ..=1.).contains(x))
@@ -82,5 +96,10 @@ impl EnvironmentPreset {
         frame.optics.bloom = self.bloom;
         frame.optics.anamorphic = self.anamorphic;
         frame.optics.vignette = self.vignette;
+        frame.optics.tonemap = self.tonemap;
+        frame.optics.auto_exposure = self.auto_exposure;
+        frame.optics.gtao_strength = self.gtao_strength;
+        frame.optics.volumetric_fog = self.volumetric_fog;
+        frame.optics.ssr_strength = self.ssr_strength;
     }
 }

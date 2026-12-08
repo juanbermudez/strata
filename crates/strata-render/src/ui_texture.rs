@@ -23,6 +23,10 @@ pub fn encode_ui_rgba(source: &[u8], destination: &mut [u8]) {
     });
     for (pixel, out) in source.chunks_exact(4).zip(destination.chunks_exact_mut(4)) {
         let alpha = pixel[3];
+        if alpha == 0 {
+            out.copy_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
         if alpha == 255 {
             out.copy_from_slice(pixel);
             continue;

@@ -233,8 +233,37 @@ impl Cabin {
     }
 }
 
+fn report_albedo_calibration(sheet: &RgbaImage) {
+    let mut total = 0u64;
+    let mut under = 0u64;
+    let mut over = 0u64;
+    for px in sheet.pixels() {
+        let [r, g, b, _] = px.0;
+        // Skip neutral calibration backdrop (dark grey ~80,80,80 in sRGB).
+        if r.abs_diff(g) <= 6 && g.abs_diff(b) <= 6 && r < 96 {
+            continue;
+        }
+        total += 1;
+        if b > 180 && r < 90 && g < 160 {
+            under += 1;
+        } else if r > 180 && b < 90 && g < 130 {
+            over += 1;
+        }
+    }
+    let denom = total.max(1) as f64;
+    let valid = total.saturating_sub(under + over);
+    println!(
+        "albedo-calibration: samples={} valid={:.1}% under_dark={:.1}% over_bright={:.1}%",
+        total,
+        (valid as f64 / denom) * 100.0,
+        (under as f64 / denom) * 100.0,
+        (over as f64 / denom) * 100.0,
+    );
+}
+
 pub fn run(mut args: &[&str]) -> Result<(), String> {
-    let (mut output, mut glb, mut reference, mut interior) = (None, None, None, false);
+    let (mut output, mut glb, mut hdr_path, mut reference, mut interior, mut debug_albedo, mut tonemap) =
+        (None, None, None, None, false, false, None);
     while !args.is_empty() {
         args = match args {
             ["--out", p, rest @ ..] if output.is_none() => {
@@ -245,12 +274,29 @@ pub fn run(mut args: &[&str]) -> Result<(), String> {
                 glb = Some(*p);
                 rest
             }
+            ["--hdr", p, rest @ ..] if hdr_path.is_none() => {
+                hdr_path = Some(*p);
+                rest
+            }
             ["--ref", p, rest @ ..] if reference.is_none() => {
                 reference = Some(*p);
                 rest
             }
+            ["--tonemap", mode, rest @ ..] if tonemap.is_none() => {
+                tonemap = Some(match *mode {
+                    "aces" => TonemapMode::Aces,
+                    "agx" => TonemapMode::Agx,
+                    "agx-punchy" | "agx_punchy" => TonemapMode::AgxPunchy,
+                    _ => return Err(format!("unknown tonemap mode {mode} (expected aces|agx|agx-punchy)")),
+                });
+                rest
+            }
             ["--interior", rest @ ..] if !interior => {
                 interior = true;
+                rest
+            }
+            ["--debug-albedo", rest @ ..] if !debug_albedo => {
+                debug_albedo = true;
                 rest
             }
             _ => return Err(crate::USAGE.into()),
@@ -258,6 +304,12 @@ pub fn run(mut args: &[&str]) -> Result<(), String> {
     }
     let path = output.ok_or("missing --out")?;
     let mut stage = Stage::open()?;
+    let hdr_sky = if let Some(file) = hdr_path {
+        let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+        Some(stage.gpu.register_hdr_texture(&bytes)?)
+    } else {
+        None
+    };
     let (height, distance) = subject(&mut stage, glb)?;
     stage.objects.batch();
     let cabin = interior.then(|| Cabin::new(&mut stage)).transpose()?;
@@ -275,11 +327,21 @@ pub fn run(mut args: &[&str]) -> Result<(), String> {
             a.cos() * distance,
         );
         let mut frame = stage.frame(camera(eye, Vec3::Y * height), t * 1.5);
+        if let Some(pano) = hdr_sky {
+            frame.sky.panorama = Some(pano);
+        }
+        if let Some(tm) = tonemap {
+            frame.optics.tonemap = tm;
+        }
+        frame.debug_albedo = debug_albedo;
         if let Some(c) = &cabin {
             frame.sky.weather.rain_intensity = 0.85;
             frame.cockpit = Some(c.pass(t));
         }
         stage.tile(&frame, &mut sheet, j)?;
+    }
+    if debug_albedo {
+        report_albedo_calibration(&sheet);
     }
     if let Some(file) = reference {
         let img = image::open(file).map_err(|e| format!("{file}: {e}"))?;

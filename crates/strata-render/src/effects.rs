@@ -9,6 +9,15 @@ pub enum OpticsMode {
     ThermalWhiteHot,
     ThermalIronbow,
 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TonemapMode {
+    #[default]
+    Aces,
+    Agx,
+    AgxPunchy,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct OpticsParams {
     pub mode: OpticsMode,
@@ -19,7 +28,18 @@ pub struct OpticsParams {
     pub bloom: f32,
     pub anamorphic: f32,
     pub aberration: f32,
+    /// Filmic display transform (`Aces`, `Agx`, or `AgxPunchy`).
+    pub tonemap: TonemapMode,
+    /// Temporal EV100 auto-exposure adaptation rate (`0.0` = fixed deterministic exposure; `> 0.0` = smooth eye adaptation).
+    pub auto_exposure: f32,
+    /// Half-resolution GTAO & screen-space sun contact shadow intensity (`0.0` disables; default `1.0`).
+    pub gtao_strength: f32,
+    /// Half-resolution volumetric light-shaft & battle-mist intensity multiplier (`0.0` disables; default `1.0`).
+    pub volumetric_fog: f32,
+    /// Screen-space wet puddle & glossy surface reflection strength (`0.0` disables; default `1.0`).
+    pub ssr_strength: f32,
 }
+pub type OpticsDesc = OpticsParams;
 impl Default for OpticsParams {
     fn default() -> Self {
         Self {
@@ -31,6 +51,11 @@ impl Default for OpticsParams {
             bloom: 0.13,
             anamorphic: 0.08,
             aberration: 0.001,
+            tonemap: TonemapMode::default(),
+            auto_exposure: 0.,
+            gtao_strength: 1.,
+            volumetric_fog: 1.,
+            ssr_strength: 1.,
         }
     }
 }

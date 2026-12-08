@@ -132,3 +132,33 @@ fn ui_lab_renders_metal_showcase_png() {
     assert_eq!((w, h), (640, 360));
     assert!(bytes.len() > 20_000, "unexpectedly tiny PNG ({} bytes)", bytes.len());
 }
+
+#[test]
+fn lookdev_renders_standard_and_debug_albedo_sheets() {
+    let fixture = FixtureDir::new();
+    let std_png = fixture.0.join("lookdev_std.png");
+    let dbg_png = fixture.0.join("lookdev_albedo.png");
+
+    let std_out = run(&["lookdev", "--out", std_png.to_str().unwrap()]);
+    assert!(std_out.status.success(), "{}", stderr(&std_out));
+    assert!(std_png.is_file());
+    let std_bytes = fs::read(&std_png).unwrap();
+    assert_eq!(&std_bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+    let dbg_out = run(&[
+        "lookdev",
+        "--debug-albedo",
+        "--out",
+        dbg_png.to_str().unwrap(),
+    ]);
+    assert!(dbg_out.status.success(), "{}", stderr(&dbg_out));
+    assert!(
+        stdout(&dbg_out).contains("albedo-calibration:"),
+        "expected albedo calibration summary in stdout, got: {}",
+        stdout(&dbg_out)
+    );
+    assert!(dbg_png.is_file());
+    let dbg_bytes = fs::read(&dbg_png).unwrap();
+    assert_eq!(&dbg_bytes[..8], b"\x89PNG\r\n\x1a\n");
+    assert_ne!(std_bytes, dbg_bytes);
+}

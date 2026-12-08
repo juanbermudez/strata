@@ -6,23 +6,27 @@ fn ribbon(i: FxVary, e: Effect) -> vec4f {
         return vec4f(e.color.rgb*vec3f(0.9, 0.51, 0.14)*(0.2+pow(max(0., 1.-abs(i.local.y-0.2)), 8.)*2.), body);
     }
     let u = i.uv.y;
-    if k==11 || k==6 {
-        let hot = smoothstep(0.15, 0.91, u);
-        let transverse = (i.local.x-4.*u*(1.-u)*i.local.z)/mix(0.20,1.,u);
-        let taper = max(0., 1.-transverse*transverse);
-        let tint = mix(vec3f(1.8, 0.26, 0.035), vec3f(6., 4.8, 2.6), hot*hot);
-        return vec4f(e.color.rgb*tint, e.color.a*taper*taper*hot*(1.-smoothstep(0.9, 1., u)));
+    if k == 11 || k == 6 {
+        // Crisp velocity-stretched HDR incandescent ballistic embers (8.0-24.0 linear peak driving filmic bloom trails).
+        let hot = smoothstep(0.10, 0.94, u);
+        let transverse = (i.local.x - 4.0 * u * (1.0 - u) * i.local.z) / mix(0.16, 1.0, u);
+        let taper = max(0.0, 1.0 - transverse * transverse);
+        let core = pow(taper, 3.0) * pow(hot, 2.2);
+        let tail_col = vec3f(3.2, 0.42, 0.04);
+        let head_col = vec3f(22.0, 16.5, 8.8);
+        let tint = mix(tail_col, head_col, core);
+        return vec4f(e.color.rgb * tint, e.color.a * taper * taper * hot * (1.0 - smoothstep(0.92, 1.0, u)));
     }
     let phase = e.param.y;
-    let filament = lattice_noise(vec3f(u*22.-phase, i.local.x*1.7, phase*0.13));
+    let filament = lattice_noise(vec3f(u*26.-phase, i.local.x*2.1, phase*0.17));
     let ripple = sin(u*96.-phase*5.+filament*5.);
-    let axis = i.local.x+0.075*ripple;
-    let core = pow(max(0., 1.-abs(axis)/max(0.02, e.core.w)), 7.)*6.;
-    let sheath = exp(-axis*axis*4.5)*(0.65+0.75*filament);
-    let flare = exp(-u*u*1900.)*(0.35+0.65*exp(-x*x*3.));
-    let fade = smoothstep(0., 0.015, u)*(1.-smoothstep(0.91, 1., u));
-    let tint = e.color.rgb*(sheath+flare)+e.core.rgb*(core+2.*flare);
-    return vec4f(tint, fade*min(1.,max(e.color.r,max(e.color.g,e.color.b)))*(1.-smoothstep(0.70, 1., x)));
+    let axis = i.local.x+0.045*ripple;
+    let core = pow(max(0., 1.-abs(axis)/max(0.02, e.core.w)), 9.)*7.5;
+    let sheath = exp(-axis*axis*7.2)*(0.40+0.60*filament);
+    let flare = exp(-u*u*2200.)*(0.30+0.65*exp(-x*x*4.5));
+    let fade = smoothstep(0., 0.015, u)*(1.-smoothstep(0.90, 1., u));
+    let tint = e.color.rgb*(sheath+flare*0.65)+e.core.rgb*(core+1.6*flare);
+    return vec4f(tint, fade*min(1.,max(e.color.r,max(e.color.g,e.color.b)))*(1.-smoothstep(0.62, 1., x)));
 
 }
 
@@ -52,10 +56,13 @@ fn shock_ring(i: FxVary, e: Effect, opaque_z: f32) -> vec4f {
     let p = eye+rd*hit;
     let axial = dot(p,n);
     let normal = normalize(p-radius*normalize(p-n*axial+vec3f(0.000001))+vec3f(0.000001));
-    let rim = pow(1.-abs(dot(normal,rd)), 3.);
-    let glow = exp(-closest*closest/(tube*tube));
+    let rim = pow(1.-abs(dot(normal,rd)), 2.2);
+    let wisp = 0.62 + 0.55 * lattice_noise(p * 3.8 + vec3f(0.0, f.eye.w * 2.5, 0.0));
+    let glow = exp(-closest*closest/(tube*tube*0.85)) * wisp;
     let z = distance_z(f.eye.xyz+rd*hit);
-    return vec4f(e.color.rgb*(1.6+1.3*rim+2.*glow), glow*smoothstep(0.,tube,opaque_z-z));
+    let vapor_col = e.color.rgb * (0.78 + 0.72 * rim + 0.95 * glow);
+    let vapor_alpha = clamp(glow * 0.40, 0.0, 0.62) * smoothstep(0., tube, opaque_z-z);
+    return vec4f(vapor_col, vapor_alpha);
 }
 
 fn effect_color(i: FxVary) -> Output {
@@ -87,8 +94,9 @@ fn effect_color(i: FxVary) -> Output {
         c = ribbon(i, e);
         heat = select(0.94, 0.11, k==7);
     }
-    if k!=1 && k!=13 && f.misc.x!=1. {
-        c.a*=clamp((scene_z-z)/max(0.06, e.origin.w*0.15), 0., 1.);
+    if k != 1 && k != 13 && f.misc.x != 1.0 {
+        let soft_radius = max(0.08, e.origin.w * 0.35);
+        c.a *= smoothstep(0.0, soft_radius, scene_z - z);
     }
     if c.a<0.003 {
         discard;

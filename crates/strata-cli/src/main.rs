@@ -17,7 +17,7 @@ use strata_server::{ServerConfig, ShardDrainState};
 const FIXTURE_TICKS: u32 = 120;
 const FIXTURE_HASH: u64 = 0xce55_a5f5_6b9e_bc2f;
 const USAGE: &str =
-    "usage: strata verify | sim [--ticks N] | pack [--lint] PATH | init DIR | dev [--port PORT] [--headless [--ticks N]] | ui-lab --out PNG [--width W] [--height H] | vfx-lab <FILE | --builtin energy-beam|detonation> --out PNG | lookdev --out PNG [--glb FILE] [--interior] [--ref IMAGE]";
+    "usage: strata verify | sim [--ticks N] | pack [--lint] PATH | init DIR | dev [--port PORT] [--headless [--ticks N]] | ui-lab --out PNG [--width W] [--height H] | vfx-lab <FILE | --builtin energy-beam|detonation> --out PNG [--tonemap aces|agx|agx-punchy] | lookdev --out PNG [--glb FILE] [--hdr FILE] [--tonemap aces|agx|agx-punchy] [--interior] [--debug-albedo] [--ref IMAGE]";
 use strata_render::FramePacket;
 fn fixture(ticks: u32) -> u64 {
     let mut rng = Pcg32::from_seed(1);

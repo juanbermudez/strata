@@ -100,7 +100,13 @@ impl Graph {
         }
         Ok(())
     }
-    fn frame(&self, d: &g::Device, u: &Uniform, panorama: &g::TextureView) -> g::BindGroup {
+    fn frame(
+        &self,
+        d: &g::Device,
+        u: &Uniform,
+        panorama: &g::TextureView,
+        equirect: bool,
+    ) -> g::BindGroup {
         let buf = upload(
             d,
             "frame",
@@ -113,16 +119,22 @@ impl Graph {
             &[
                 buf.as_entire_binding(),
                 view(panorama),
-                g::BindingResource::Sampler(&self.clamp),
+                g::BindingResource::Sampler(if equirect {
+                    &self.equirect
+                } else {
+                    &self.clamp
+                }),
             ],
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn frame_binding(
         &self,
         d: &g::Device,
         q: &g::Queue,
         slot: usize,
         texture: TextureHandle,
+        equirect: bool,
         bytes: &[u8],
     ) -> g::BindGroup {
         let texture = &self.textures[texture.0].view;
@@ -132,7 +144,7 @@ impl Graph {
         }
         let entry = &mut bindings[slot];
         if let Some(b) = entry {
-            if &b.texture == texture && b.bytes.len() == bytes.len() {
+            if &b.texture == texture && b.equirect == equirect && b.bytes.len() == bytes.len() {
                 if b.bytes != bytes {
                     q.write_buffer(&b.uniform, 0, bytes);
                     b.bytes.copy_from_slice(bytes);
@@ -152,11 +164,16 @@ impl Graph {
             &[
                 uniform.as_entire_binding(),
                 view(texture),
-                g::BindingResource::Sampler(&self.clamp),
+                g::BindingResource::Sampler(if equirect {
+                    &self.equirect
+                } else {
+                    &self.clamp
+                }),
             ],
         );
         *entry = Some(FrameBinding {
             texture: texture.clone(),
+            equirect,
             uniform,
             group: group.clone(),
             bytes: bytes.to_vec(),
@@ -231,7 +248,12 @@ impl Graph {
         shadow: &g::TextureView,
         refl: &g::TextureView,
         depth: &g::TextureView,
+        ao_contact: &g::TextureView,
     ) -> g::BindGroup {
+        let (detail_norm, detail_rough) = match self.detail_atlas {
+            Some((norm, rough)) => (&self.textures[norm.0].view, &self.textures[rough.0].view),
+            None => (&self.textures[1].view, &self.neutral_gray),
+        };
         bind(
             d,
             &self.layouts.world,
@@ -242,8 +264,83 @@ impl Graph {
                 g::BindingResource::Sampler(&self.clamp),
                 view(depth),
                 view(&self.lattice),
+                view(detail_norm),
+                view(detail_rough),
+                view(ao_contact),
             ],
         )
+    }
+    fn decal_group(
+        &self,
+        d: &g::Device,
+        q: &g::Queue,
+        env: &Environment,
+        decals: &[DecalDesc],
+    ) -> Result<g::BindGroup, String> {
+        let gpu_decals: Vec<DecalGpu> = decals
+            .iter()
+            .map(|dc| DecalGpu {
+                pos_yaw: [dc.position[0], dc.position[1], dc.position[2], dc.yaw],
+                extents_slot: [
+                    dc.half_extents[0].max(0.01),
+                    dc.half_extents[1].max(0.01),
+                    dc.half_extents[2].max(0.01),
+                    dc.slot as f32,
+                ],
+                params: [dc.opacity.clamp(0.0, 1.0), dc.emissive_gain.max(0.0), 0.0, 0.0],
+            })
+            .collect();
+        let bytes: &[u8] = bytemuck::cast_slice(&gpu_decals);
+        if bytes.len() > d.limits().max_storage_buffer_binding_size as usize {
+            return Err("decal storage exceeds binding limit".into());
+        }
+        let needed = bytes.len().max(48) as u64;
+        let mut slot = self.decal_buf.lock().unwrap();
+        if slot.as_ref().is_none_or(|b| b.size() < needed) {
+            *slot = Some(d.create_buffer(&g::BufferDescriptor {
+                label: Some("decal storage"),
+                size: needed.next_power_of_two().min(d.limits().max_buffer_size),
+                usage: g::BufferUsages::STORAGE | g::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let buf = slot.as_ref().unwrap();
+        q.write_buffer(buf, 0, bytes);
+
+        let (alb, norm, arm, em) = match self.decal_atlas {
+            Some([a, n, r, e]) => (
+                &self.textures[a.0].view,
+                &self.textures[n.0].view,
+                &self.textures[r.0].view,
+                &self.textures[e.0].view,
+            ),
+            None => (
+                &self.textures[0].view,
+                &self.textures[1].view,
+                &self.neutral_arm,
+                &self.black_tex,
+            ),
+        };
+        Ok(bind(
+            d,
+            &self.layouts.decal_atlas,
+            &[
+                g::BindingResource::Buffer(g::BufferBinding {
+                    buffer: buf,
+                    offset: 0,
+                    size: g::BufferSize::new(bytes.len() as u64),
+                }),
+                view(alb),
+                view(norm),
+                view(arm),
+                view(em),
+                self.decal_meta.as_entire_binding(),
+                g::BindingResource::Sampler(&self.clamp),
+                view(&env.cube_view),
+                view(&env.brdf),
+                env.sh.as_entire_binding(),
+            ],
+        ))
     }
     fn bind_world(&self, p: &mut g::RenderPass, g: Groups) {
         p.set_bind_group(0, g.camera, &[]);
@@ -258,6 +355,68 @@ impl Graph {
             counts.draw(p, m, start, n);
         }
     }
+    fn ranges_world(
+        &self,
+        p: &mut g::RenderPass,
+        opaque_pipe: &g::RenderPipeline,
+        cutout_pipe: &g::RenderPipeline,
+        ranges: &[MeshRange],
+        counts: &mut Counts,
+    ) {
+        let mut has_cutout = false;
+        p.set_pipeline(opaque_pipe);
+        for &(h, start, n) in ranges {
+            let m = &self.meshes[h.0];
+            let mat = &self.materials[m.material.0];
+            if mat.desc.alpha_cutoff > 0.0 {
+                has_cutout = true;
+                continue;
+            }
+            p.set_bind_group(1, &mat.binding, &[]);
+            counts.draw(p, m, start, n);
+        }
+        if has_cutout {
+            p.set_pipeline(cutout_pipe);
+            for &(h, start, n) in ranges {
+                let m = &self.meshes[h.0];
+                let mat = &self.materials[m.material.0];
+                if mat.desc.alpha_cutoff <= 0.0 {
+                    continue;
+                }
+                p.set_bind_group(1, &mat.binding, &[]);
+                counts.draw(p, m, start, n);
+            }
+        }
+    }
+    fn ranges_depth_only(
+        &self,
+        p: &mut g::RenderPass,
+        cutout_pipe: &g::RenderPipeline,
+        ranges: &[MeshRange],
+        counts: &mut Counts,
+    ) {
+        let mut has_cutout = false;
+        for &(h, start, n) in ranges {
+            let m = &self.meshes[h.0];
+            if self.materials[m.material.0].desc.alpha_cutoff > 0.0 {
+                has_cutout = true;
+                continue;
+            }
+            counts.draw(p, m, start, n);
+        }
+        if has_cutout {
+            p.set_pipeline(cutout_pipe);
+            for &(h, start, n) in ranges {
+                let m = &self.meshes[h.0];
+                let mat = &self.materials[m.material.0];
+                if mat.desc.alpha_cutoff <= 0.0 {
+                    continue;
+                }
+                p.set_bind_group(1, &mat.binding, &[]);
+                counts.draw(p, m, start, n);
+            }
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     fn environment(
         &self,
@@ -268,6 +427,7 @@ impl Graph {
         f: &FramePacket,
         u: Uniform,
         panorama: &g::TextureView,
+        is_hdr: bool,
         counts: &mut Counts,
     ) {
         let mut key = [0; 13];
@@ -284,11 +444,11 @@ impl Graph {
         let coeff = crate::ibl::diffuse(
             &f.sky,
             &f.lighting,
-            f.sky.panorama.map(|h| &self.textures[h.0].levels[0]),
+            f.sky.panorama.map(|h| self.textures[h.0].panorama_source()),
         );
         q.write_buffer(&env.sh, 0, bytemuck::cast_slice(&coeff));
         if env.key.is_none() {
-            let b = self.frame(d, &u, panorama);
+            let b = self.frame(d, &u, panorama, is_hdr);
             let mut p = begin(e, "integrate reflectance", &color(&env.brdf, CLEAR), None);
             p.set_pipeline(&self.p.integrate);
             p.set_bind_group(0, &b, &[]);
@@ -299,7 +459,7 @@ impl Graph {
                 let mut u = u;
                 u.misc[1] = face as f32;
                 u.misc[2] = mip as f32 / 5.;
-                let b = self.frame(d, &u, panorama);
+                let b = self.frame(d, &u, panorama, is_hdr);
                 let dest = subview(&env.cube, mip, face);
                 let mut p = begin(e, "prefilter environment", &color(&dest, CLEAR), None);
                 p.set_pipeline(&self.p.prefilter);
@@ -309,6 +469,76 @@ impl Graph {
         }
         env.key = Some(key)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_near_field(
+        &self,
+        d: &g::Device,
+        q: &g::Queue,
+        e: &mut g::CommandEncoder,
+        f: &FramePacket,
+        cabin: &CockpitPassDesc,
+        camera: &g::BindGroup,
+        local: &g::BindGroup,
+        dest: &g::TextureView,
+        exterior: &g::TextureView,
+        near_depth: &g::TextureView,
+        pipes: &OutputPipes,
+        counts: &mut Counts,
+    ) {
+        let hdr = matches!(f.optics.mode, OpticsMode::Standard);
+        let bindings = self.world(
+            d,
+            &self.dummy_depth,
+            exterior,
+            &self.textures[0].view,
+            &self.white_ao,
+        );
+        let mut p = begin(
+            e,
+            "near field",
+            &color(dest, g::LoadOp::Load),
+            Some((
+                near_depth,
+                if hdr {
+                    g::LoadOp::Load
+                } else {
+                    g::LoadOp::Clear(1.)
+                },
+            )),
+        );
+        p.set_pipeline(&pipes.cabin);
+        self.bind_world(
+            &mut p,
+            Groups {
+                camera,
+                scene: local,
+                world: &bindings,
+            },
+        );
+        if !hdr {
+            self.ranges(&mut p, cabin.mesh_ranges, counts);
+        }
+        if let Some((m, idx)) = cabin.canopy {
+            p.set_pipeline(&pipes.canopy);
+            counts.draw(&mut p, &self.meshes[m.0], idx, 1);
+        }
+        p.set_pipeline(&pipes.display);
+        for (i, display) in cabin.displays.iter().enumerate() {
+            let group = self.quad_group(
+                d,
+                q,
+                5 + i,
+                cabin.camera.proj * cabin.camera.view * display.transform,
+                [1.; 4],
+                display.texture,
+                f.sky.time,
+            );
+            p.set_bind_group(0, &group, &[]);
+            counts.simple(&mut p, 6);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &self,
@@ -317,8 +547,11 @@ impl Graph {
         e: &mut g::CommandEncoder,
         f: &FramePacket,
         c: CameraDesc,
-        size: [u32; 2],
+        scene_size: [u32; 2],
+        surface_size: [u32; 2],
         out: &g::TextureView,
+        out_format: g::TextureFormat,
+        planar_reflections: bool,
     ) -> Result<Counts, String> {
         self.validate_packet(f)?;
         if let Some(t) = f.terrain {
@@ -326,65 +559,327 @@ impl Graph {
                 self.meshes[t.mesh.0].patch(q, patch)?;
             }
         }
+        let upscaling = scene_size != surface_size;
+        let has_canopy = f.cockpit.as_ref().is_some_and(|c| c.canopy.is_some());
         let mut cache = self.targets.lock().unwrap();
-        if cache.as_ref().is_none_or(|t| t.size != size) {
-            *cache = Some(Targets::new(d, size, self.samples));
+        if cache
+            .as_ref()
+            .is_none_or(|t| t.size != scene_size || t.samples != self.samples)
+        {
+            *cache = Some(Targets::new(d, scene_size, self.samples, planar_reflections));
         }
-        let targets = cache.as_ref().unwrap();
+        let targets = cache.as_mut().unwrap();
+        if planar_reflections {
+            targets.ensure_mirror(d);
+        }
+        if upscaling && has_canopy {
+            targets.ensure_scene_composed(d);
+        }
+        let targets: &Targets = targets;
+
         let mut env = self.environment.lock().unwrap();
         let mut counts = Counts::default();
         let dummy = &self.textures[0].view;
-        let pano = f.sky.panorama.map_or(dummy, |h| &self.textures[h.0].view);
-        let shadow = shadow_matrix(c, f.lighting);
-        let uniform = Uniform::new(f, c, size, shadow, 0.);
-        let sky_texture = f.sky.panorama.unwrap_or(TextureHandle(0));
-        let main = self.frame_binding(d, q, 0, sky_texture, bytemuck::bytes_of(&uniform));
-        let reflected = Uniform::new(f, c, size.map(|n| n.div_ceil(2)), shadow, 1.);
-        let reflection = self.frame_binding(d, q, 1, sky_texture, bytemuck::bytes_of(&reflected));
+        let (pano, is_hdr, pano_mode) = match f.sky.panorama {
+            None => (dummy, false, 0.0),
+            Some(h) => {
+                let tex = &self.textures[h.0];
+                let hdr = tex.is_hdr();
+                (&tex.view, hdr, if hdr { 2.0 } else { 1.0 })
+            }
+        };
+
+        // Temporal auto-exposure ping-pong state (zero overhead & bit-deterministic when auto_exposure == 0).
+        let auto_exp_active = f.optics.auto_exposure > 0.0001 && matches!(f.optics.mode, OpticsMode::Standard);
+        let (dt_sec, prev_exp_idx, curr_exp_idx) = {
+            let mut st = self.exposure_state.lock().unwrap();
+            let dt = match st.last_time {
+                Some(prev) => {
+                    let raw = f.sky.time - prev;
+                    if raw > 0.0001 && raw <= 0.5 {
+                        raw
+                    } else {
+                        1.0 / 60.0
+                    }
+                }
+                None => 1.0 / 60.0,
+            };
+            let prev = st.parity;
+            let curr = prev ^ 1;
+            if auto_exp_active {
+                st.last_time = Some(f.sky.time);
+                st.parity = curr;
+            }
+            (dt, prev, curr)
+        };
+
         let mut fx = self.effects.lock().unwrap();
         effect_data(&mut fx, f, c);
+        let has_shockwave = fx.iter().any(|item| item[3][0] as u32 == 16);
+        let bloom_levels = targets.bloom.mip_level_count();
+
+        let cascades = compute_shadow_cascades(c, f.lighting);
+        let uniform = Uniform::new(
+            f,
+            c,
+            scene_size,
+            cascades,
+            0.,
+            pano_mode,
+            planar_reflections,
+            dt_sec,
+            bloom_levels,
+            has_shockwave,
+        );
+        let sky_texture = f.sky.panorama.unwrap_or(TextureHandle(0));
+        let main = self.frame_binding(
+            d,
+            q,
+            0,
+            sky_texture,
+            is_hdr,
+            bytemuck::bytes_of(&uniform),
+        );
+        let shadow_c1 = {
+            let mut u1 = uniform;
+            u1.shadow_splits[3] = 1.0;
+            self.frame_binding(d, q, 3, sky_texture, is_hdr, bytemuck::bytes_of(&u1))
+        };
+        let shadow_c2 = {
+            let mut u2 = uniform;
+            u2.shadow_splits[3] = 2.0;
+            self.frame_binding(d, q, 4, sky_texture, is_hdr, bytemuck::bytes_of(&u2))
+        };
+        let reflection = planar_reflections.then(|| {
+            let reflected = Uniform::new(
+                f,
+                c,
+                scene_size.map(|n| n.div_ceil(2)),
+                cascades,
+                1.,
+                pano_mode,
+                true,
+                dt_sec,
+                bloom_levels,
+                false,
+            );
+            self.frame_binding(
+                d,
+                q,
+                1,
+                sky_texture,
+                is_hdr,
+                bytemuck::bytes_of(&reflected),
+            )
+        });
+
         let scene = self.scene(d, q, 0, f.poses, f.lights, f.scars, &fx)?;
         let ground = self.scene(d, q, 1, &[], f.lights, &[], &[])?;
-        self.environment(d, q, e, &mut env, f, uniform, pano, &mut counts);
-        let shadow_bind = self.world(d, &self.dummy_depth, dummy, dummy);
-        {
+        self.environment(d, q, e, &mut env, f, uniform, pano, is_hdr, &mut counts);
+
+        // Pass 1: 3-Cascade Stabilized Directional Shadow Maps (3 x 1536x1536).
+        let shadow_bind = self.world(d, &self.dummy_depth, dummy, dummy, &self.white_ao);
+        let shadow_frames = [&main, &shadow_c1, &shadow_c2];
+        for (ci, shadow_cam) in shadow_frames.iter().enumerate() {
             let mut p = begin(
                 e,
-                "directional shadow",
+                "directional shadow csm",
                 &[],
-                Some((&targets.shadow, g::LoadOp::Clear(1.))),
+                Some((&targets.shadow_layers[ci], g::LoadOp::Clear(1.))),
             );
             p.set_pipeline(&self.p.shadow);
             self.bind_world(
                 &mut p,
                 Groups {
-                    camera: &main,
+                    camera: shadow_cam,
                     scene: &scene,
                     world: &shadow_bind,
                 },
             );
-            self.ranges(&mut p, f.mesh_ranges, &mut counts);
+            self.ranges_depth_only(&mut p, &self.p.shadow_cutout, f.mesh_ranges, &mut counts);
             if let Some(t) = f.terrain {
+                p.set_pipeline(&self.p.shadow);
                 p.set_bind_group(2, &ground, &[]);
                 counts.draw(&mut p, &self.meshes[t.mesh.0], 0, 1);
             }
         }
-        // Thin rain uses the hardware depth test. On tile GPUs it can stay
-        // in the opaque pass without storing multisample attachments to RAM.
+
+        let post_bind = |source: &g::TextureView,
+                         aux: &g::TextureView,
+                         bloom: &g::TextureView,
+                         glare: &g::TextureView,
+                         exposure: &g::TextureView| {
+            bind(
+                d,
+                &self.layouts.post,
+                &[
+                    view(source),
+                    view(aux),
+                    view(bloom),
+                    g::BindingResource::Sampler(&self.clamp),
+                    view(glare),
+                    view(exposure),
+                ],
+            )
+        };
+        let draw_screen = |e: &mut g::CommandEncoder,
+                           pipe: &g::RenderPipeline,
+                           dest: &g::TextureView,
+                           group: g::BindGroup,
+                           counts: &mut Counts| {
+            let mut p = begin(e, "screen pass", &color(dest, CLEAR), None);
+            p.set_pipeline(pipe);
+            p.set_bind_group(0, &main, &[]);
+            p.set_bind_group(1, &self.empty, &[]);
+            p.set_bind_group(2, &self.empty, &[]);
+            p.set_bind_group(3, &group, &[]);
+            counts.simple(&mut p, 3);
+        };
+
         let needs_soft_depth = fx.iter().any(|e| !matches!(e[3][0] as u32, 8 | 12));
-        for mirrored in [true, false] {
+        let has_decals = !f.decals.is_empty() && !f.debug_albedo;
+        let has_volumetrics = matches!(f.optics.mode, OpticsMode::Standard)
+            && !f.debug_albedo
+            && f.optics.volumetric_fog > 0.001
+            && uniform.weather[1] > 0.0005;
+        let has_wet_ground = f
+            .terrain
+            .is_some_and(|t| t.wetness.max(f.sky.weather.wetness) > 0.02);
+        let has_glossy_mesh = f.mesh_ranges.iter().any(|&(m, _, n)| {
+            if n == 0 {
+                return false;
+            }
+            let mat = &self.materials[self.meshes[m.0].material.0].desc;
+            mat.roughness < 0.28 || mat.metal_rough.is_some()
+        });
+        let has_ssr = !planar_reflections
+            && matches!(f.optics.mode, OpticsMode::Standard)
+            && !f.debug_albedo
+            && f.optics.ssr_strength > 0.001
+            && (has_wet_ground || has_glossy_mesh);
+        let gtao_active = !f.debug_albedo
+            && f.optics.gtao_strength > 0.001
+            && (f.terrain.is_some() || !f.mesh_ranges.is_empty());
+
+        let passes: &[bool] = if planar_reflections {
+            &[true, false]
+        } else {
+            &[false]
+        };
+
+        for &mirrored in passes {
             let (layer, pipes, camera, refl) = if mirrored {
-                (&targets.mirror, &self.p.mirror, &reflection, dummy)
+                (
+                    targets.mirror.as_ref().unwrap(),
+                    &self.p.mirror,
+                    reflection.as_ref().unwrap(),
+                    dummy,
+                )
             } else {
-                (&targets.main, &self.p.main, &main, &targets.mirror.hdr)
+                (
+                    &targets.main,
+                    &self.p.main,
+                    &main,
+                    targets.mirror.as_ref().map_or(dummy, |m| &m.hdr),
+                )
             };
-            let world = self.world(d, &targets.shadow, refl, dummy);
+
+            // Stage 3: Main Depth Prepass -> Half-Res Depth+Normal -> GTAO + Contact Shadows -> Bilateral Blur.
+            let ao_view: &g::TextureView = if !mirrored {
+                let prepass_world = self.world(
+                    d,
+                    &self.dummy_depth,
+                    dummy,
+                    dummy,
+                    &self.white_ao,
+                );
+                {
+                    let mut p = begin(
+                        e,
+                        "depth prepass",
+                        &[],
+                        Some((&layer.depth, g::LoadOp::Clear(1.))),
+                    );
+                    p.set_pipeline(&pipes.depth_prepass);
+                    self.bind_world(
+                        &mut p,
+                        Groups {
+                            camera,
+                            scene: &scene,
+                            world: &prepass_world,
+                        },
+                    );
+                    self.ranges_depth_only(&mut p, &pipes.depth_prepass_cutout, f.mesh_ranges, &mut counts);
+                    if let Some(t) = f.terrain {
+                        p.set_pipeline(&pipes.depth_prepass);
+                        p.set_bind_group(2, &ground, &[]);
+                        counts.draw(&mut p, &self.meshes[t.mesh.0], 0, 1);
+                    }
+                }
+                if gtao_active || has_volumetrics || has_ssr {
+                    let depth_layout = if self.samples > 1 {
+                        &self.layouts.depth_msaa
+                    } else {
+                        &self.layouts.depth_1x
+                    };
+                    let depth_grp = bind(d, depth_layout, &[view(&layer.depth)]);
+                    draw_screen(
+                        e,
+                        &self.p.depth_downsample,
+                        &targets.half_gbuf,
+                        depth_grp,
+                        &mut counts,
+                    );
+                }
+                if gtao_active {
+                    draw_screen(
+                        e,
+                        &self.p.gtao_contact,
+                        &targets.ao_raw,
+                        post_bind(&targets.half_gbuf, dummy, dummy, dummy, dummy),
+                        &mut counts,
+                    );
+                    draw_screen(
+                        e,
+                        &self.p.gtao_blur_h,
+                        &targets.ao_temp,
+                        post_bind(&targets.ao_raw, &targets.half_gbuf, dummy, dummy, dummy),
+                        &mut counts,
+                    );
+                    draw_screen(
+                        e,
+                        &self.p.gtao_blur_v,
+                        &targets.ao_blurred,
+                        post_bind(&targets.ao_temp, &targets.half_gbuf, dummy, dummy, dummy),
+                        &mut counts,
+                    );
+                    &targets.ao_blurred
+                } else {
+                    &self.white_ao
+                }
+            } else {
+                &self.white_ao
+            };
+
+            let pass_has_decals = !mirrored && has_decals;
+            let pass_has_vol = !mirrored && has_volumetrics;
+            let pass_has_ssr = !mirrored && has_ssr;
+            let any_msaa_after_opaque = pass_has_decals || pass_has_vol || needs_soft_depth;
+            let needs_freeze = any_msaa_after_opaque || pass_has_ssr;
+
+            // Main Opaque HDR pass (Early-Z LessEqual against Depth Prepass when !mirrored).
+            let world = self.world(d, &targets.shadow_array, refl, dummy, ao_view);
             {
+                let depth_load = if mirrored {
+                    g::LoadOp::Clear(1.)
+                } else {
+                    g::LoadOp::Load
+                };
                 let mut p = begin(
                     e,
                     "opaque HDR",
-                    &layer.colors(CLEAR, !needs_soft_depth),
-                    Some((&layer.depth, g::LoadOp::Clear(1.))),
+                    &layer.colors(CLEAR, true, !(any_msaa_after_opaque || (needs_freeze && self.samples > 1))),
+                    Some((&layer.depth, depth_load)),
                 );
                 p.set_pipeline(&pipes.sky);
                 self.bind_world(
@@ -396,92 +891,216 @@ impl Graph {
                     },
                 );
                 counts.simple(&mut p, 3);
-                p.set_pipeline(&pipes.mesh);
-                self.ranges(&mut p, f.mesh_ranges, &mut counts);
+                self.ranges_world(&mut p, &pipes.mesh, &pipes.mesh_cutout, f.mesh_ranges, &mut counts);
                 if !mirrored {
                     if let Some(t) = f.terrain {
                         let mesh = &self.meshes[t.mesh.0];
-                        p.set_pipeline(&pipes.terrain);
-                        p.set_bind_group(1, &self.materials[mesh.material.0].binding, &[]);
+                        if let Some(layered) = &mesh.terrain_layers_gpu {
+                            p.set_pipeline(&pipes.terrain_layered);
+                            p.set_bind_group(1, &layered.binding, &[]);
+                        } else {
+                            p.set_pipeline(&pipes.terrain);
+                            p.set_bind_group(1, &self.materials[mesh.material.0].binding, &[]);
+                        }
                         p.set_bind_group(2, &ground, &[]);
                         counts.draw(&mut p, mesh, 0, 1);
                     }
                 }
                 if !needs_soft_depth && !fx.is_empty() {
                     p.set_pipeline(&pipes.fx);
+                    p.set_bind_group(1, &self.pyro_binding, &[]);
                     p.set_bind_group(2, &scene, &[]);
                     counts.draw(&mut p, &self.quad, 0, fx.len() as u32);
                 }
             }
-            if !needs_soft_depth {
-                continue;
+
+            if needs_freeze {
+                if let (Some(msaa), Some(nearest)) = (&layer.msaa, &self.p.nearest) {
+                    let group = bind(d, &nearest.get_bind_group_layout(0), &[view(&msaa[1])]);
+                    let mut p = begin(
+                        e,
+                        "nearest linear depth",
+                        &color(&layer.frozen, CLEAR),
+                        None,
+                    );
+                    p.set_pipeline(nearest);
+                    p.set_bind_group(0, &group, &[]);
+                    counts.simple(&mut p, 3);
+                } else {
+                    layer.freeze(e);
+                }
             }
-            if let (Some(msaa), Some(nearest)) = (&layer.msaa, &self.p.nearest) {
-                let group = bind(d, &nearest.get_bind_group_layout(0), &[view(&msaa[1])]);
+
+            // Stage 3: Projected World-Space 4x2 Atlas Decals.
+            if pass_has_decals {
+                let decal_grp = self.decal_group(d, q, &env, f.decals)?;
+                let decal_world = self.world(
+                    d,
+                    &targets.shadow_array,
+                    dummy,
+                    &layer.frozen,
+                    ao_view,
+                );
+                let any_after_decals = pass_has_vol || needs_soft_depth;
                 let mut p = begin(
                     e,
-                    "nearest linear depth",
-                    &color(&layer.frozen, CLEAR),
+                    "projected decals",
+                    &layer.hdr_only(g::LoadOp::Load, true, !any_after_decals),
+                    Some((&layer.depth, g::LoadOp::Load)),
+                );
+                p.set_pipeline(&pipes.decal);
+                p.set_bind_group(0, camera, &[]);
+                p.set_bind_group(1, &decal_grp, &[]);
+                p.set_bind_group(2, &scene, &[]);
+                p.set_bind_group(3, &decal_world, &[]);
+                counts.draw(&mut p, &self.cube, 0, f.decals.len() as u32);
+            }
+
+            // Stage 3: Half-Res Volumetric Light-Shafts & Battle-Mist Raymarch + Depth-Aware Bilateral Upsample.
+            if pass_has_vol {
+                let vol_world = self.world(
+                    d,
+                    &targets.shadow_array,
+                    dummy,
+                    &targets.half_gbuf,
+                    &self.white_ao,
+                );
+                {
+                    let mut p = begin(
+                        e,
+                        "volumetric fog raymarch",
+                        &color(&targets.volumetric, CLEAR),
+                        None,
+                    );
+                    p.set_pipeline(&self.p.volumetric_raymarch);
+                    p.set_bind_group(0, camera, &[]);
+                    p.set_bind_group(1, &self.empty, &[]);
+                    p.set_bind_group(2, &scene, &[]);
+                    p.set_bind_group(3, &vol_world, &[]);
+                    counts.simple(&mut p, 3);
+                }
+                let up_grp = post_bind(
+                    &targets.volumetric,
+                    &layer.frozen,
+                    &targets.half_gbuf,
+                    dummy,
+                    dummy,
+                );
+                let mut p = begin(
+                    e,
+                    "volumetric fog upsample",
+                    &layer.hdr_only(g::LoadOp::Load, true, !needs_soft_depth),
                     None,
                 );
-                p.set_pipeline(nearest);
-                p.set_bind_group(0, &group, &[]);
+                p.set_pipeline(&pipes.volumetric_upsample);
+                p.set_bind_group(0, camera, &[]);
+                p.set_bind_group(1, &self.empty, &[]);
+                p.set_bind_group(2, &self.empty, &[]);
+                p.set_bind_group(3, &up_grp, &[]);
                 counts.simple(&mut p, 3);
-            } else {
-                layer.freeze(e);
             }
-            let world = self.world(d, &targets.shadow, refl, &layer.frozen);
-            let mut p = begin(
-                e,
-                "transmissive and emissive volumes",
-                &layer.colors(g::LoadOp::Load, true),
-                Some((&layer.depth, g::LoadOp::Load)),
-            );
-            self.bind_world(
-                &mut p,
-                Groups {
-                    camera,
-                    scene: &scene,
-                    world: &world,
-                },
-            );
-            let mut first = 0usize;
-            while first < fx.len() {
-                let idx = first as u32;
-                let kind = fx[first][3][0] as u32;
-                first += 1;
-                match kind {
-                    0 => {
-                        for pipe in [&pipes.back, &pipes.front] {
-                            p.set_pipeline(pipe);
-                            counts.draw(&mut p, &self.sphere, idx, 1);
+
+            // Stage 4: Transmissive & Emissive FX (6-Point Pyro Flipbooks + Heat-Haze Shockwaves + Sparks).
+            if needs_soft_depth {
+                let fx_bg = if !mirrored && has_shockwave {
+                    layer.freeze_hdr(e);
+                    &layer.hdr_copy_view
+                } else {
+                    refl
+                };
+                let fx_world = self.world(d, &targets.shadow_array, fx_bg, &layer.frozen, ao_view);
+                let mut p = begin(
+                    e,
+                    "transmissive and emissive volumes",
+                    &layer.colors(g::LoadOp::Load, true, true),
+                    Some((&layer.depth, g::LoadOp::Load)),
+                );
+                p.set_bind_group(0, camera, &[]);
+                p.set_bind_group(1, &self.pyro_binding, &[]);
+                p.set_bind_group(2, &scene, &[]);
+                p.set_bind_group(3, &fx_world, &[]);
+                let mut first = 0usize;
+                while first < fx.len() {
+                    let idx = first as u32;
+                    let kind = fx[first][3][0] as u32;
+                    first += 1;
+                    match kind {
+                        0 => {
+                            for pipe in [&pipes.back, &pipes.front] {
+                                p.set_pipeline(pipe);
+                                counts.draw(&mut p, &self.sphere, idx, 1);
+                            }
                         }
-                    }
-                    1 => {
-                        p.set_pipeline(&pipes.cone);
-                        counts.draw(&mut p, &self.cone, idx, 1);
-                    }
-                    _ => {
-                        p.set_pipeline(&pipes.fx);
-                        while first < fx.len() && fx[first][3][0] >= 2. {
-                            first += 1;
+                        1 => {
+                            p.set_pipeline(&pipes.cone);
+                            counts.draw(&mut p, &self.cone, idx, 1);
                         }
-                        counts.draw(&mut p, &self.quad, idx, first as u32 - idx);
+                        _ => {
+                            p.set_pipeline(&pipes.fx);
+                            while first < fx.len() && fx[first][3][0] >= 2. {
+                                first += 1;
+                            }
+                            counts.draw(&mut p, &self.quad, idx, first as u32 - idx);
+                        }
                     }
                 }
             }
+
+            // Stage 3: Half-Res Screen-Space Reflections (SSR) for wet puddles & glossy hulls (reflects opaque + decals + FX!).
+            if pass_has_ssr {
+                let ssr_grp = post_bind(
+                    &layer.hdr,
+                    &layer.frozen,
+                    &targets.half_gbuf,
+                    dummy,
+                    dummy,
+                );
+                draw_screen(e, &self.p.ssr, &targets.ssr, ssr_grp, &mut counts);
+                let comp_grp = post_bind(&targets.ssr, &layer.frozen, dummy, dummy, dummy);
+                let mut p = begin(
+                    e,
+                    "ssr composite",
+                    &color(&layer.hdr, g::LoadOp::Load),
+                    None,
+                );
+                p.set_pipeline(&self.p.ssr_composite);
+                p.set_bind_group(0, camera, &[]);
+                p.set_bind_group(1, &self.empty, &[]);
+                p.set_bind_group(2, &self.empty, &[]);
+                p.set_bind_group(3, &comp_grp, &[]);
+                counts.simple(&mut p, 3);
+            }
         }
+
         let cabin_groups = if let Some(cabin) = &f.cockpit {
-            let mut cabin_frame = Uniform::new(f, cabin.camera, size, shadow, 2.);
+            let mut cabin_frame = Uniform::new(
+                f,
+                cabin.camera,
+                scene_size,
+                cascades,
+                2.,
+                pano_mode,
+                false,
+                dt_sec,
+                bloom_levels,
+                false,
+            );
             let sun = c
                 .view
                 .transform_vector3(f.lighting.direction)
                 .normalize_or(Vec3::Y);
             cabin_frame.sun_dir = sun.extend(0.).into();
-            let camera = self.frame_binding(d, q, 2, sky_texture, bytemuck::bytes_of(&cabin_frame));
+            let camera = self.frame_binding(
+                d,
+                q,
+                2,
+                sky_texture,
+                is_hdr,
+                bytemuck::bytes_of(&cabin_frame),
+            );
             let local = self.scene(d, q, 2, cabin.poses, cabin.lights, &[], &[])?;
             if matches!(f.optics.mode, OpticsMode::Standard) {
-                let world = self.world(d, &self.dummy_depth, dummy, dummy);
+                let world = self.world(d, &self.dummy_depth, dummy, dummy, &self.white_ao);
                 let mut p = begin(
                     e,
                     "near field radiance",
@@ -503,37 +1122,10 @@ impl Graph {
         } else {
             None
         };
-        let post_bind = |source: &g::TextureView,
-                         aux: &g::TextureView,
-                         bloom: &g::TextureView,
-                         glare: &g::TextureView| {
-            bind(
-                d,
-                &self.layouts.post,
-                &[
-                    view(source),
-                    view(aux),
-                    view(bloom),
-                    g::BindingResource::Sampler(&self.clamp),
-                    view(glare),
-                ],
-            )
-        };
-        let draw_screen = |e: &mut g::CommandEncoder,
-                           pipe: &g::RenderPipeline,
-                           dest: &g::TextureView,
-                           group: g::BindGroup,
-                           counts: &mut Counts| {
-            let mut p = begin(e, "exterior processing", &color(dest, CLEAR), None);
-            p.set_pipeline(pipe);
-            p.set_bind_group(0, &main, &[]);
-            p.set_bind_group(1, &self.empty, &[]);
-            p.set_bind_group(2, &self.empty, &[]);
-            p.set_bind_group(3, &group, &[]);
-            counts.simple(&mut p, 3);
-        };
+
+        // Stage 3: Dual-Kawase Downsample Bloom + Log-Luminance Pyramid.
         let mut prev = targets.main.hdr.clone();
-        for mip in 0..targets.bloom.mip_level_count() {
+        for mip in 0..bloom_levels {
             let dest = subview(&targets.bloom, mip, 0);
             draw_screen(
                 e,
@@ -543,99 +1135,167 @@ impl Graph {
                     &self.p.down
                 },
                 &dest,
-                post_bind(&prev, &targets.main.aux, dummy, dummy),
+                post_bind(&prev, &targets.main.aux, dummy, dummy, dummy),
                 &mut counts,
             );
             prev = dest;
         }
         let pyramid = targets.bloom.create_view(&Default::default());
-        // All glare taps read the half-resolution bloom pyramid. Filter at its
-        // native size before the full-resolution lens and optics pass.
+
+        // Stage 3: 1x1 Temporal EV100 Auto-Exposure adaptation.
+        let active_exposure = if auto_exp_active {
+            draw_screen(
+                e,
+                &self.p.adapt_exposure,
+                &self.exposure_views[curr_exp_idx],
+                post_bind(
+                    &self.exposure_views[prev_exp_idx],
+                    dummy,
+                    &pyramid,
+                    dummy,
+                    dummy,
+                ),
+                &mut counts,
+            );
+            &self.exposure_views[curr_exp_idx]
+        } else {
+            &self.exposure_views[0]
+        };
+
+        // Stage 3: Energy-Conserving Progressive Dual-Kawase Bloom Upsample.
+        let bloom_top = if bloom_levels <= 1 {
+            subview(&targets.bloom, 0, 0)
+        } else {
+            let mut coarser = subview(&targets.bloom, bloom_levels - 1, 0);
+            for mip in (0..bloom_levels - 1).rev() {
+                let curr_down = subview(&targets.bloom, mip, 0);
+                let dest = subview(&targets.bloom_up, mip, 0);
+                draw_screen(
+                    e,
+                    &self.p.bloom_upsample,
+                    &dest,
+                    post_bind(&coarser, &curr_down, dummy, dummy, dummy),
+                    &mut counts,
+                );
+                coarser = dest;
+            }
+            coarser
+        };
+
+        // Glare filter combines progressive Dual-Kawase bloom with >6.0 anamorphic sun flare.
         draw_screen(
             e,
             &self.p.glare,
             &targets.glare,
-            post_bind(dummy, dummy, &pyramid, dummy),
+            post_bind(&bloom_top, dummy, &pyramid, dummy, dummy),
             &mut counts,
         );
-        draw_screen(
-            e,
-            &self.p.post,
-            if f.cockpit.is_some() {
-                &targets.exterior
+
+        let dest_pipes = self.output_pipes(d, out_format);
+        let srgb_pipes = &self.p.srgb_out;
+        let post_inputs = post_bind(
+            &targets.main.hdr,
+            &targets.main.aux,
+            &pyramid,
+            &targets.glare,
+            active_exposure,
+        );
+
+        if !upscaling {
+            if has_canopy {
+                draw_screen(e, &srgb_pipes.post, &targets.exterior, post_inputs, &mut counts);
+                draw_screen(
+                    e,
+                    &dest_pipes.copy,
+                    out,
+                    post_bind(&targets.exterior, dummy, dummy, dummy, dummy),
+                    &mut counts,
+                );
             } else {
-                out
-            },
-            post_bind(
-                &targets.main.hdr,
-                &targets.main.aux,
-                &pyramid,
-                &targets.glare,
-            ),
-            &mut counts,
-        );
-        if let (Some(cabin), Some((camera, local))) = (&f.cockpit, cabin_groups) {
-            let hdr = matches!(f.optics.mode, OpticsMode::Standard);
-            draw_screen(
-                e,
-                &self.p.copy,
-                out,
-                post_bind(&targets.exterior, dummy, dummy, dummy),
-                &mut counts,
-            );
-            let bindings = self.world(d, &self.dummy_depth, &targets.exterior, dummy);
-            let mut p = begin(
-                e,
-                "near field",
-                &color(out, g::LoadOp::Load),
-                Some((
-                    &targets.near,
-                    if hdr {
-                        g::LoadOp::Load
-                    } else {
-                        g::LoadOp::Clear(1.)
-                    },
-                )),
-            );
-            p.set_pipeline(&self.p.cabin);
-            self.bind_world(
-                &mut p,
-                Groups {
-                    camera: &camera,
-                    scene: &local,
-                    world: &bindings,
-                },
-            );
-            if !hdr {
-                self.ranges(&mut p, cabin.mesh_ranges, &mut counts);
+                draw_screen(e, &dest_pipes.post, out, post_inputs, &mut counts);
             }
-            if let Some((m, idx)) = cabin.canopy {
-                p.set_pipeline(&self.p.canopy);
-                counts.draw(&mut p, &self.meshes[m.0], idx, 1);
-            }
-            p.set_pipeline(&self.p.display);
-            for (i, display) in cabin.displays.iter().enumerate() {
-                let group = self.quad_group(
+            if let (Some(cabin), Some((camera, local))) = (&f.cockpit, cabin_groups) {
+                self.render_near_field(
                     d,
                     q,
-                    3 + i,
-                    cabin.camera.proj * cabin.camera.view * display.transform,
-                    [1.; 4],
-                    display.texture,
-                    f.sky.time,
+                    e,
+                    f,
+                    cabin,
+                    &camera,
+                    &local,
+                    out,
+                    &targets.exterior,
+                    &targets.near,
+                    &dest_pipes,
+                    &mut counts,
                 );
-                p.set_bind_group(0, &group, &[]);
-                counts.simple(&mut p, 6);
             }
+        } else {
+            draw_screen(e, &srgb_pipes.post, &targets.exterior, post_inputs, &mut counts);
+            let upscale_src = if let (Some(cabin), Some((camera, local))) = (&f.cockpit, cabin_groups)
+            {
+                if has_canopy {
+                    let composed = targets.scene_composed.as_ref().unwrap();
+                    draw_screen(
+                        e,
+                        &srgb_pipes.copy,
+                        composed,
+                        post_bind(&targets.exterior, dummy, dummy, dummy, dummy),
+                        &mut counts,
+                    );
+                    self.render_near_field(
+                        d,
+                        q,
+                        e,
+                        f,
+                        cabin,
+                        &camera,
+                        &local,
+                        composed,
+                        &targets.exterior,
+                        &targets.near,
+                        srgb_pipes,
+                        &mut counts,
+                    );
+                    composed
+                } else {
+                    self.render_near_field(
+                        d,
+                        q,
+                        e,
+                        f,
+                        cabin,
+                        &camera,
+                        &local,
+                        &targets.exterior,
+                        &targets.exterior,
+                        &targets.near,
+                        srgb_pipes,
+                        &mut counts,
+                    );
+                    &targets.exterior
+                }
+            } else {
+                &targets.exterior
+            };
+            draw_screen(
+                e,
+                &dest_pipes.upscale,
+                out,
+                post_bind(upscale_src, dummy, dummy, dummy, dummy),
+                &mut counts,
+            );
         }
+
+        // Composite UI overlays directly onto full native presentation resolution for razor-sharp typography.
         if !f.ui_overlays.is_empty() {
             let mut p = begin(e, "UI", &color(out, g::LoadOp::Load), None);
-            p.set_pipeline(&self.p.ui);
+            p.set_pipeline(&dest_pipes.ui);
             for (i, ui) in f.ui_overlays.iter().enumerate() {
                 let [x, y, w, h] = ui.rect;
                 let m = Mat4::from_translation(Vec3::new(2. * x + w - 1., 1. - 2. * y - h, 0.))
                     * Mat4::from_scale(Vec3::new(w, h, 1.));
-                let group = self.quad_group(d, q, 7 + i, m, ui.tint, ui.texture, f.sky.time);
+                let group = self.quad_group(d, q, 9 + i, m, ui.tint, ui.texture, f.sky.time);
                 p.set_bind_group(0, &group, &[]);
                 counts.simple(&mut p, 6);
             }
@@ -654,16 +1314,13 @@ impl Graph {
         time: f32,
     ) -> g::BindGroup {
         let tex = &self.textures[id.0];
-        let (tw, th) = tex
-            .levels
-            .first()
-            .map_or((1, 1), image::RgbaImage::dimensions);
+        let (tw, th) = tex.dimensions();
         let mut data = [0.0f32; 28];
         data[..16].copy_from_slice(&transform.to_cols_array());
         data[16..20].copy_from_slice(&tint);
         data[20..24].copy_from_slice(&tex.ui_style.to_uniform_vec4());
         data[24..28].copy_from_slice(&[tw as f32, th as f32, time, 0.0]);
-        self.frame_binding(d, q, slot, id, bytemuck::cast_slice(&data))
+        self.frame_binding(d, q, slot, id, false, bytemuck::cast_slice(&data))
     }
 }
 const IDENTITY: PoseInstance80B = PoseInstance80B {

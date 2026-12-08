@@ -1,15 +1,32 @@
 use crate::stage::*;
 use glam::Vec3;
 use image::RgbaImage;
-use strata_render::vfx::{Emitter, VfxEmitOut, VfxRecipe};
+use strata_render::{
+    vfx::{Emitter, VfxEmitOut, VfxRecipe},
+    TonemapMode,
+};
+
+fn parse_tonemap(s: &str) -> Result<TonemapMode, String> {
+    match s {
+        "aces" => Ok(TonemapMode::Aces),
+        "agx" => Ok(TonemapMode::Agx),
+        "agx-punchy" | "agx_punchy" => Ok(TonemapMode::AgxPunchy),
+        _ => Err(format!("unknown tonemap mode {s} (expected aces|agx|agx-punchy)")),
+    }
+}
 
 pub fn run(mut args: &[&str]) -> Result<(), String> {
     let mut recipe = None;
     let mut output = None;
+    let mut tonemap = None;
     while !args.is_empty() {
         args = match args {
             ["--out", file, rest @ ..] if output.is_none() => {
                 output = Some(*file);
+                rest
+            }
+            ["--tonemap", mode, rest @ ..] if tonemap.is_none() => {
+                tonemap = Some(parse_tonemap(mode)?);
                 rest
             }
             ["--builtin", name, rest @ ..] if recipe.is_none() => {
@@ -48,7 +65,12 @@ pub fn run(mut args: &[&str]) -> Result<(), String> {
         target,
     );
     let mut sheet = RgbaImage::new(3 * W, 2 * H);
-    for (i, t) in [0., 0.03, 0.08, 0.16, 0.30, 0.55].into_iter().enumerate() {
+    let times = if length > 0. {
+        [0.01, 0.04, 0.08, 0.16, 0.30, 0.50]
+    } else {
+        [0.02, 0.08, 0.16, 0.28, 0.48, 0.78]
+    };
+    for (i, t) in times.into_iter().enumerate() {
         let mut fx = VfxEmitOut::default();
         recipe.evaluate(t, origin, axis, 0., 37, &mut fx);
         fx.lights.extend(
@@ -58,6 +80,9 @@ pub fn run(mut args: &[&str]) -> Result<(), String> {
                 .take(32usize.saturating_sub(fx.lights.len())),
         );
         let mut frame = stage.frame(camera, t);
+        if let Some(tm) = tonemap {
+            frame.optics.tonemap = tm;
+        }
         fx.apply_to_frame(&mut frame);
         stage.tile(&frame, &mut sheet, i as u32)?;
     }

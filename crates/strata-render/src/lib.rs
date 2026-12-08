@@ -3,15 +3,18 @@ pub mod effects;
 pub mod env_preset;
 pub mod geometry;
 mod graph;
-mod ibl;
+pub mod ibl;
+mod pyro;
 pub mod ui_style;
 mod ui_texture;
 pub mod vfx;
+pub use ibl::decode_radiance_hdr;
 pub use ui_style::{UiSurfaceParams, UiSurfaceStyle};
 pub use ui_texture::encode_ui_rgba;
 pub mod shading;
-pub use device::{GpuRecoveryState, RenderTelemetry, WgpuRenderer};
+pub use device::{GpuRecoveryState, RenderScaleConfig, RenderTelemetry, WgpuRenderer};
 pub use effects::*;
+pub use graph::{compute_shadow_cascades, ShadowCascades};
 use glam::{Mat4, Vec3};
 pub use strata_core::PoseInstance80B;
 
@@ -133,6 +136,16 @@ pub struct MaterialDesc {
     pub occlusion_strength: f32,
     pub triplanar_scale: f32,
     pub flank_atlas: Option<[f32; 4]>,
+    /// 2×2 micro-detail atlas quadrant index (`0..=3`).
+    pub detail_slot: u8,
+    /// UV/world repeat scale for micro-detail normal & roughness layering (`0.0` defaults to `8.0`).
+    pub detail_scale: f32,
+    /// Micro-detail RNM normal and roughness perturbation strength (`0.0` disables).
+    pub detail_strength: f32,
+    /// Subsurface wrap-diffuse and backlit transmission factor (`0.0` disables; e.g. foliage/cloth).
+    pub subsurface: f32,
+    /// Alpha-test discard threshold (`0.0` = opaque backface-culled; `> 0.0` = double-sided alpha cutout).
+    pub alpha_cutoff: f32,
 }
 impl Default for MaterialDesc {
     fn default() -> Self {
@@ -152,6 +165,11 @@ impl Default for MaterialDesc {
             occlusion_strength: 1.,
             triplanar_scale: 0.,
             flank_atlas: None,
+            detail_slot: 0,
+            detail_scale: 0.,
+            detail_strength: 0.,
+            subsurface: 0.,
+            alpha_cutoff: 0.,
         }
     }
 }
@@ -181,11 +199,81 @@ pub struct TerrainPatch<'a> {
     pub width: usize,
     pub vertices: &'a [geometry::Vertex44B],
 }
+/// Texture maps for a single PBR terrain layer (Albedo, Normal, ARM, Height/Displacement).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TerrainLayerMaps {
+    pub albedo: Option<TextureHandle>,
+    pub normal: Option<TextureHandle>,
+    /// Packed Ambient Occlusion (R), Roughness (G), Metallic (B).
+    pub arm: Option<TextureHandle>,
+    /// Linear Height / Displacement map in R (`0.0` = deepest cavity, `1.0` = highest crest).
+    pub height: Option<TextureHandle>,
+    /// World-space UV repeat frequency in cycles per meter (`<= 0.0` defaults to `0.25`).
+    pub uv_scale: f32,
+}
+
+/// Configuration for 3-layer height-map terrain blending (`height_lerp`),
+/// Parallax Occlusion Mapping (POM), and wet puddle cavity pooling.
+#[derive(Clone, Copy, Debug)]
+pub struct TerrainLayersDesc {
+    /// Three full PBR terrain layers (e.g. Layer 0: Road/Asphalt, Layer 1: Mud/Soil, Layer 2: Rubble/Gravel).
+    pub layers: [TerrainLayerMaps; 3],
+    /// Parallax Occlusion Mapping depth amplitude (`0.0` disables POM; typical `0.04..0.09`).
+    pub pom_strength: f32,
+    /// Height-cavity threshold for standing water puddles (`0.0..=1.0`, modulated by wetness).
+    pub puddle_level: f32,
+    /// Height-blend seam depth (smaller values produce crisper cavity transitions; default `0.14`).
+    pub blend_depth: f32,
+    /// Optional world-space splat weight mask texture (`R = layer0, G = layer1, B = layer2`).
+    pub splat_mask: Option<TextureHandle>,
+    /// Optional world XZ bounds `[origin_x, origin_z, inv_size_x, inv_size_z]` for `splat_mask`.
+    /// When `inv_size_x <= 0.0` or `inv_size_z <= 0.0`, mesh UVs are used directly.
+    pub splat_bounds: [f32; 4],
+}
+
+impl Default for TerrainLayersDesc {
+    fn default() -> Self {
+        Self {
+            layers: [TerrainLayerMaps::default(); 3],
+            pom_strength: 0.055,
+            puddle_level: 0.38,
+            blend_depth: 0.14,
+            splat_mask: None,
+            splat_bounds: [0.0; 4],
+        }
+    }
+}
+
 pub struct TerrainRenderData<'a> {
     pub dirty: Option<TerrainPatch<'a>>,
     pub mesh: MeshHandle,
     pub wetness: f32,
 }
+
+/// Oriented world-space projected decal box sampling a 4×2 decal atlas (`slot` in `0..8`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecalDesc {
+    pub position: [f32; 3],
+    pub half_extents: [f32; 3],
+    pub yaw: f32,
+    pub slot: u32,
+    pub opacity: f32,
+    pub emissive_gain: f32,
+}
+
+/// 6-point directional lightmap (`RLT` + `BBF`) and blackbody emission (`Fire`) flipbook textures
+/// for explosions and rolling smoke plumes.
+#[derive(Clone, Copy, Debug)]
+pub struct PyroFlipbookSet {
+    pub explo_rlt: TextureHandle,
+    pub explo_bbf: TextureHandle,
+    pub explo_fire: TextureHandle,
+    pub smoke_rlt: TextureHandle,
+    pub smoke_bbf: TextureHandle,
+    pub grid_cols: u32,
+    pub grid_rows: u32,
+}
+
 pub type MeshRange = (MeshHandle, u32, u32);
 pub struct FramePacket<'a> {
     /// Phase-one clip-space triangle list and its optional transform.
@@ -207,6 +295,14 @@ pub struct FramePacket<'a> {
     pub optics: OpticsParams,
     pub cockpit: Option<CockpitPassDesc<'a>>,
     pub ui_overlays: &'a [UiOverlayQuad],
+    /// Optional per-frame override for 3-layer terrain Parallax Occlusion Mapping depth.
+    pub terrain_pom_strength: Option<f32>,
+    /// Optional per-frame override for 3-layer terrain wet puddle cavity pooling threshold.
+    pub terrain_puddle_level: Option<f32>,
+    /// Diagnostic PBR albedo luminance calibration view (flags out-of-range dark/bright surfaces).
+    pub debug_albedo: bool,
+    /// Oriented world-space projected decals rendered onto opaque geometry after depth freeze.
+    pub decals: &'a [DecalDesc],
 }
 impl<'a> FramePacket<'a> {
     pub fn triangles(vertices: &'a [[f32; 3]], clear: [f64; 4]) -> Self {
@@ -229,6 +325,10 @@ impl<'a> FramePacket<'a> {
             optics: Default::default(),
             cockpit: None,
             ui_overlays: &[],
+            terrain_pom_strength: None,
+            terrain_puddle_level: None,
+            debug_albedo: false,
+            decals: &[],
         }
     }
     pub fn scene(camera: CameraDesc) -> Self {

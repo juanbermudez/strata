@@ -4,15 +4,51 @@ pub const DEPTH: g::TextureFormat = g::TextureFormat::Depth32Float;
 pub const FRAME: &str = include_str!("wgsl/frame.wgsl");
 pub const WORLD: &str = concat!(
     include_str!("wgsl/frame.wgsl"),
+    include_str!("wgsl/world_base.wgsl"),
     include_str!("wgsl/world.wgsl"),
     include_str!("wgsl/pbr_mesh.wgsl"),
     include_str!("wgsl/terrain.wgsl"),
     include_str!("wgsl/sky.wgsl"),
+    include_str!("wgsl/cockpit_post.wgsl")
+);
+pub const FX: &str = concat!(
+    include_str!("wgsl/frame.wgsl"),
+    include_str!("wgsl/world_base.wgsl"),
     include_str!("wgsl/shield.wgsl"),
     include_str!("wgsl/volumetrics.wgsl"),
     include_str!("wgsl/fire_smoke.wgsl"),
-    include_str!("wgsl/fx_ribbons.wgsl"),
-    include_str!("wgsl/cockpit_post.wgsl")
+    include_str!("wgsl/fx_ribbons.wgsl")
+);
+pub const TERRAIN_LAYERED: &str = concat!(
+    include_str!("wgsl/frame.wgsl"),
+    include_str!("wgsl/world_base.wgsl"),
+    include_str!("wgsl/terrain_layered.wgsl")
+);
+pub const DECAL: &str = concat!(
+    include_str!("wgsl/frame.wgsl"),
+    include_str!("wgsl/world_base.wgsl"),
+    include_str!("wgsl/decal.wgsl")
+);
+pub const VOLUMETRIC: &str = concat!(
+    include_str!("wgsl/frame.wgsl"),
+    include_str!("wgsl/world_base.wgsl"),
+    include_str!("wgsl/volumetric_fog.wgsl")
+);
+pub const DEPTH_DOWNSAMPLE_1X: &str = concat!(
+    include_str!("wgsl/frame.wgsl"),
+    include_str!("wgsl/depth_downsample_1x.wgsl")
+);
+pub const DEPTH_DOWNSAMPLE_MSAA: &str = concat!(
+    include_str!("wgsl/frame.wgsl"),
+    include_str!("wgsl/depth_downsample_msaa.wgsl")
+);
+pub const GTAO: &str = concat!(
+    include_str!("wgsl/frame.wgsl"),
+    include_str!("wgsl/gtao.wgsl")
+);
+pub const SSR: &str = concat!(
+    include_str!("wgsl/frame.wgsl"),
+    include_str!("wgsl/ssr.wgsl")
 );
 pub const POST: &str = concat!(
     include_str!("wgsl/frame.wgsl"),
@@ -166,11 +202,13 @@ impl Pipeline<'_> {
                 depth_write_enabled: write,
                 depth_compare: if self.fragment == Some("cone_volume") {
                     g::CompareFunction::Always
+                } else if self.fragment == Some("decal_fs") {
+                    g::CompareFunction::GreaterEqual
                 } else {
                     g::CompareFunction::LessEqual
                 },
                 stencil: Default::default(),
-                bias: if self.fragment.is_none() {
+                bias: if matches!(self.vertex, "shadow_vertex" | "shadow_alpha_vertex") {
                     g::DepthBiasState {
                         constant: 2,
                         slope_scale: 1.5,

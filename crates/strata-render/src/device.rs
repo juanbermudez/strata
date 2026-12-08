@@ -11,6 +11,67 @@ use std::{
     time::Instant,
 };
 use wgpu::{self as gpu, util::DeviceExt};
+
+/// Controls decoupled internal 3D scene resolution, MSAA sample count, and optional
+/// planar reflections relative to native display presentation resolution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderScaleConfig {
+    pub max_internal_width: u32,
+    pub max_internal_height: u32,
+    pub scale_factor: f32,
+    pub msaa_samples: u32,
+    pub planar_reflections: bool,
+}
+
+impl Default for RenderScaleConfig {
+    fn default() -> Self {
+        Self {
+            max_internal_width: 1920,
+            max_internal_height: 1200,
+            scale_factor: 1.0,
+            msaa_samples: 1,
+            planar_reflections: false,
+        }
+    }
+}
+
+impl RenderScaleConfig {
+    /// Compute the internal 3D scene dimensions from native presentation dimensions,
+    /// clamping proportionally to `max_internal_width × max_internal_height` while
+    /// preserving the exact aspect ratio.
+    pub fn compute_scene_size(&self, surface_size: [u32; 2]) -> [u32; 2] {
+        let sw = surface_size[0].max(1);
+        let sh = surface_size[1].max(1);
+        let factor = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            f64::from(self.scale_factor.clamp(0.1, 4.0))
+        } else {
+            1.0
+        };
+        let mut w = f64::from(sw) * factor;
+        let mut h = f64::from(sh) * factor;
+
+        let mut clamp_scale = 1.0f64;
+        if self.max_internal_width > 0 && w > f64::from(self.max_internal_width) {
+            clamp_scale = clamp_scale.min(f64::from(self.max_internal_width) / w);
+        }
+        if self.max_internal_height > 0 && h > f64::from(self.max_internal_height) {
+            clamp_scale = clamp_scale.min(f64::from(self.max_internal_height) / h);
+        }
+        w *= clamp_scale;
+        h *= clamp_scale;
+
+        let mut out_w = (w.round() as u32).max(1);
+        let mut out_h = (h.round() as u32).max(1);
+        if self.max_internal_width > 0 {
+            out_w = out_w.min(self.max_internal_width);
+        }
+        if self.max_internal_height > 0 {
+            out_h = out_h.min(self.max_internal_height);
+        }
+        [out_w, out_h]
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RenderTelemetry {
     pub draw_calls: u32,
@@ -18,6 +79,8 @@ pub struct RenderTelemetry {
     /// Wall time through submit (presentation) or completed readback (offscreen).
     pub frame_ms: f64,
     pub msaa_samples: u32,
+    pub scene_size: [u32; 2],
+    pub surface_size: [u32; 2],
     pub adapter_name: String,
     pub backend_name: String,
 }
@@ -42,13 +105,17 @@ pub struct WgpuRenderer {
     queue: gpu::Queue,
     pipeline: gpu::RenderPipeline,
     graph: Graph,
+    scale_config: RenderScaleConfig,
     surface: Option<Presentation>,
     lost: Arc<AtomicBool>,
     attempts: u8,
     stats: Mutex<RenderTelemetry>,
     submission: Mutex<()>,
 }
-fn sample_count(a: &gpu::Adapter) -> u32 {
+fn resolve_sample_count(a: &gpu::Adapter, requested: u32) -> u32 {
+    if requested <= 1 {
+        return 1;
+    }
     let hdr = a.get_texture_format_features(shading::HDR);
     let depth = a.get_texture_format_features(shading::DEPTH);
     if hdr.flags.sample_count_supported(4)
@@ -87,7 +154,8 @@ impl WgpuRenderer {
             .await
             .map_err(|e| e.to_string())?;
         let lost = on_loss(&device);
-        let samples = sample_count(&physical);
+        let scale_config = RenderScaleConfig::default();
+        let samples = resolve_sample_count(&physical, scale_config.msaa_samples);
         let pipeline = make_pipeline(&device, FORMAT);
         let graph = Graph::new(&device, &queue, samples);
         Ok(Self {
@@ -98,6 +166,7 @@ impl WgpuRenderer {
             queue,
             pipeline,
             graph,
+            scale_config,
             surface: None,
             lost,
             attempts: 0,
@@ -108,15 +177,31 @@ impl WgpuRenderer {
     pub fn open() -> Result<Self, String> {
         pollster::block_on(Self::new())
     }
+    pub fn set_render_scale_config(&mut self, cfg: RenderScaleConfig) {
+        self.scale_config = cfg;
+        let samples = resolve_sample_count(&self.physical, cfg.msaa_samples);
+        self.graph.set_samples(&self.device, samples);
+    }
+    pub fn render_scale_config(&self) -> RenderScaleConfig {
+        self.scale_config
+    }
     pub fn telemetry(&self) -> RenderTelemetry {
         self.stats.lock().unwrap().clone()
     }
-    fn record(&self, start: Instant, counts: Counts) {
+    fn record(
+        &self,
+        start: Instant,
+        counts: Counts,
+        scene_size: [u32; 2],
+        surface_size: [u32; 2],
+    ) {
         *self.stats.lock().unwrap() = RenderTelemetry {
             draw_calls: counts.calls,
             triangle_count: counts.triangles,
             frame_ms: start.elapsed().as_secs_f64() * 1000.,
             msaa_samples: self.graph.samples,
+            scene_size,
+            surface_size,
             adapter_name: self.adapter.name.clone(),
             backend_name: format!("{:?}", self.adapter.backend),
         };
@@ -139,7 +224,8 @@ impl WgpuRenderer {
         self.attempts += 1;
         let (d, q) = pollster::block_on(self.physical.request_device(&Default::default(), None))
             .map_err(|e| e.to_string())?;
-        let graph = self.graph.restore(&d, &q, sample_count(&self.physical))?;
+        let samples = resolve_sample_count(&self.physical, self.scale_config.msaa_samples);
+        let graph = self.graph.restore(&d, &q, samples)?;
         let pipeline = make_pipeline(&d, FORMAT);
         if let Some(s) = self.surface.as_mut() {
             s.rebuild(&d);
@@ -159,6 +245,53 @@ impl WgpuRenderer {
         self.graph
             .register_texture(&self.device, &self.queue, image, srgb)
     }
+
+    /// Decode a 32-bit Radiance RGBE `.hdr` panorama and upload it to the GPU as
+    /// linear `Rgba16Float` without 8-bit SDR clipping.
+    pub fn register_hdr_texture(&mut self, bytes: &[u8]) -> Result<TextureHandle, String> {
+        self.graph
+            .register_hdr_texture(&self.device, &self.queue, bytes)
+    }
+
+    /// Bind a global 2×2 tileable micro-detail normal & roughness atlas used by
+    /// PBR materials with `detail_strength > 0.0` (Reoriented Normal Mapping).
+    pub fn set_micro_detail_atlas(
+        &mut self,
+        normal_atlas: TextureHandle,
+        rough_atlas: TextureHandle,
+    ) -> Result<(), String> {
+        self.graph.set_micro_detail_atlas(normal_atlas, rough_atlas)
+    }
+
+    /// Attach or clear 3-layer height-map blended PBR terrain maps, Parallax Occlusion
+    /// Mapping (POM), and wet puddle cavity pooling for a registered terrain mesh.
+    pub fn set_terrain_layers(
+        &mut self,
+        mesh: MeshHandle,
+        layers: Option<TerrainLayersDesc>,
+    ) -> Result<(), String> {
+        self.graph
+            .set_terrain_layers(&self.device, &self.queue, mesh, layers)
+    }
+
+    /// Bind a 4×2 (8-slot) projected decal atlas (albedo, tangent normal, ARM, emissive).
+    /// Preserved automatically across GPU device recovery.
+    pub fn set_decal_atlas(
+        &mut self,
+        albedo: TextureHandle,
+        normal: TextureHandle,
+        arm: TextureHandle,
+        emissive: TextureHandle,
+    ) -> Result<(), String> {
+        self.graph.set_decal_atlas(albedo, normal, arm, emissive)
+    }
+
+    /// Bind custom 6-point directional lightmap (`RLT` + `BBF`) and blackbody emission (`Fire`)
+    /// flipbooks for explosions and smoke plumes. Preserved automatically across device recovery.
+    pub fn set_pyro_flipbooks(&mut self, set: PyroFlipbookSet) -> Result<(), String> {
+        self.graph.set_pyro_flipbooks(&self.device, set)
+    }
+
     /// Upload tightly packed RGBA8 with premultiplied sRGB channels, as produced by tiny-skia.
     pub fn upload_ui_rgba_texture(
         &mut self,
@@ -284,6 +417,7 @@ impl WgpuRenderer {
                 emissive: maps[4],
                 normal_scale: m.normal_scale,
                 occlusion_strength: m.occlusion_strength,
+                alpha_cutoff: m.alpha_cutoff,
                 ..Default::default()
             })?);
         }
@@ -308,17 +442,31 @@ impl WgpuRenderer {
         }
         Ok(result)
     }
+    #[allow(clippy::too_many_arguments)]
     fn encode(
         &self,
         enc: &mut gpu::CommandEncoder,
         f: &FramePacket,
-        size: [u32; 2],
+        surface_size: [u32; 2],
         out: &gpu::TextureView,
-    ) -> Result<Counts, String> {
+        out_format: gpu::TextureFormat,
+        flat_pipe: &gpu::RenderPipeline,
+    ) -> Result<(Counts, [u32; 2]), String> {
         if let Some(c) = f.camera_desc {
-            return self
-                .graph
-                .encode(&self.device, &self.queue, enc, f, c, size, out);
+            let scene_size = self.scale_config.compute_scene_size(surface_size);
+            let counts = self.graph.encode(
+                &self.device,
+                &self.queue,
+                enc,
+                f,
+                c,
+                scene_size,
+                surface_size,
+                out,
+                out_format,
+                self.scale_config.planar_reflections,
+            )?;
+            return Ok((counts, scene_size));
         }
         if f.vertices.is_empty() || f.vertices.len() % 3 != 0 {
             return Err("expected complete triangles".into());
@@ -330,11 +478,14 @@ impl WgpuRenderer {
                 contents: bytemuck::cast_slice(f.vertices),
                 usage: gpu::BufferUsages::VERTEX,
             });
-        draw(&self.device, enc, out, &self.pipeline, f, &verts);
-        Ok(Counts {
-            calls: 1,
-            triangles: (f.vertices.len() / 3 * f.poses.len().max(1)) as u64,
-        })
+        draw(&self.device, enc, out, flat_pipe, f, &verts);
+        Ok((
+            Counts {
+                calls: 1,
+                triangles: (f.vertices.len() / 3 * f.poses.len().max(1)) as u64,
+            },
+            surface_size,
+        ))
     }
     /// Run a batch with wgpu validation errors returned to the caller.
     pub fn validated<T>(
@@ -386,9 +537,16 @@ impl WgpuRenderer {
             return Err("device lost; call recover".into());
         }
         let mut enc = self.device.create_command_encoder(&Default::default());
-        let counts = self.encode(&mut enc, frame, target.size, &target.view)?;
+        let (counts, scene_size) = self.encode(
+            &mut enc,
+            frame,
+            target.size,
+            &target.view,
+            FORMAT,
+            &self.pipeline,
+        )?;
         let fence = FrameFence(self.queue.submit(Some(enc.finish())));
-        self.record(start, counts);
+        self.record(start, counts, scene_size, target.size);
         Ok(fence)
     }
 
@@ -444,7 +602,15 @@ impl WgpuRenderer {
             mapped_at_creation: false,
         });
         let mut enc = self.device.create_command_encoder(&Default::default());
-        let counts = self.encode(&mut enc, frame, [width, height], &view)?;
+        let surface_size = [width, height];
+        let (counts, scene_size) = self.encode(
+            &mut enc,
+            frame,
+            surface_size,
+            &view,
+            FORMAT,
+            &self.pipeline,
+        )?;
         enc.copy_texture_to_buffer(
             texture.as_image_copy(),
             gpu::TexelCopyBufferInfo {
@@ -475,7 +641,7 @@ impl WgpuRenderer {
         }
         drop(data);
         out.unmap();
-        self.record(start, counts);
+        self.record(start, counts, scene_size, surface_size);
         Ok(pixels)
     }
     pub fn attach_surface(
@@ -498,6 +664,14 @@ impl WgpuRenderer {
             .copied()
             .find(|f| f.is_srgb())
             .ok_or("no sRGB presentation format")?;
+        // Prefer low-latency tear-free presentation to avoid 60 -> 30 FPS FIFO cliffs.
+        config.present_mode = if caps.present_modes.contains(&gpu::PresentMode::Mailbox) {
+            gpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&gpu::PresentMode::FifoRelaxed) {
+            gpu::PresentMode::FifoRelaxed
+        } else {
+            gpu::PresentMode::Fifo
+        };
         self.surface = Some(Presentation::new(
             &self.device,
             surface,
@@ -516,7 +690,7 @@ impl WgpuRenderer {
             if s.visible {
                 s.config.width = w.min(self.device.limits().max_texture_dimension_2d);
                 s.config.height = h.min(self.device.limits().max_texture_dimension_2d);
-                s.rebuild(&self.device);
+                s.configure(&self.device);
             }
         }
     }
@@ -524,7 +698,8 @@ impl WgpuRenderer {
         self.present_frame_packet(f)
     }
 
-    /// Present the same composed frame graph used by offscreen readback.
+    /// Present the same composed frame graph used by offscreen readback directly
+    /// to the native presentation swapchain without redundant intermediate blits.
     pub fn present_frame_packet(&mut self, f: &FramePacket) -> Result<(), String> {
         self.recover()?;
         let start = Instant::now();
@@ -543,34 +718,18 @@ impl WgpuRenderer {
         };
         let mut enc = self.device.create_command_encoder(&Default::default());
         let dest = image.texture.create_view(&Default::default());
-        let mut counts = self.encode(
+        let surface_size = [s.config.width, s.config.height];
+        let (counts, scene_size) = self.encode(
             &mut enc,
             f,
-            [s.config.width, s.config.height],
-            &s.intermediate,
+            surface_size,
+            &dest,
+            s.config.format,
+            &s.flat_pipeline,
         )?;
-        {
-            let mut p = enc.begin_render_pass(&gpu::RenderPassDescriptor {
-                label: Some("present"),
-                color_attachments: &[Some(gpu::RenderPassColorAttachment {
-                    view: &dest,
-                    resolve_target: None,
-                    ops: gpu::Operations {
-                        load: gpu::LoadOp::Clear(gpu::Color::BLACK),
-                        store: gpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            p.set_pipeline(&s.blit);
-            p.set_bind_group(0, &s.group, &[]);
-            p.draw(0..6, 0..1);
-        }
-        counts.calls += 1;
-        counts.triangles += 2;
         self.queue.submit(Some(enc.finish()));
         image.present();
-        self.record(start, counts);
+        self.record(start, counts, scene_size, surface_size);
         Ok(())
     }
 }
@@ -583,73 +742,9 @@ struct Presentation {
     surface: gpu::Surface<'static>,
     config: gpu::SurfaceConfiguration,
     visible: bool,
-    intermediate: gpu::TextureView,
-    blit: gpu::RenderPipeline,
-    group: gpu::BindGroup,
+    flat_pipeline: gpu::RenderPipeline,
 }
 impl Presentation {
-    fn resources(
-        d: &gpu::Device,
-        c: &gpu::SurfaceConfiguration,
-    ) -> (gpu::TextureView, gpu::RenderPipeline, gpu::BindGroup) {
-        let intermediate = d
-            .create_texture(&gpu::TextureDescriptor {
-                label: Some("composed frame"),
-                size: gpu::Extent3d {
-                    width: c.width,
-                    height: c.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: gpu::TextureDimension::D2,
-                format: FORMAT,
-                usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
-        let l = shading::layout(
-            d,
-            &[
-                shading::buffer(false),
-                shading::sampled(gpu::TextureViewDimension::D2, false),
-                gpu::BindingType::Sampler(gpu::SamplerBindingType::Filtering),
-            ],
-        );
-        let p = shading::Pipeline {
-            vertex: "vs",
-            fragment: Some("fs"),
-            targets: &[c.format],
-            samples: 1,
-            depth: None,
-            cull: None,
-            blend: None,
-        }
-        .build(
-            d,
-            &shading::pipeline_layout(d, &[&l]),
-            &shading::module(d, shading::UI),
-        );
-        let mut data = [0.0f32; 28];
-        data[..16].copy_from_slice(&glam::Mat4::IDENTITY.to_cols_array());
-        data[16..20].copy_from_slice(&[1.0; 4]);
-        data[24..28].copy_from_slice(&[c.width as f32, c.height as f32, 0.0, 0.0]);
-        let u = d.create_buffer_init(&gpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(&data),
-            usage: gpu::BufferUsages::UNIFORM,
-        });
-        let group = shading::bind(
-            d,
-            &l,
-            &[
-                u.as_entire_binding(),
-                gpu::BindingResource::TextureView(&intermediate),
-                gpu::BindingResource::Sampler(&d.create_sampler(&Default::default())),
-            ],
-        );
-        (intermediate, p, group)
-    }
     fn new(
         d: &gpu::Device,
         surface: gpu::Surface<'static>,
@@ -657,19 +752,20 @@ impl Presentation {
         visible: bool,
     ) -> Self {
         surface.configure(d, &config);
-        let (intermediate, blit, group) = Self::resources(d, &config);
+        let flat_pipeline = make_pipeline(d, config.format);
         Self {
             surface,
             config,
             visible,
-            intermediate,
-            blit,
-            group,
+            flat_pipeline,
         }
+    }
+    fn configure(&self, d: &gpu::Device) {
+        self.surface.configure(d, &self.config);
     }
     fn rebuild(&mut self, d: &gpu::Device) {
         self.surface.configure(d, &self.config);
-        (self.intermediate, self.blit, self.group) = Self::resources(d, &self.config);
+        self.flat_pipeline = make_pipeline(d, self.config.format);
     }
 }
 pub struct WindowSurface {
@@ -794,6 +890,24 @@ fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_scale_config_preserves_aspect_ratio_and_clamps_retina() {
+        let cfg = RenderScaleConfig::default();
+        assert_eq!(cfg.msaa_samples, 1);
+        assert!(!cfg.planar_reflections);
+        assert_eq!(cfg.compute_scene_size([3456, 2234]), [1856, 1200]);
+        assert_eq!(cfg.compute_scene_size([1280, 720]), [1280, 720]);
+        assert_eq!(cfg.compute_scene_size([1920, 1080]), [1920, 1080]);
+        assert_eq!(cfg.compute_scene_size([1920, 1200]), [1920, 1200]);
+
+        let half = RenderScaleConfig {
+            scale_factor: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(half.compute_scene_size([1920, 1080]), [960, 540]);
+    }
+
     #[test]
     fn lost_device_restores_registered_geometry() {
         let mut gpu = WgpuRenderer::open().unwrap();
@@ -821,6 +935,98 @@ mod tests {
         assert_eq!(gpu.recovery_state(), GpuRecoveryState::Ready);
         assert_eq!(
             gpu.render_offscreen_rgba(&packet, 43, 43).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn lost_device_restores_decal_atlas_and_pyro_flipbooks() {
+        let mut gpu = WgpuRenderer::open().unwrap();
+        let tex_a = gpu
+            .register_texture(
+                image::RgbaImage::from_pixel(16, 8, image::Rgba([220, 40, 20, 240])),
+                true,
+            )
+            .unwrap();
+        let tex_n = gpu
+            .register_texture(
+                image::RgbaImage::from_pixel(16, 8, image::Rgba([128, 128, 255, 255])),
+                false,
+            )
+            .unwrap();
+        let tex_arm = gpu
+            .register_texture(
+                image::RgbaImage::from_pixel(16, 8, image::Rgba([240, 180, 0, 255])),
+                false,
+            )
+            .unwrap();
+        let tex_em = gpu
+            .register_texture(
+                image::RgbaImage::from_pixel(16, 8, image::Rgba([255, 120, 20, 255])),
+                true,
+            )
+            .unwrap();
+        gpu.set_decal_atlas(tex_a, tex_n, tex_arm, tex_em).unwrap();
+        gpu.set_pyro_flipbooks(PyroFlipbookSet {
+            explo_rlt: tex_arm,
+            explo_bbf: tex_n,
+            explo_fire: tex_em,
+            smoke_rlt: tex_arm,
+            smoke_bbf: tex_n,
+            grid_cols: 4,
+            grid_rows: 4,
+        })
+        .unwrap();
+
+        let mat = gpu.register_material(MaterialDesc::default()).unwrap();
+        let mut floor = MeshBuilder::default();
+        floor.add_beveled_box(glam::Vec3::new(4.0, 0.2, 4.0), 0.02);
+        let mesh = gpu.register_mesh(floor, mat).unwrap();
+        let camera = CameraDesc::perspective(
+            glam::Vec3::new(0.0, 2.5, 4.0),
+            glam::Vec3::ZERO,
+            0.75,
+            1.0,
+            0.1,
+            20.0,
+        );
+        let poses = [PoseInstance80B {
+            row0: [1., 0., 0., 0.],
+            row1: [0., 1., 0., 0.],
+            row2: [0., 0., 1., 0.],
+            ..Default::default()
+        }];
+        let ranges = [(mesh, 0, 1)];
+        let decals = [DecalDesc {
+            position: [0.0, 0.2, 0.0],
+            half_extents: [1.0, 0.4, 1.0],
+            yaw: 0.2,
+            slot: 0,
+            opacity: 0.9,
+            emissive_gain: 2.0,
+        }];
+        let fx = [BillboardFx3D {
+            center: glam::Vec3::new(0.0, 0.8, 0.0),
+            velocity: glam::Vec3::Y,
+            radius: 0.7,
+            color: glam::Vec3::ONE,
+            opacity: 0.9,
+            age: 0.2,
+            kind: ParticleKind::Blast,
+        }];
+        let mut packet = FramePacket::scene(camera);
+        packet.poses = &poses;
+        packet.mesh_ranges = &ranges;
+        packet.decals = &decals;
+        packet.fx_billboards = &fx;
+
+        let expected = gpu.render_offscreen_rgba(&packet, 64, 64).unwrap();
+        gpu.device.destroy();
+        gpu.device.poll(gpu::Maintain::Wait);
+        assert_eq!(gpu.recovery_state(), GpuRecoveryState::Lost);
+        gpu.recover().unwrap();
+        assert_eq!(
+            gpu.render_offscreen_rgba(&packet, 64, 64).unwrap(),
             expected
         );
     }

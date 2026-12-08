@@ -82,6 +82,11 @@ pub struct Stage {
 impl Stage {
     pub fn open() -> Result<Self, String> {
         let mut gpu = WgpuRenderer::open()?;
+        gpu.set_render_scale_config(RenderScaleConfig {
+            msaa_samples: 4,
+            planar_reflections: true,
+            ..Default::default()
+        });
         let mut cube = MeshBuilder::default();
         cube.add_beveled_box(Vec3::ONE, 0.19);
         let finish = RgbaImage::from_fn(128, 128, |x, y| {

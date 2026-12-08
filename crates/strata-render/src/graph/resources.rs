@@ -1,5 +1,14 @@
 use super::*;
-use crate::geometry::{MeshBuilder, Vertex44B};
+use crate::{
+    geometry::{MeshBuilder, Vertex44B},
+    ibl::PanoramaSource,
+};
+use image::{imageops, Rgba, RgbaImage};
+
+pub(super) struct TerrainLayersGpu {
+    pub binding: g::BindGroup,
+}
+
 pub(super) struct Mesh {
     pub vb: g::Buffer,
     pub ib: g::Buffer,
@@ -7,29 +16,108 @@ pub(super) struct Mesh {
     pub material: MaterialHandle,
     pub source: Mutex<MeshBuilder>,
     pub(super) revision: Mutex<Option<u64>>,
+    pub terrain_layers_desc: Option<TerrainLayersDesc>,
+    pub terrain_layers_gpu: Option<TerrainLayersGpu>,
 }
+
+pub(super) enum TextureData {
+    Rgba8 {
+        levels: Vec<RgbaImage>,
+        srgb: bool,
+    },
+    Hdr {
+        width: u32,
+        height: u32,
+        pixels: Vec<[f32; 4]>,
+    },
+}
+
 pub(super) struct Texture {
     pub texture: g::Texture,
     pub view: g::TextureView,
-    pub levels: Vec<image::RgbaImage>,
-    pub srgb: bool,
+    pub data: TextureData,
     pub ui_style: UiSurfaceParams,
 }
+
+impl Texture {
+    pub(super) fn is_hdr(&self) -> bool {
+        matches!(self.data, TextureData::Hdr { .. })
+    }
+
+    pub(super) fn dimensions(&self) -> (u32, u32) {
+        match &self.data {
+            TextureData::Rgba8 { levels, .. } => levels
+                .first()
+                .map_or((1, 1), RgbaImage::dimensions),
+            TextureData::Hdr { width, height, .. } => (*width, *height),
+        }
+    }
+
+    pub(super) fn panorama_source(&self) -> PanoramaSource<'_> {
+        match &self.data {
+            TextureData::Rgba8 { levels, .. } => PanoramaSource::Sdr(&levels[0]),
+            TextureData::Hdr {
+                width,
+                height,
+                pixels,
+            } => PanoramaSource::Hdr {
+                width: *width,
+                height: *height,
+                pixels,
+            },
+        }
+    }
+
+    fn base_rgba8(&self) -> Option<&RgbaImage> {
+        match &self.data {
+            TextureData::Rgba8 { levels, .. } => levels.first(),
+            TextureData::Hdr { .. } => None,
+        }
+    }
+
+    fn write_base(&self, q: &g::Queue) {
+        if let TextureData::Rgba8 { levels, .. } = &self.data {
+            let src = &levels[0];
+            q.write_texture(
+                self.texture.as_image_copy(),
+                src,
+                g::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(src.width() * 4),
+                    rows_per_image: Some(src.height()),
+                },
+                self.texture.size(),
+            );
+        }
+    }
+}
+
 pub(super) struct Material {
     pub binding: g::BindGroup,
     pub desc: MaterialDesc,
 }
+
+pub(super) const SHADOW_MAP_SIZE: u32 = 1536;
+pub(super) const SHADOW_CASCADES: u32 = 3;
+
 pub(super) struct Layouts {
     pub frame: g::BindGroupLayout,
     pub material: g::BindGroupLayout,
+    pub terrain_layers: g::BindGroupLayout,
+    pub decal_atlas: g::BindGroupLayout,
+    pub pyro: g::BindGroupLayout,
     pub scene: g::BindGroupLayout,
     pub world: g::BindGroupLayout,
+    pub depth_1x: g::BindGroupLayout,
+    pub depth_msaa: g::BindGroupLayout,
     pub post: g::BindGroupLayout,
     pub empty: g::BindGroupLayout,
 }
+
 impl Layouts {
     pub fn new(d: &g::Device) -> Self {
         let tex = sampled(g::TextureViewDimension::D2, false);
+        let tex_arr = sampled(g::TextureViewDimension::D2Array, false);
         let samp = g::BindingType::Sampler(g::SamplerBindingType::Filtering);
         Self {
             frame: layout(d, &[buffer(false), tex, samp]),
@@ -48,23 +136,67 @@ impl Layouts {
                     buffer(false),
                 ],
             ),
+            terrain_layers: layout(
+                d,
+                &[
+                    buffer(false),
+                    tex_arr,
+                    tex_arr,
+                    tex_arr,
+                    tex_arr,
+                    tex,
+                    samp,
+                    sampled(g::TextureViewDimension::Cube, false),
+                    tex,
+                    buffer(false),
+                ],
+            ),
+            decal_atlas: layout(
+                d,
+                &[
+                    buffer(true),
+                    tex,
+                    tex,
+                    tex,
+                    tex,
+                    buffer(false),
+                    samp,
+                    sampled(g::TextureViewDimension::Cube, false),
+                    tex,
+                    buffer(false),
+                ],
+            ),
+            pyro: layout(d, &[buffer(false), tex, tex, tex, tex, tex, samp]),
             scene: layout(d, &[buffer(true); 4]),
             world: layout(
                 d,
                 &[
-                    sampled(g::TextureViewDimension::D2, true),
+                    sampled(g::TextureViewDimension::D2Array, true),
                     g::BindingType::Sampler(g::SamplerBindingType::Comparison),
                     tex,
                     samp,
                     tex,
                     sampled(g::TextureViewDimension::D3, false),
+                    tex,
+                    tex,
+                    tex,
                 ],
             ),
-            post: layout(d, &[tex, tex, tex, samp, tex]),
+            depth_1x: layout(d, &[sampled(g::TextureViewDimension::D2, true)]),
+            depth_msaa: layout(
+                d,
+                &[g::BindingType::Texture {
+                    sample_type: g::TextureSampleType::Depth,
+                    view_dimension: g::TextureViewDimension::D2,
+                    multisampled: true,
+                }],
+            ),
+            post: layout(d, &[tex, tex, tex, samp, tex, tex]),
             empty: layout(d, &[]),
         }
     }
 }
+
 // One wrapped cell on each axis lets the clamp sampler interpolate across the seam.
 pub(super) fn noise_volume(d: &g::Device, q: &g::Queue) -> g::TextureView {
     const PERIOD: u32 = 64;
@@ -108,6 +240,7 @@ pub(super) fn noise_volume(d: &g::Device, q: &g::Queue) -> g::TextureView {
     );
     tex.create_view(&Default::default())
 }
+
 pub(super) fn image_target(
     d: &g::Device,
     label: &str,
@@ -118,7 +251,7 @@ pub(super) fn image_target(
     layers: u32,
 ) -> g::Texture {
     let mut usage = g::TextureUsages::RENDER_ATTACHMENT;
-    if format == HDR {
+    if format == HDR || format == DEPTH {
         usage |= g::TextureUsages::TEXTURE_BINDING;
     }
     if samples == 1 {
@@ -141,6 +274,7 @@ pub(super) fn image_target(
         view_formats: &[],
     })
 }
+
 pub(super) fn subview(t: &g::Texture, mip: u32, layer: u32) -> g::TextureView {
     t.create_view(&g::TextureViewDescriptor {
         dimension: Some(g::TextureViewDimension::D2),
@@ -151,8 +285,12 @@ pub(super) fn subview(t: &g::Texture, mip: u32, layer: u32) -> g::TextureView {
         ..Default::default()
     })
 }
+
 pub(super) struct Layer {
     pub hdr: g::TextureView,
+    pub hdr_tex: g::Texture,
+    pub hdr_copy: g::Texture,
+    pub hdr_copy_view: g::TextureView,
     pub aux: g::TextureView,
     pub depth: g::TextureView,
     pub msaa: Option<[g::TextureView; 2]>,
@@ -160,14 +298,20 @@ pub(super) struct Layer {
     pub frozen: g::TextureView,
     pub aux_tex: g::Texture,
 }
+
 impl Layer {
     pub fn new(d: &g::Device, size: [u32; 2], samples: u32) -> Self {
         let make = |label, format, s| image_target(d, label, size, format, s, 1, 1);
         let view = |label, format, s| make(label, format, s).create_view(&Default::default());
+        let hdr_tex = make("radiance", HDR, 1);
+        let hdr_copy = make("radiance snapshot", HDR, 1);
         let aux_tex = make("heat and view depth", HDR, 1);
         let aux_copy = make("opaque depth snapshot", HDR, 1);
         Self {
-            hdr: view("radiance", HDR, 1),
+            hdr: hdr_tex.create_view(&Default::default()),
+            hdr_copy_view: hdr_copy.create_view(&Default::default()),
+            hdr_tex,
+            hdr_copy,
             aux: aux_tex.create_view(&Default::default()),
             frozen: aux_copy.create_view(&Default::default()),
             aux_copy,
@@ -181,20 +325,21 @@ impl Layer {
             }),
         }
     }
+
     pub fn colors(
         &self,
         load: g::LoadOp<g::Color>,
-        final_pass: bool,
+        resolve: bool,
+        discard_msaa: bool,
     ) -> [Option<g::RenderPassColorAttachment<'_>>; 2] {
         std::array::from_fn(|j| {
             let resolved = [&self.hdr, &self.aux][j];
             Some(g::RenderPassColorAttachment {
                 view: self.msaa.as_ref().map_or(resolved, |m| &m[j]),
-                resolve_target: self.msaa.as_ref().filter(|_| final_pass).map(|_| resolved),
+                resolve_target: self.msaa.as_ref().filter(|_| resolve).map(|_| resolved),
                 ops: g::Operations {
                     load,
-                    // Only the final resolved images are sampled after this pass.
-                    store: if self.msaa.is_some() && final_pass {
+                    store: if self.msaa.is_some() && discard_msaa {
                         g::StoreOp::Discard
                     } else {
                         g::StoreOp::Store
@@ -203,6 +348,27 @@ impl Layer {
             })
         })
     }
+
+    pub fn hdr_only(
+        &self,
+        load: g::LoadOp<g::Color>,
+        resolve: bool,
+        discard_msaa: bool,
+    ) -> [Option<g::RenderPassColorAttachment<'_>>; 1] {
+        [Some(g::RenderPassColorAttachment {
+            view: self.msaa.as_ref().map_or(&self.hdr, |m| &m[0]),
+            resolve_target: self.msaa.as_ref().filter(|_| resolve).map(|_| &self.hdr),
+            ops: g::Operations {
+                load,
+                store: if self.msaa.is_some() && discard_msaa {
+                    g::StoreOp::Discard
+                } else {
+                    g::StoreOp::Store
+                },
+            },
+        })]
+    }
+
     pub fn freeze(&self, e: &mut g::CommandEncoder) {
         e.copy_texture_to_texture(
             self.aux_tex.as_image_copy(),
@@ -210,36 +376,103 @@ impl Layer {
             self.aux_tex.size(),
         );
     }
+
+    pub fn freeze_hdr(&self, e: &mut g::CommandEncoder) {
+        e.copy_texture_to_texture(
+            self.hdr_tex.as_image_copy(),
+            self.hdr_copy.as_image_copy(),
+            self.hdr_tex.size(),
+        );
+    }
 }
+
 pub(super) struct Targets {
     pub size: [u32; 2],
+    pub samples: u32,
     pub main: Layer,
-    pub mirror: Layer,
+    pub mirror: Option<Layer>,
     pub near: g::TextureView,
+    pub half_gbuf: g::TextureView,
+    pub ao_raw: g::TextureView,
+    pub ao_temp: g::TextureView,
+    pub ao_blurred: g::TextureView,
+    pub volumetric: g::TextureView,
+    pub ssr: g::TextureView,
     pub bloom: g::Texture,
+    pub bloom_up: g::Texture,
     pub glare: g::TextureView,
     pub exterior: g::TextureView,
-    pub shadow: g::TextureView,
+    pub scene_composed: Option<g::TextureView>,
+    pub shadow_array: g::TextureView,
+    pub shadow_layers: [g::TextureView; 3],
 }
+
 impl Targets {
-    pub fn new(d: &g::Device, size: [u32; 2], samples: u32) -> Self {
+    pub fn new(d: &g::Device, size: [u32; 2], samples: u32, planar_reflections: bool) -> Self {
         let half = size.map(|n| n.div_ceil(2));
         let levels = 4.min(half[0].max(half[1]).ilog2() + 1);
         let view = |label, size, fmt| {
             image_target(d, label, size, fmt, 1, 1, 1).create_view(&Default::default())
         };
+        let shadow_tex = image_target(
+            d,
+            "sun shadow csm",
+            [SHADOW_MAP_SIZE, SHADOW_MAP_SIZE],
+            DEPTH,
+            1,
+            1,
+            SHADOW_CASCADES,
+        );
+        let shadow_array = shadow_tex.create_view(&g::TextureViewDescriptor {
+            dimension: Some(g::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let shadow_layers = [
+            subview(&shadow_tex, 0, 0),
+            subview(&shadow_tex, 0, 1),
+            subview(&shadow_tex, 0, 2),
+        ];
         Self {
             size,
+            samples,
             main: Layer::new(d, size, samples),
-            mirror: Layer::new(d, half, 1),
+            mirror: planar_reflections.then(|| Layer::new(d, half, 1)),
             near: view("near field depth", size, DEPTH),
+            half_gbuf: view("half depth normal", half, HDR),
+            ao_raw: view("gtao contact raw", half, g::TextureFormat::Rgba8Unorm),
+            ao_temp: view("gtao blur temp", half, g::TextureFormat::Rgba8Unorm),
+            ao_blurred: view("gtao contact blurred", half, g::TextureFormat::Rgba8Unorm),
+            volumetric: view("half volumetric fog", half, HDR),
+            ssr: view("half ssr", half, HDR),
             glare: view("filtered glare", half, HDR),
             bloom: image_target(d, "bloom pyramid", half, HDR, 1, levels, 1),
+            bloom_up: image_target(d, "bloom upsample pyramid", half, HDR, 1, levels, 1),
             exterior: view("frozen exterior", size, FORMAT),
-            shadow: view("sun shadow", [2048, 2048], DEPTH),
+            scene_composed: None,
+            shadow_array,
+            shadow_layers,
         }
     }
+
+    pub fn ensure_mirror(&mut self, d: &g::Device) -> &Layer {
+        if self.mirror.is_none() {
+            let half = self.size.map(|n| n.div_ceil(2));
+            self.mirror = Some(Layer::new(d, half, 1));
+        }
+        self.mirror.as_ref().unwrap()
+    }
+
+    pub fn ensure_scene_composed(&mut self, d: &g::Device) -> &g::TextureView {
+        if self.scene_composed.is_none() {
+            self.scene_composed = Some(
+                image_target(d, "composed scene", self.size, FORMAT, 1, 1, 1)
+                    .create_view(&Default::default()),
+            );
+        }
+        self.scene_composed.as_ref().unwrap()
+    }
 }
+
 pub(super) struct Environment {
     pub cube: g::Texture,
     pub cube_view: g::TextureView,
@@ -247,6 +480,7 @@ pub(super) struct Environment {
     pub sh: g::Buffer,
     pub key: Option<[u32; 13]>,
 }
+
 impl Environment {
     pub fn new(d: &g::Device) -> Self {
         let cube = image_target(d, "prefiltered radiance", [128, 128], HDR, 1, 6, 6);
@@ -268,6 +502,7 @@ impl Environment {
         }
     }
 }
+
 pub(super) fn mesh_buffer(
     d: &g::Device,
     mesh: MeshBuilder,
@@ -288,23 +523,190 @@ pub(super) fn mesh_buffer(
         material,
         source: Mutex::new(mesh),
         revision: Mutex::new(None),
+        terrain_layers_desc: None,
+        terrain_layers_gpu: None,
     })
 }
+
+#[derive(Clone, Copy)]
+enum MipMode {
+    Srgb,
+    Linear,
+    Normal,
+}
+
+fn downsample_rgba(src: &RgbaImage, mode: MipMode) -> RgbaImage {
+    let (sw, sh) = src.dimensions();
+    let dw = (sw / 2).max(1);
+    let dh = (sh / 2).max(1);
+    let srgb_to_lin = |u: u8| -> f32 {
+        let s = f32::from(u) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lin_to_srgb = |l: f32| -> u8 {
+        let l = l.clamp(0.0, 1.0);
+        let s = if l <= 0.003_130_8 {
+            12.92 * l
+        } else {
+            1.055 * l.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    RgbaImage::from_fn(dw, dh, |x, y| {
+        let sx0 = (x * 2).min(sw - 1);
+        let sy0 = (y * 2).min(sh - 1);
+        let sx1 = (sx0 + 1).min(sw - 1);
+        let sy1 = (sy0 + 1).min(sh - 1);
+        let p00 = src.get_pixel(sx0, sy0).0;
+        let p10 = src.get_pixel(sx1, sy0).0;
+        let p01 = src.get_pixel(sx0, sy1).0;
+        let p11 = src.get_pixel(sx1, sy1).0;
+        match mode {
+            MipMode::Srgb => {
+                let mut rgb = [0u8; 3];
+                for c in 0..3 {
+                    let avg = 0.25
+                        * (srgb_to_lin(p00[c])
+                            + srgb_to_lin(p10[c])
+                            + srgb_to_lin(p01[c])
+                            + srgb_to_lin(p11[c]));
+                    rgb[c] = lin_to_srgb(avg);
+                }
+                let a = ((u16::from(p00[3])
+                    + u16::from(p10[3])
+                    + u16::from(p01[3])
+                    + u16::from(p11[3])
+                    + 2)
+                    / 4) as u8;
+                Rgba([rgb[0], rgb[1], rgb[2], a])
+            }
+            MipMode::Linear => Rgba(std::array::from_fn(|c| {
+                ((u16::from(p00[c])
+                    + u16::from(p10[c])
+                    + u16::from(p01[c])
+                    + u16::from(p11[c])
+                    + 2)
+                    / 4) as u8
+            })),
+            MipMode::Normal => {
+                let mut acc = Vec3::ZERO;
+                for p in [p00, p10, p01, p11] {
+                    let v = Vec3::new(
+                        f32::from(p[0]) / 255.0 * 2.0 - 1.0,
+                        f32::from(p[1]) / 255.0 * 2.0 - 1.0,
+                        f32::from(p[2]) / 255.0 * 2.0 - 1.0,
+                    );
+                    acc += v;
+                }
+                let n = acc.normalize_or(Vec3::Z);
+                Rgba([
+                    ((n.x * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ((n.y * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ((n.z * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8,
+                    255,
+                ])
+            }
+        }
+    })
+}
+
+fn build_layer_array(
+    d: &g::Device,
+    q: &g::Queue,
+    label: &str,
+    sources: [Option<&RgbaImage>; 3],
+    fallback: [u8; 4],
+    format: g::TextureFormat,
+    mode: MipMode,
+) -> Result<g::TextureView, String> {
+    let limit = d.limits().max_texture_dimension_2d.min(2048);
+    let mut w = 1u32;
+    let mut h = 1u32;
+    for img in sources.into_iter().flatten() {
+        w = w.max(img.width());
+        h = h.max(img.height());
+    }
+    w = w.min(limit).max(1);
+    h = h.min(limit).max(1);
+    let mip_levels = w.max(h).checked_ilog2().unwrap_or(0) + 1;
+
+    let tex = d.create_texture(&g::TextureDescriptor {
+        label: Some(label),
+        size: g::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 3,
+        },
+        mip_level_count: mip_levels,
+        sample_count: 1,
+        dimension: g::TextureDimension::D2,
+        format,
+        usage: g::TextureUsages::TEXTURE_BINDING | g::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+
+    for (layer, src_opt) in sources.into_iter().enumerate() {
+        let mut current = match src_opt {
+            Some(img) if img.dimensions() == (w, h) => img.clone(),
+            Some(img) => imageops::resize(img, w, h, imageops::FilterType::Triangle),
+            None => RgbaImage::from_pixel(w, h, Rgba(fallback)),
+        };
+        for mip in 0..mip_levels {
+            q.write_texture(
+                g::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: mip,
+                    origin: g::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer as u32,
+                    },
+                    aspect: g::TextureAspect::All,
+                },
+                &current,
+                g::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(current.width() * 4),
+                    rows_per_image: Some(current.height()),
+                },
+                g::Extent3d {
+                    width: current.width(),
+                    height: current.height(),
+                    depth_or_array_layers: 1,
+                },
+            );
+            if mip + 1 < mip_levels {
+                current = downsample_rgba(&current, mode);
+            }
+        }
+    }
+
+    Ok(tex.create_view(&g::TextureViewDescriptor {
+        dimension: Some(g::TextureViewDimension::D2Array),
+        ..Default::default()
+    }))
+}
+
 impl Graph {
     pub(crate) fn register_texture(
         &mut self,
         d: &g::Device,
         q: &g::Queue,
-        src: image::RgbaImage,
+        src: RgbaImage,
         srgb: bool,
     ) -> Result<TextureHandle, String> {
         self.register_mips(d, q, vec![src], srgb)
     }
+
     pub(crate) fn register_mips(
         &mut self,
         d: &g::Device,
         q: &g::Queue,
-        levels: Vec<image::RgbaImage>,
+        levels: Vec<RgbaImage>,
         srgb: bool,
     ) -> Result<TextureHandle, String> {
         let texture = Self::make_texture(d, q, levels, srgb)?;
@@ -312,10 +714,292 @@ impl Graph {
         self.textures.push(texture);
         Ok(id)
     }
+
+    pub(crate) fn register_hdr_texture(
+        &mut self,
+        d: &g::Device,
+        q: &g::Queue,
+        bytes: &[u8],
+    ) -> Result<TextureHandle, String> {
+        let (width, height, pixels) = crate::ibl::decode_radiance_hdr(bytes)?;
+        self.register_hdr_pixels(d, q, width, height, pixels)
+    }
+
+    pub(crate) fn register_hdr_pixels(
+        &mut self,
+        d: &g::Device,
+        q: &g::Queue,
+        width: u32,
+        height: u32,
+        pixels: Vec<[f32; 4]>,
+    ) -> Result<TextureHandle, String> {
+        let limit = d.limits().max_texture_dimension_2d;
+        if width == 0
+            || height == 0
+            || width > limit
+            || height > limit
+            || pixels.len() != (width as usize) * (height as usize)
+        {
+            return Err("invalid HDR texture dimensions".into());
+        }
+        let half_pixels = crate::ibl::encode_rgba16f(&pixels);
+        let size = g::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = d.create_texture(&g::TextureDescriptor {
+            label: Some("linear HDR environment"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: g::TextureDimension::D2,
+            format: HDR,
+            usage: g::TextureUsages::TEXTURE_BINDING | g::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        q.write_texture(
+            texture.as_image_copy(),
+            bytemuck::cast_slice(&half_pixels),
+            g::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 8),
+                rows_per_image: Some(height),
+            },
+            size,
+        );
+        let id = TextureHandle(self.textures.len());
+        self.textures.push(Texture {
+            view: texture.create_view(&Default::default()),
+            texture,
+            data: TextureData::Hdr {
+                width,
+                height,
+                pixels,
+            },
+            ui_style: UiSurfaceParams::default(),
+        });
+        Ok(id)
+    }
+
+    pub(crate) fn set_micro_detail_atlas(
+        &mut self,
+        normal_atlas: TextureHandle,
+        rough_atlas: TextureHandle,
+    ) -> Result<(), String> {
+        if normal_atlas.0 >= self.textures.len() || rough_atlas.0 >= self.textures.len() {
+            return Err("unknown micro-detail atlas texture".into());
+        }
+        self.detail_atlas = Some((normal_atlas, rough_atlas));
+        Ok(())
+    }
+
+    pub(crate) fn set_decal_atlas(
+        &mut self,
+        albedo: TextureHandle,
+        normal: TextureHandle,
+        arm: TextureHandle,
+        emissive: TextureHandle,
+    ) -> Result<(), String> {
+        for h in [albedo, normal, arm, emissive] {
+            if h.0 >= self.textures.len() {
+                return Err("unknown decal atlas texture".into());
+            }
+        }
+        self.decal_atlas = Some([albedo, normal, arm, emissive]);
+        Ok(())
+    }
+
+    pub(crate) fn set_pyro_flipbooks(
+        &mut self,
+        d: &g::Device,
+        set: PyroFlipbookSet,
+    ) -> Result<(), String> {
+        if set.grid_cols == 0 || set.grid_rows == 0 {
+            return Err("pyro flipbook grid dimensions must be non-zero".into());
+        }
+        for h in [
+            set.explo_rlt,
+            set.explo_bbf,
+            set.explo_fire,
+            set.smoke_rlt,
+            set.smoke_bbf,
+        ] {
+            if h.0 >= self.textures.len() {
+                return Err("unknown pyro flipbook texture".into());
+            }
+        }
+        let u = upload(
+            d,
+            "pyro params",
+            &[[set.grid_cols as f32, set.grid_rows as f32, 0.0, 0.0]],
+            g::BufferUsages::UNIFORM,
+        );
+        self.pyro_binding = bind(
+            d,
+            &self.layouts.pyro,
+            &[
+                u.as_entire_binding(),
+                view(&self.textures[set.explo_rlt.0].view),
+                view(&self.textures[set.explo_bbf.0].view),
+                view(&self.textures[set.explo_fire.0].view),
+                view(&self.textures[set.smoke_rlt.0].view),
+                view(&self.textures[set.smoke_bbf.0].view),
+                g::BindingResource::Sampler(&self.clamp),
+            ],
+        );
+        self.pyro_flipbooks = Some(set);
+        Ok(())
+    }
+
+    pub(crate) fn set_terrain_layers(
+        &mut self,
+        d: &g::Device,
+        q: &g::Queue,
+        mesh_id: MeshHandle,
+        layers: Option<TerrainLayersDesc>,
+    ) -> Result<(), String> {
+        let base_material_idx = self
+            .meshes
+            .get(mesh_id.0)
+            .ok_or("unknown terrain mesh")?
+            .material
+            .0;
+        let Some(desc) = layers else {
+            self.meshes[mesh_id.0].terrain_layers_desc = None;
+            self.meshes[mesh_id.0].terrain_layers_gpu = None;
+            return Ok(());
+        };
+
+        let fetch_rgba8 = |h: Option<TextureHandle>| -> Result<Option<&RgbaImage>, String> {
+            let Some(handle) = h else {
+                return Ok(None);
+            };
+            let tex = self
+                .textures
+                .get(handle.0)
+                .ok_or("unknown terrain layer texture")?;
+            let img = tex
+                .base_rgba8()
+                .ok_or("terrain layer maps must be RGBA8 textures")?;
+            Ok(Some(img))
+        };
+
+        let albedos = [
+            fetch_rgba8(desc.layers[0].albedo)?,
+            fetch_rgba8(desc.layers[1].albedo)?,
+            fetch_rgba8(desc.layers[2].albedo)?,
+        ];
+        let normals = [
+            fetch_rgba8(desc.layers[0].normal)?,
+            fetch_rgba8(desc.layers[1].normal)?,
+            fetch_rgba8(desc.layers[2].normal)?,
+        ];
+        let arms = [
+            fetch_rgba8(desc.layers[0].arm)?,
+            fetch_rgba8(desc.layers[1].arm)?,
+            fetch_rgba8(desc.layers[2].arm)?,
+        ];
+        let heights = [
+            fetch_rgba8(desc.layers[0].height)?,
+            fetch_rgba8(desc.layers[1].height)?,
+            fetch_rgba8(desc.layers[2].height)?,
+        ];
+        if let Some(splat) = desc.splat_mask {
+            if splat.0 >= self.textures.len() {
+                return Err("unknown terrain splat mask texture".into());
+            }
+        }
+
+        let albedo_view = build_layer_array(
+            d,
+            q,
+            "terrain layer albedo",
+            albedos,
+            [128, 128, 128, 255],
+            FORMAT,
+            MipMode::Srgb,
+        )?;
+        let normal_view = build_layer_array(
+            d,
+            q,
+            "terrain layer normal",
+            normals,
+            [128, 128, 255, 255],
+            g::TextureFormat::Rgba8Unorm,
+            MipMode::Normal,
+        )?;
+        let arm_view = build_layer_array(
+            d,
+            q,
+            "terrain layer arm",
+            arms,
+            [255, 166, 0, 255],
+            g::TextureFormat::Rgba8Unorm,
+            MipMode::Linear,
+        )?;
+        let height_view = build_layer_array(
+            d,
+            q,
+            "terrain layer height",
+            heights,
+            [128, 128, 128, 255],
+            g::TextureFormat::Rgba8Unorm,
+            MipMode::Linear,
+        )?;
+
+        let base_mat = self.materials[base_material_idx].desc;
+        let scale_or = |s: f32| if s > 0.0 { s } else { 0.25 };
+        let uniform_data = [
+            [
+                scale_or(desc.layers[0].uv_scale),
+                scale_or(desc.layers[1].uv_scale),
+                scale_or(desc.layers[2].uv_scale),
+                base_mat.normal_scale.max(0.01),
+            ],
+            [
+                desc.pom_strength.max(0.0),
+                desc.puddle_level.clamp(0.0, 1.0),
+                if desc.blend_depth > 0.0 {
+                    desc.blend_depth
+                } else {
+                    0.14
+                },
+                f32::from(desc.splat_mask.is_some()),
+            ],
+            desc.splat_bounds,
+            [1.0, 1.0, 1.0, base_mat.heat],
+        ];
+        let u = upload(d, "terrain layer constants", &uniform_data, g::BufferUsages::UNIFORM);
+        let splat_view = &self.textures[desc.splat_mask.map_or(0, |h| h.0)].view;
+        let env = self.environment.get_mut().unwrap();
+        let binding = bind(
+            d,
+            &self.layouts.terrain_layers,
+            &[
+                u.as_entire_binding(),
+                view(&albedo_view),
+                view(&normal_view),
+                view(&arm_view),
+                view(&height_view),
+                view(splat_view),
+                g::BindingResource::Sampler(&self.repeat),
+                view(&env.cube_view),
+                view(&env.brdf),
+                env.sh.as_entire_binding(),
+            ],
+        );
+
+        let mesh = &mut self.meshes[mesh_id.0];
+        mesh.terrain_layers_desc = Some(desc);
+        mesh.terrain_layers_gpu = Some(TerrainLayersGpu { binding });
+        Ok(())
+    }
+
     fn make_texture(
         d: &g::Device,
         q: &g::Queue,
-        levels: Vec<image::RgbaImage>,
+        levels: Vec<RgbaImage>,
         srgb: bool,
     ) -> Result<Texture, String> {
         let (w, h) = levels.first().ok_or("empty mip chain")?.dimensions();
@@ -373,17 +1057,17 @@ impl Graph {
         Ok(Texture {
             view: texture.create_view(&Default::default()),
             texture,
-            levels,
-            srgb,
+            data: TextureData::Rgba8 { levels, srgb },
             ui_style: UiSurfaceParams::default(),
         })
     }
+
     fn replace_texture(
         &mut self,
         d: &g::Device,
         q: &g::Queue,
         id: TextureHandle,
-        image: image::RgbaImage,
+        image: RgbaImage,
     ) -> Result<(), String> {
         let style = self.textures[id.0].ui_style;
         let mut replacement = Self::make_texture(d, q, vec![image], true)?;
@@ -398,12 +1082,13 @@ impl Graph {
         }
         Ok(())
     }
+
     pub(crate) fn ui_image(
         d: &g::Device,
         width: u32,
         height: u32,
         pixels: &[u8],
-    ) -> Result<image::RgbaImage, String> {
+    ) -> Result<RgbaImage, String> {
         let limit = d.limits().max_texture_dimension_2d;
         if width == 0
             || height == 0
@@ -413,7 +1098,7 @@ impl Graph {
         {
             return Err("invalid UI texture dimensions or byte length".into());
         }
-        let mut image = image::RgbaImage::new(width, height);
+        let mut image = RgbaImage::new(width, height);
         encode_ui_rgba(pixels, &mut image);
         Ok(image)
     }
@@ -428,14 +1113,22 @@ impl Graph {
         premul_rgba: &[u8],
     ) -> Result<(), String> {
         let t = self.textures.get_mut(handle.0).ok_or("unknown texture")?;
-        if !t.srgb || t.levels.len() != 1 {
-            return Err("UI updates require a single-level sRGB texture".into());
-        }
-        if t.levels[0].dimensions() == (width, height) {
-            if premul_rgba.len() != t.levels[0].len() {
-                return Err("invalid UI texture byte length".into());
+        let same_size = match &mut t.data {
+            TextureData::Rgba8 { levels, srgb } if *srgb && levels.len() == 1 => {
+                if levels[0].dimensions() == (width, height) {
+                    if premul_rgba.len() != levels[0].len() {
+                        return Err("invalid UI texture byte length".into());
+                    }
+                    // Reuse pre-allocated recovery buffer in place without reallocating Vec<u8>.
+                    encode_ui_rgba(premul_rgba, &mut levels[0]);
+                    true
+                } else {
+                    false
+                }
             }
-            encode_ui_rgba(premul_rgba, &mut t.levels[0]);
+            _ => return Err("UI updates require a single-level sRGB texture".into()),
+        };
+        if same_size {
             t.write_base(q);
         } else {
             let image = Self::ui_image(d, width, height, premul_rgba)?;
@@ -474,23 +1167,29 @@ impl Graph {
         &mut self,
         q: &g::Queue,
         id: TextureHandle,
-        src: image::RgbaImage,
+        src: RgbaImage,
     ) -> Result<(), String> {
         let t = self.textures.get_mut(id.0).ok_or("unknown texture")?;
-        if t.levels.len() != 1 || t.levels[0].dimensions() != src.dimensions() {
-            return Err("texture update dimensions differ".into());
+        match &mut t.data {
+            TextureData::Rgba8 { levels, .. }
+                if levels.len() == 1 && levels[0].dimensions() == src.dimensions() =>
+            {
+                levels[0].as_mut().copy_from_slice(src.as_raw());
+            }
+            _ => return Err("texture update dimensions differ".into()),
         }
-        t.levels[0] = src;
         t.write_base(q);
         self.invalidate_panorama(id);
         Ok(())
     }
+
     fn invalidate_panorama(&mut self, id: TextureHandle) {
         let env = self.environment.get_mut().unwrap();
         if env.key.as_ref().and_then(|k| k.first()).copied() == Some(id.0 as u32 + 1) {
             env.key = None;
         }
     }
+
     pub(crate) fn register_material(
         &mut self,
         d: &g::Device,
@@ -501,6 +1200,7 @@ impl Graph {
         self.materials.push(material);
         Ok(id)
     }
+
     fn make_material(&mut self, d: &g::Device, desc: MaterialDesc) -> Result<Material, String> {
         let data = [
             desc.color,
@@ -515,9 +1215,15 @@ impl Graph {
                 desc.normal_scale,
                 desc.occlusion_strength,
                 desc.map_layout as u32 as f32,
-                0.,
+                desc.alpha_cutoff.clamp(0., 0.99),
             ],
             desc.flank_atlas.unwrap_or_default(),
+            [
+                desc.detail_scale,
+                desc.detail_strength,
+                desc.subsurface,
+                f32::from(desc.detail_slot & 3),
+            ],
         ];
         let u = upload(d, "surface constants", &data, g::BufferUsages::UNIFORM);
         let mut items = vec![u.as_entire_binding()];
@@ -548,6 +1254,7 @@ impl Graph {
             desc,
         })
     }
+
     pub(crate) fn register_mesh(
         &mut self,
         d: &g::Device,
@@ -562,6 +1269,7 @@ impl Graph {
         self.meshes.push(m);
         Ok(id)
     }
+
     pub(crate) fn update_vertices(
         &mut self,
         q: &g::Queue,
@@ -581,22 +1289,6 @@ impl Graph {
         q.write_buffer(&mesh.vb, (first * 44) as u64, bytemuck::cast_slice(verts));
         dst.copy_from_slice(verts);
         Ok(())
-    }
-}
-
-impl Texture {
-    fn write_base(&self, q: &g::Queue) {
-        let src = &self.levels[0];
-        q.write_texture(
-            self.texture.as_image_copy(),
-            src,
-            g::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(src.width() * 4),
-                rows_per_image: Some(src.height()),
-            },
-            self.texture.size(),
-        );
     }
 }
 

@@ -1,0 +1,362 @@
+struct Pose {
+    r0: vec4f,
+    r1: vec4f,
+    r2: vec4f,
+    m0: vec4f,
+    m1: vec4f
+}
+
+struct Light {
+    pr: vec4f,
+    ci: vec4f,
+    dc: vec4f
+}
+
+struct Scar {
+    owner: u32,
+    part: u32,
+    heat: f32,
+    age: f32,
+    pr: vec4f,
+    n: vec4f
+}
+
+struct Effect {
+    origin: vec4f,
+    axis: vec4f,
+    color: vec4f,
+    param: vec4f,
+    core: vec4f
+}
+
+@group(2) @binding(0) var<storage, read> poses: array<Pose>;
+@group(2) @binding(1) var<storage, read> lights: array<Light>;
+@group(2) @binding(2) var<storage, read> scars: array<Scar>;
+@group(2) @binding(3) var<storage, read> effects: array<Effect>;
+@group(3) @binding(0) var shadow_map: texture_depth_2d_array;
+@group(3) @binding(1) var pcf: sampler_comparison;
+@group(3) @binding(2) var planar: texture_2d<f32>;
+@group(3) @binding(3) var clamp_sampler: sampler;
+@group(3) @binding(4) var depths: texture_2d<f32>;
+@group(3) @binding(5) var lattice: texture_3d<f32>;
+@group(3) @binding(6) var detail_normal_atlas: texture_2d<f32>;
+@group(3) @binding(7) var detail_rough_atlas: texture_2d<f32>;
+@group(3) @binding(8) var ao_contact: texture_2d<f32>;
+@group(1) @binding(7) var env: texture_cube<f32>;
+@group(1) @binding(8) var lut: texture_2d<f32>;
+@group(1) @binding(9) var<uniform> sh: array<vec4f, 9>;
+
+struct Vertex {
+    @location(0) pos: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) tangent: vec4f,
+    @location(3) uv: vec2f,
+    @location(4) surface: vec4f
+}
+
+struct Vary {
+    @builtin(position) pos: vec4f,
+    @location(0) world: vec3f,
+    @location(1) local: vec3f,
+    @location(2) n: vec3f,
+    @location(3) t: vec4f,
+    @location(4) uv: vec2f,
+    @location(5) ao: f32,
+    @location(6) @interpolate(flat) index: u32,
+    @location(7) local_n: vec3f,
+    @location(8) accent: f32,
+    @location(9) weights: vec3f
+}
+
+fn transform(p: Pose, v: vec3f) -> vec3f {
+    let h = vec4f(v, 1);
+    return vec3f(dot(p.r0, h), dot(p.r1, h), dot(p.r2, h));
+}
+
+@vertex fn mesh(v: Vertex, @builtin(instance_index) i: u32) -> Vary {
+    let p = poses[i];
+    let w = transform(p, v.pos);
+    let m = transpose(mat3x3f(p.r0.xyz, p.r1.xyz, p.r2.xyz));
+    let adj = mat3x3f(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
+    let s = sign(determinant(m));
+    let n = normalize(adj*v.normal)*s;
+    let t = m*v.tangent.xyz;
+    return Vary(f.vp*vec4f(w, 1), w, v.pos, n, vec4f(normalize(t-n*dot(n, t)), v.tangent.w*s), v.uv, v.surface.x, i, v.normal, v.surface.y, v.surface.yzw);
+}
+
+@vertex fn shadow_vertex(v: Vertex, @builtin(instance_index) i: u32) -> @builtin(position) vec4f {
+    let w = vec4f(transform(poses[i], v.pos), 1.0);
+    let cascade = u32(f.shadow_splits.w + 0.5);
+    if cascade == 1u {
+        return f.shadow1 * w;
+    }
+    if cascade == 2u {
+        return f.shadow2 * w;
+    }
+    return f.shadow0 * w;
+}
+
+struct ShadowAlphaVary {
+    @builtin(position) pos: vec4f,
+    @location(0) uv: vec2f,
+}
+
+@vertex fn shadow_alpha_vertex(v: Vertex, @builtin(instance_index) i: u32) -> ShadowAlphaVary {
+    let w = vec4f(transform(poses[i], v.pos), 1.0);
+    let cascade = u32(f.shadow_splits.w + 0.5);
+    var clip = f.shadow0 * w;
+    if cascade == 1u {
+        clip = f.shadow1 * w;
+    } else if cascade == 2u {
+        clip = f.shadow2 * w;
+    }
+    return ShadowAlphaVary(clip, v.uv);
+}
+
+struct Output {
+    @location(0) color: vec4f,
+    @location(1) aux: vec4f
+}
+
+fn distance_z(world: vec3f) -> f32 {
+    return -(f.view*vec4f(world, 1)).z;
+}
+
+fn output(c: vec3f, heat: f32, z: f32, a: f32) -> Output {
+    return Output(vec4f(c, a), vec4f(heat, z, 0.0, a));
+}
+
+fn output_ssr(c: vec3f, heat: f32, z: f32, ssr: f32, a: f32) -> Output {
+    return Output(vec4f(c, a), vec4f(heat, z, ssr, a));
+}
+
+fn lattice_noise(p: vec3f) -> f32 {
+    let u = fract(p);
+    let cell = vec3f(vec3u(vec3i(floor(p))) & vec3u(63u));
+    return textureSampleLevel(lattice, clamp_sampler, (cell + u*u*(3.-2.*u) + 0.5)/65., 0.).r;
+}
+
+fn lattice_fbm(p: vec3f) -> f32 {
+    return 0.55*lattice_noise(p)+0.28*lattice_noise(p*2.08+4.)+0.17*lattice_noise(p*4.23+11.);
+}
+
+fn shadow_cascade_matrix(layer: i32) -> mat4x4f {
+    if layer == 1 {
+        return f.shadow1;
+    }
+    if layer == 2 {
+        return f.shadow2;
+    }
+    return f.shadow0;
+}
+
+// Single-cascade 9-tap rotated Vogel-disk PCF. Returns vec2(visibility, inside_bounds).
+fn sample_cascade_pcf(w: vec3f, n: vec3f, nl: f32, layer: i32, screen_pos: vec2f) -> vec2f {
+    let layer_scale = select(select(1.0, 2.0, layer == 1), 4.2, layer == 2);
+    let n_bias = mix(0.022, 0.004, clamp(nl, 0.0, 1.0)) * layer_scale;
+    let q = shadow_cascade_matrix(layer) * vec4f(w + n * n_bias, 1.0);
+    let p = q.xyz / max(q.w, 0.0001);
+    let uv = p.xy * vec2f(0.5, -0.5) + 0.5;
+    if any(uv < vec2f(0.002)) || any(uv > vec2f(0.998)) || p.z > 0.9995 || p.z < 0.0005 {
+        return vec2f(1.0, 0.0);
+    }
+    let inv_dim = 1.0 / vec2f(textureDimensions(shadow_map));
+    let filter_radius = select(select(1.65, 1.45, layer == 1), 1.25, layer == 2);
+    let z_bias = max(0.00015, 0.00065 * (1.0 - nl)) * select(select(1.0, 1.45, layer == 1), 2.1, layer == 2);
+    let rot = ign(screen_pos) * 6.2831853;
+    var acc = 0.0;
+    for (var j = 0; j < 9; j++) {
+        let a = f32(j) * 2.3999632 + rot;
+        let r = sqrt((f32(j) + 0.5) / 9.0) * filter_radius;
+        let off = vec2f(cos(a), sin(a)) * r * inv_dim;
+        acc += textureSampleCompareLevel(shadow_map, pcf, uv + off, layer, p.z - z_bias);
+    }
+    return vec2f(acc / 9.0, 1.0);
+}
+
+// Fast 1-tap CSM lookup for volumetric raymarching.
+fn shadow_visibility_fast(w: vec3f, view_z: f32) -> f32 {
+    var layer = 2;
+    if view_z < f.shadow_splits.x {
+        layer = 0;
+    } else if view_z < f.shadow_splits.y {
+        layer = 1;
+    } else if view_z > f.shadow_splits.z {
+        return 1.0;
+    }
+    let q = shadow_cascade_matrix(layer) * vec4f(w, 1.0);
+    let p = q.xyz / max(q.w, 0.0001);
+    let uv = p.xy * vec2f(0.5, -0.5) + 0.5;
+    if any(uv < vec2f(0.002)) || any(uv > vec2f(0.998)) || p.z > 0.9995 || p.z < 0.0005 {
+        return 1.0;
+    }
+    return textureSampleCompareLevel(shadow_map, pcf, uv, layer, p.z - 0.0008);
+}
+
+// 3-Cascade Stabilized Shadow Map visibility with 15% smooth cascade transition blending.
+fn visibility(w: vec3f, n: vec3f, nl: f32, view_z: f32, screen_pos: vec2f) -> f32 {
+    if f.misc.x == 2.0 {
+        return 1.0;
+    }
+    let s0 = f.shadow_splits.x;
+    let s1 = f.shadow_splits.y;
+    let s2 = f.shadow_splits.z;
+    if view_z > s2 {
+        return 1.0;
+    }
+    if view_z < s0 {
+        let c0 = sample_cascade_pcf(w, n, nl, 0, screen_pos);
+        if c0.y < 0.5 {
+            let c1 = sample_cascade_pcf(w, n, nl, 1, screen_pos);
+            return select(sample_cascade_pcf(w, n, nl, 2, screen_pos).x, c1.x, c1.y > 0.5);
+        }
+        let blend_start = s0 * 0.85;
+        if view_z > blend_start && s1 > s0 + 0.01 {
+            let t = clamp((view_z - blend_start) / max(s0 - blend_start, 0.001), 0.0, 1.0);
+            let c1 = sample_cascade_pcf(w, n, nl, 1, screen_pos);
+            if c1.y > 0.5 {
+                return mix(c0.x, c1.x, t);
+            }
+        }
+        return c0.x;
+    }
+    if view_z < s1 {
+        let c1 = sample_cascade_pcf(w, n, nl, 1, screen_pos);
+        if c1.y < 0.5 {
+            return sample_cascade_pcf(w, n, nl, 2, screen_pos).x;
+        }
+        let blend_start = s1 * 0.85;
+        if view_z > blend_start && s2 > s1 + 0.01 {
+            let t = clamp((view_z - blend_start) / max(s1 - blend_start, 0.001), 0.0, 1.0);
+            let c2 = sample_cascade_pcf(w, n, nl, 2, screen_pos);
+            if c2.y > 0.5 {
+                return mix(c1.x, c2.x, t);
+            }
+        }
+        return c1.x;
+    }
+    let c2 = sample_cascade_pcf(w, n, nl, 2, screen_pos);
+    let far_fade = smoothstep(s2 * 0.90, s2, view_z);
+    return mix(c2.x, 1.0, far_fade);
+}
+
+// Jimenez multi-bounce colored GTAO approximation: preserves chroma inside bright crevices.
+fn gtao_multibounce(ao: f32, albedo: vec3f) -> vec3f {
+    let a = 2.0404 * albedo - 0.3324;
+    let b = -4.7951 * albedo + 0.6417;
+    let c = 2.7552 * albedo + 0.6903;
+    let x = clamp(ao, 0.0, 1.0);
+    return max(vec3f(x), ((x * a + b) * x + c) * x);
+}
+
+// Sample bilateral-blurred half-res (gtao, contact_shadow).
+fn sample_ao_contact(screen_pos: vec2f) -> vec2f {
+    if f.misc.x != 0.0 || f.stage3.z <= 0.001 {
+        return vec2f(1.0, 1.0);
+    }
+    let uv = clamp(screen_pos / max(f.viewport.xy, vec2f(1.0)), vec2f(0.001), vec2f(0.999));
+    let raw = textureSampleLevel(ao_contact, clamp_sampler, uv, 0.0).rg;
+    let strength = clamp(f.stage3.z, 0.0, 2.0);
+    let ao = clamp(1.0 - (1.0 - raw.x) * strength, 0.08, 1.0);
+    let contact = clamp(1.0 - (1.0 - raw.y) * min(strength, 1.0), 0.0, 1.0);
+    return vec2f(ao, contact);
+}
+
+fn direct(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metal: f32, r: f32) -> vec3f {
+    let h = normalize(v+l);
+    let nl = max(dot(n, l), 0.);
+    let nv = max(dot(n, v), 0.001);
+    let nh = max(dot(n, h), 0.);
+    let a2 = pow(r, 4.);
+    let d = a2/(3.14159*pow(nh*nh*(a2-1.)+1., 2.));
+    let k = pow(r+1., 2.)/8.;
+    let g = 0.25/((nl*(1.-k)+k)*(nv*(1.-k)+k));
+    let f0 = mix(vec3f(0.04), base, metal);
+    let fres = f0+(1.-f0)*pow(1.-max(dot(h, v), 0.), 5.);
+    return ((1.-fres)*(1.-metal)*base/3.14159+d*g*fres)*nl;
+}
+
+fn irradiance(n: vec3f) -> vec3f {
+    return max(vec3f(0), sh[0].rgb*0.282095+0.488603*(sh[1].rgb*n.y+sh[2].rgb*n.z+sh[3].rgb*n.x)+1.092548*(sh[4].rgb*n.x*n.y+sh[5].rgb*n.y*n.z+sh[7].rgb*n.x*n.z)+sh[6].rgb*0.315392*(3.*n.z*n.z-1.)+sh[8].rgb*0.546274*(n.x*n.x-n.y*n.y));
+}
+
+// Reoriented Normal Mapping (RNM) — Barré-Brisebois & Hill (2012).
+fn blend_rnm(n1: vec3f, n2: vec3f) -> vec3f {
+    let t = n1 + vec3f(0.0, 0.0, 1.0);
+    let u = n2 * vec3f(-1.0, -1.0, 1.0);
+    return normalize(t * dot(t, u) / max(t.z, 0.001) - u);
+}
+
+// Sample a quadrant (0..3) of the 2x2 micro-detail atlas without seam bleeding or fract derivative spikes.
+fn sample_micro_detail(tiled_uv: vec2f, slot_f: f32) -> vec4f {
+    let slot = u32(clamp(slot_f, 0.0, 3.0));
+    let q_origin = vec2f(f32(slot & 1u) * 0.5, f32((slot >> 1u) & 1u) * 0.5);
+    let ddx = dpdx(tiled_uv) * 0.5;
+    let ddy = dpdy(tiled_uv) * 0.5;
+    let q_uv = q_origin + (fract(tiled_uv) * 0.496 + 0.002);
+    let dn = textureSampleGrad(detail_normal_atlas, clamp_sampler, q_uv, ddx, ddy).xyz * 2.0 - 1.0;
+    let dr = textureSampleGrad(detail_rough_atlas, clamp_sampler, q_uv, ddx, ddy).r;
+    return vec4f(dn.xy, max(dn.z, 0.001), dr);
+}
+
+// Fast IBL grazing reflection for wet puddles when planar mirror redraw is disabled.
+fn puddle_ibl_reflection(world: vec3f, n: vec3f, v: vec3f, rough: f32, wet: f32) -> vec3f {
+    let rain_scale = 0.25 + 0.75 * f.sun_dir.w;
+    let rx = sin(world.z * 29.0 + f.eye.w * 2.4 + cos(world.x * 17.0)) * 0.016 * rain_scale;
+    let rz = cos(world.x * 34.0 - f.eye.w * 2.1 + sin(world.z * 19.0)) * 0.016 * rain_scale;
+    let water_n = normalize(mix(n, vec3f(rx, 1.0, rz), clamp(wet, 0.0, 1.0)));
+    var r_dir = reflect(-v, water_n);
+    r_dir.y = max(r_dir.y, 0.02);
+    return textureSampleLevel(env, clamp_sampler, normalize(r_dir), clamp(rough * 2.5, 0.0, 5.0)).rgb;
+}
+
+// Albedo luminance calibration visualization (blue = crushed dark, red = over-bright, tinted green = valid PBR range).
+fn albedo_calibration_color(base: vec3f, metal: f32) -> vec3f {
+    let lum = dot(base, vec3f(0.2126, 0.7152, 0.0722));
+    let min_lum = mix(0.015, 0.15, smoothstep(0.3, 0.7, metal));
+    let max_lum = mix(0.82, 0.98, smoothstep(0.3, 0.7, metal));
+    if lum < min_lum {
+        return vec3f(0.06, 0.24, 0.95);
+    }
+    if lum > max_lum {
+        return vec3f(0.96, 0.09, 0.05);
+    }
+    return mix(base, vec3f(0.14, 0.78, 0.34) * clamp(sqrt(max(lum, 0.001)), 0.18, 1.0), 0.32);
+}
+
+fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    return (1.0 - g2) / (12.5663706 * pow(max(0.04, 1.0 + g2 - 2.0 * g * cos_theta), 1.5));
+}
+
+// Physically inspired Rayleigh + Mie Aerial Perspective with Henyey-Greenstein sun forward glow
+// and exponential height stratification.
+fn apply_atmosphere_fog(world: vec3f, color: vec3f, z: f32) -> vec3f {
+    let base_density = select(f.weather.y, 0.0, f.misc.x == 2.0);
+    if base_density <= 0.00001 {
+        return color;
+    }
+    let dist = max(z, 0.0);
+    let h_eye = max(f.eye.y - f.horizon.w, 0.0);
+    let h_hit = max(world.y - f.horizon.w, 0.0);
+    let h_avg = 0.5 * (h_eye + h_hit);
+
+    // Low-altitude battle-mist (Mie) + tall cool-blue atmospheric scatter (Rayleigh).
+    let mie_sigma = base_density * (0.76 * exp(-h_avg * 0.11) + 0.24 * exp(-h_avg * 0.022));
+    let rayleigh_sigma = base_density * 0.34 * exp(-h_avg * 0.012);
+    let transmittance = exp(-dist * (mie_sigma + rayleigh_sigma));
+
+    let view_dir = normalize(world - f.eye.xyz);
+    let cos_theta = dot(view_dir, f.sun_dir.xyz);
+    let hg = min(henyey_greenstein(cos_theta, 0.72), 2.4);
+    let sun_elev = smoothstep(-0.12, 0.35, f.sun_dir.y);
+
+    let rayleigh_tint = mix(
+        f.horizon.rgb,
+        max(f.zenith.rgb * 2.4, f.horizon.rgb * vec3f(0.74, 0.94, 1.32)),
+        0.45,
+    );
+    let mie_glow = f.sun.rgb * hg * sun_elev * 0.32 * (1.0 - exp(-dist * mie_sigma * 1.4));
+    let inscatter = mix(f.horizon.rgb, rayleigh_tint, clamp(dist / 160.0, 0.0, 0.72)) + mie_glow;
+    return color * transmittance + inscatter * (1.0 - transmittance);
+}

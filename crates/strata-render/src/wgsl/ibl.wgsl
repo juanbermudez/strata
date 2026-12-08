@@ -12,21 +12,26 @@ fn half_dir(n: vec3f, j: u32, r: f32, count: u32) -> vec3f {
     return normalize(t*st*cos(phi)+cross(n, t)*st*sin(phi)+n*ct);
 }
 
+fn ibl_sample(d: vec3f) -> vec3f {
+    // Preserve true 10:1-50:1 outdoor HDR sun contrast while preventing single-pixel fireflies.
+    return min(max(sky_color(d), vec3f(0.0)), vec3f(64.0));
+}
+
 @fragment fn prefilter(i: Screen) -> @location(0) vec4f {
     let uv = i.uv*2.-1.;
     let dirs = array<vec3f, 6>(vec3f(1, -uv.y, -uv.x), vec3f(-1, -uv.y, uv.x), vec3f(uv.x, 1, uv.y), vec3f(uv.x, -1, -uv.y), vec3f(uv.x, -uv.y, 1), vec3f(-uv.x, -uv.y, -1));
     let n = normalize(dirs[u32(f.misc.y)]);
     let rough = f.misc.z;
     if rough<0.01 {
-        return vec4f(sky_color(n), 1);
+        return vec4f(ibl_sample(n), 1);
     }
     var sum = vec3f(0);
     var wt = 0.;
-    for (var j = 0u;j<64u;j++) {
-        let h = half_dir(n, j, rough, 64u);
+    for (var j = 0u;j<128u;j++) {
+        let h = half_dir(n, j, rough, 128u);
         let l = reflect(-n, h);
         let nl = max(0., dot(n, l));
-        sum+=sky_color(l)*nl;
+        sum+=ibl_sample(l)*nl;
         wt+=nl;
     }
     return vec4f(sum/max(wt, 0.001), 1);

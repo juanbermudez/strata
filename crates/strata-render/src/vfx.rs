@@ -84,6 +84,8 @@ pub enum PlumeKind {
     ThrusterPlume,
     MuzzleFlare,
     ShockDisc,
+    /// Expanding radial heat-haze shockwave distortion shell with dusty rim.
+    HeatHaze,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VolumetricPlumeLayer {
@@ -95,6 +97,12 @@ pub struct VolumetricPlumeLayer {
     pub radius: Curve,
     pub tint: Vec3,
     pub opacity: Curve,
+    /// Optional 6-point blackbody temperature / emission multiplier (`<= 0.0` defaults to `1.0`).
+    #[serde(default)]
+    pub emission_gain: f32,
+    /// Optional flipbook playback speed multiplier (`<= 0.0` defaults to `1.0`).
+    #[serde(default)]
+    pub flipbook_speed: f32,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SparkArcLayer {
@@ -252,7 +260,7 @@ impl VfxRecipe {
                         let radius = l.radius.at(age) * rng.range_f32(0.82, 1.18);
                         let mut center =
                             origin + offset * (0.25 + age) + Vec3::Y * l.upward_loft * t;
-                        let half_height = if matches!(l.kind, PlumeKind::ShockDisc) {
+                        let half_height = if matches!(l.kind, PlumeKind::ShockDisc | PlumeKind::HeatHaze) {
                             0.
                         } else {
                             radius
@@ -264,15 +272,25 @@ impl VfxRecipe {
                             PlumeKind::Smoke => ParticleKind::Smoke,
                             PlumeKind::ThrusterPlume => ParticleKind::ThrusterPlume,
                             PlumeKind::MuzzleFlare => ParticleKind::MuzzleFlare,
-                            PlumeKind::ShockDisc => ParticleKind::ShockDisc,
+                            PlumeKind::ShockDisc | PlumeKind::HeatHaze => ParticleKind::ShockDisc,
+                        };
+                        let speed = if l.flipbook_speed > 0. {
+                            l.flipbook_speed
+                        } else {
+                            1.
+                        };
+                        let em = if l.emission_gain > 0. {
+                            l.emission_gain
+                        } else {
+                            1.
                         };
                         out.billboards.push(BillboardFx3D {
                             center,
                             velocity: axis,
                             radius,
-                            color: l.tint,
+                            color: l.tint * em,
                             opacity: (gain * l.opacity.at(age)).clamp(0., 1.),
-                            age,
+                            age: (age * speed).clamp(0., 0.999),
                             kind,
                         });
                     }

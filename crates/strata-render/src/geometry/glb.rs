@@ -14,6 +14,7 @@ pub struct ImportedMaterial {
     pub maps: [Option<usize>; 5],
     pub normal_scale: f32,
     pub occlusion_strength: f32,
+    pub alpha_cutoff: f32,
 }
 pub struct ImportedScene {
     pub primitives: Vec<ImportedPrimitive>,
@@ -83,6 +84,11 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<ImportedScene, String> {
                 emission: m.emissive_factor(),
                 normal_scale: n.as_ref().map_or(1., |x| x.scale()),
                 occlusion_strength: ao.as_ref().map_or(1., |x| x.strength()),
+                alpha_cutoff: match m.alpha_mode() {
+                    gltf::material::AlphaMode::Mask => m.alpha_cutoff().unwrap_or(0.5),
+                    gltf::material::AlphaMode::Blend => 0.35,
+                    gltf::material::AlphaMode::Opaque => 0.0,
+                },
                 maps: [
                     p.base_color_texture().map(|x| x.texture().source().index()),
                     n.map(|x| x.texture().source().index()),

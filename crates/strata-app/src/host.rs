@@ -565,8 +565,10 @@ impl<A: DesktopAppCallbacks> DesktopHost<A> {
             Err(error) if self.rebuild_attempted => return Err(error),
             Err(_) => {
                 self.rebuild_attempted = true;
+                let scale_cfg = renderer.render_scale_config();
                 renderer.detach_surface();
                 let mut replacement = WgpuRenderer::open()?;
+                replacement.set_render_scale_config(scale_cfg);
                 replacement.attach_surface(window.clone(), size.width, size.height)?;
                 self.app.on_renderer_reset(&mut replacement);
                 *renderer = replacement;

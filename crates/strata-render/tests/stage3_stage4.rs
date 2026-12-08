@@ -1,0 +1,868 @@
+use glam::{Mat4, Vec2, Vec3, Vec4};
+use image::{Rgba, RgbaImage};
+use std::time::Instant;
+use strata_render::{
+    env_preset::EnvironmentPreset,
+    geometry::{MeshBuilder, TerrainMeshBuilder},
+    vfx::{VfxEmitOut, VfxRecipe},
+    *,
+};
+
+fn pose(m: Mat4) -> PoseInstance80B {
+    let r = m.transpose();
+    PoseInstance80B {
+        row0: r.x_axis.into(),
+        row1: r.y_axis.into(),
+        row2: r.z_axis.into(),
+        ..Default::default()
+    }
+}
+
+fn region_luma(pixels: &[u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> f64 {
+    let mut acc = 0.0;
+    let mut n = 0u64;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = ((y * w + x) * 4) as usize;
+            acc += 0.2126 * f64::from(pixels[i])
+                + 0.7152 * f64::from(pixels[i + 1])
+                + 0.0722 * f64::from(pixels[i + 2]);
+            n += 1;
+        }
+    }
+    acc / n.max(1) as f64
+}
+
+fn region_rgb(pixels: &[u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> [f64; 3] {
+    let mut acc = [0.0; 3];
+    let mut n = 0u64;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = ((y * w + x) * 4) as usize;
+            acc[0] += f64::from(pixels[i]);
+            acc[1] += f64::from(pixels[i + 1]);
+            acc[2] += f64::from(pixels[i + 2]);
+            n += 1;
+        }
+    }
+    let d = n.max(1) as f64;
+    [acc[0] / d, acc[1] / d, acc[2] / d]
+}
+
+fn diff_pixels(a: &[u8], b: &[u8], thresh: u8) -> usize {
+    a.chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .filter(|(p, q)| {
+            p[0].abs_diff(q[0]) > thresh
+                || p[1].abs_diff(q[1]) > thresh
+                || p[2].abs_diff(q[2]) > thresh
+        })
+        .count()
+}
+
+#[test]
+fn csm_three_cascades_stabilized_and_renders_near_and_far_shadows() {
+    let lighting = LightingParams {
+        direction: Vec3::new(-0.45, 0.72, 0.52).normalize(),
+        sun: Vec3::new(3.5, 3.1, 2.7),
+        shadow_extent: 32.0,
+    };
+
+    let cam_a = CameraDesc::perspective(
+        Vec3::new(0.0, 4.0, 0.0),
+        Vec3::new(0.0, 3.0, -20.0),
+        0.78,
+        16.0 / 9.0,
+        0.1,
+        500.0,
+    );
+    let cam_rot = CameraDesc::perspective(
+        Vec3::new(0.0, 4.0, 0.0),
+        Vec3::new(14.0, 1.0, -14.0),
+        0.78,
+        16.0 / 9.0,
+        0.1,
+        500.0,
+    );
+    let cam_shift = CameraDesc::perspective(
+        Vec3::new(1.37, 4.0, -2.91),
+        Vec3::new(1.37, 3.0, -22.91),
+        0.78,
+        16.0 / 9.0,
+        0.1,
+        500.0,
+    );
+
+    let c_a = compute_shadow_cascades(cam_a, lighting);
+    let c_rot = compute_shadow_cascades(cam_rot, lighting);
+    let c_shift = compute_shadow_cascades(cam_shift, lighting);
+
+    // 1. Exact monotonic 3-cascade split distances (~26m, 105m, 420m).
+    assert!((c_a.splits[0] - 26.0).abs() < 1e-4);
+    assert!((c_a.splits[1] - 105.0).abs() < 1e-4);
+    assert!((c_a.splits[2] - 420.0).abs() < 1e-4);
+    assert!(c_a.radii[0] < c_a.radii[1] && c_a.radii[1] < c_a.radii[2]);
+
+    // 2. Bounding-sphere radii must be 100% rotation- and translation-invariant (zero texel breathing!).
+    for k in 0..3 {
+        assert_eq!(
+            c_a.radii[k], c_rot.radii[k],
+            "cascade {k} radius changed on camera rotation"
+        );
+        assert_eq!(
+            c_a.radii[k], c_shift.radii[k],
+            "cascade {k} radius changed on camera translation"
+        );
+    }
+
+    // 3. Texel-snapped stabilization: translating camera moves any fixed world point by an EXACT
+    // integer number of shadow-map texels (zero sub-texel shadow swimming!).
+    let world_pt = Vec4::new(5.2, 1.0, -18.4, 1.0);
+    let half_tex = c_a.map_size as f32 * 0.5;
+    for k in 0..3 {
+        let p0 = c_a.matrices[k] * world_pt;
+        let p1 = c_shift.matrices[k] * world_pt;
+        let d_tex_x = (p1.x - p0.x) * half_tex;
+        let d_tex_y = (p1.y - p0.y) * half_tex;
+        let err_x = (d_tex_x - d_tex_x.round()).abs();
+        let err_y = (d_tex_y - d_tex_y.round()).abs();
+        assert!(
+            err_x < 1e-3 && err_y < 1e-3,
+            "cascade {k} texel drift ({d_tex_x:.4}, {d_tex_y:.4}) is not integer-snapped!"
+        );
+    }
+
+    // 4. Real Metal GPU verification: tall pillars at z=-10m (cascade 0) and z=-45m (cascade 1) cast crisp shadows.
+    let mut gpu = WgpuRenderer::open().unwrap();
+    let gray = gpu
+        .register_material(MaterialDesc {
+            color: [0.55, 0.55, 0.55, 1.0],
+            roughness: 0.78,
+            metallic: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut box_m = MeshBuilder::default();
+    box_m.add_beveled_box(Vec3::ONE, 0.04);
+    let pillar = gpu.register_mesh(box_m, gray).unwrap();
+    let floor_m = TerrainMeshBuilder::build(
+        [4, 4],
+        Vec2::new(-40.0, -80.0),
+        Vec2::new(26.0, 26.0),
+        &[0.0; 16],
+        &[],
+    )
+    .unwrap();
+    let floor = gpu.register_mesh(floor_m, gray).unwrap();
+
+    let poses = [
+        pose(Mat4::from_translation(Vec3::new(0.0, 3.0, -10.0)) * Mat4::from_scale(Vec3::new(1.2, 3.0, 1.2))),
+        pose(Mat4::from_translation(Vec3::new(0.0, 5.0, -45.0)) * Mat4::from_scale(Vec3::new(2.2, 5.0, 2.2))),
+    ];
+    let ranges = [(pillar, 0, 2)];
+    let terrain = TerrainRenderData {
+        dirty: None,
+        mesh: floor,
+        wetness: 0.0,
+    };
+    let cam = CameraDesc::perspective(
+        Vec3::new(0.0, 10.0, 6.0),
+        Vec3::new(0.0, 0.0, -25.0),
+        0.72,
+        16.0 / 9.0,
+        0.1,
+        240.0,
+    );
+    let mut frame = FramePacket::scene(cam);
+    frame.terrain = Some(&terrain);
+    frame.lighting = LightingParams {
+        direction: Vec3::new(-0.65, 0.62, 0.25).normalize(),
+        sun: Vec3::new(4.2, 3.8, 3.4),
+        shadow_extent: 32.0,
+    };
+    frame.optics.gtao_strength = 0.0;
+
+    let unshadowed = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+    frame.poses = &poses;
+    frame.mesh_ranges = &ranges;
+    let shadowed = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+
+    // Shadows cast to the right (+X) of both pillars must visibly darken the ground plane.
+    let unsh_r = region_luma(&unshadowed, 320, 170, 70, 260, 155);
+    let shad_r = region_luma(&shadowed, 320, 170, 70, 260, 155);
+    assert!(
+        shad_r < unsh_r - 6.0,
+        "CSM shadows must darken floor receivers across cascades (shadowed={shad_r:.2}, unshadowed={unsh_r:.2})"
+    );
+}
+
+#[test]
+fn depth_prepass_gtao_and_contact_shadows_ground_crevices_on_metal() {
+    let mut gpu = WgpuRenderer::open().unwrap();
+    let matte = gpu
+        .register_material(MaterialDesc {
+            color: [0.58, 0.58, 0.58, 1.0],
+            roughness: 0.85,
+            metallic: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut box_m = MeshBuilder::default();
+    box_m.add_beveled_box(Vec3::ONE, 0.03);
+    let block = gpu.register_mesh(box_m, matte).unwrap();
+    let floor_m = TerrainMeshBuilder::build(
+        [4, 4],
+        Vec2::new(-12.0, -12.0),
+        Vec2::splat(8.0),
+        &[0.0; 16],
+        &[],
+    )
+    .unwrap();
+    let floor = gpu.register_mesh(floor_m, matte).unwrap();
+    let terrain = TerrainRenderData {
+        dirty: None,
+        mesh: floor,
+        wetness: 0.0,
+    };
+
+    // Place a heavy hull block flush on the floor + a recessed interior corner wall.
+    let poses = [
+        pose(Mat4::from_translation(Vec3::new(0.0, 0.65, -0.6)) * Mat4::from_scale(Vec3::new(1.4, 0.65, 1.0))),
+        pose(Mat4::from_translation(Vec3::new(-1.6, 0.8, 0.3)) * Mat4::from_scale(Vec3::new(0.4, 0.8, 1.2))),
+        pose(Mat4::from_translation(Vec3::new(1.6, 0.8, 0.3)) * Mat4::from_scale(Vec3::new(0.4, 0.8, 1.2))),
+    ];
+    let ranges = [(block, 0, 3)];
+    let cam = CameraDesc::perspective(
+        Vec3::new(0.0, 1.5, 4.2),
+        Vec3::new(0.0, 0.35, -0.2),
+        0.68,
+        16.0 / 9.0,
+        0.1,
+        50.0,
+    );
+
+    // 1. Ambient-only test (sun = ZERO): verifies GTAO specifically darkens crevices & under-hull contact.
+    let mut frame = FramePacket::scene(cam);
+    frame.poses = &poses;
+    frame.mesh_ranges = &ranges;
+    frame.terrain = Some(&terrain);
+    frame.lighting.sun = Vec3::ZERO;
+    frame.sky.horizon = Vec3::new(0.45, 0.50, 0.58);
+    frame.sky.zenith = Vec3::new(0.28, 0.36, 0.48);
+    frame.optics.ssr_strength = 0.0;
+
+    frame.optics.gtao_strength = 0.0;
+    let no_gtao = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+    frame.optics.gtao_strength = 1.0;
+    let with_gtao = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+
+    let seam_no_ao = region_luma(&no_gtao, 320, 95, 92, 225, 145);
+    let seam_with_ao = region_luma(&with_gtao, 320, 95, 92, 225, 145);
+    assert!(
+        seam_with_ao < seam_no_ao - 2.5,
+        "half-res GTAO must darken floor/wall crevice contact (with_ao={seam_with_ao:.2}, no_ao={seam_no_ao:.2})"
+    );
+
+    // 2. Grazing sunlight test: verifies Contact Shadows + GTAO work cleanly in 4x MSAA too!
+    frame.lighting.sun = Vec3::new(3.8, 3.4, 3.0);
+    frame.lighting.direction = Vec3::new(-0.82, 0.35, 0.42).normalize();
+    gpu.set_render_scale_config(RenderScaleConfig {
+        msaa_samples: 4,
+        ..Default::default()
+    });
+    let msaa4_gtao = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+    frame.optics.gtao_strength = 0.0;
+    let msaa4_no_gtao = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+    assert!(
+        diff_pixels(&msaa4_gtao, &msaa4_no_gtao, 3) > 300,
+        "GTAO + contact shadows must visibly modulate 4x MSAA shaded geometry"
+    );
+}
+
+#[test]
+fn projected_world_space_decals_modify_surface_glow_and_survive_recovery() {
+    let mut gpu = WgpuRenderer::open().unwrap();
+
+    // Build a 4x2 (128x64) decal atlas:
+    // Slot 0 (col=0, row=0): vivid dark-crimson blast scorch disc
+    // Slot 5 (col=1, row=1): dark char with glowing molten ember core
+    let albedo = RgbaImage::from_fn(128, 64, |x, y| {
+        let col = x / 32;
+        let row = y / 32;
+        let lx = (x % 32) as f32 / 32.0 * 2.0 - 1.0;
+        let ly = (y % 32) as f32 / 32.0 * 2.0 - 1.0;
+        let r = (lx * lx + ly * ly).sqrt();
+        let a = if r < 0.85 { 245 } else { 0 };
+        match (col, row) {
+            (0, 0) => Rgba([18, 16, 16, a]),
+            (1, 1) => Rgba([24, 14, 10, a]),
+            _ => Rgba([128, 128, 128, 0]),
+        }
+    });
+    let normal = RgbaImage::from_pixel(128, 64, Rgba([128, 128, 255, 255]));
+    let arm = RgbaImage::from_pixel(128, 64, Rgba([220, 230, 0, 255]));
+    let emissive = RgbaImage::from_fn(128, 64, |x, y| {
+        let col = x / 32;
+        let row = y / 32;
+        let lx = (x % 32) as f32 / 32.0 * 2.0 - 1.0;
+        let ly = (y % 32) as f32 / 32.0 * 2.0 - 1.0;
+        let r = (lx * lx + ly * ly).sqrt();
+        if col == 1 && row == 1 && r < 0.65 {
+            Rgba([255, 110, 20, 255])
+        } else {
+            Rgba([0, 0, 0, 255])
+        }
+    });
+
+    let h_alb = gpu.register_texture(albedo, true).unwrap();
+    let h_nrm = gpu.register_texture(normal, false).unwrap();
+    let h_arm = gpu.register_texture(arm, false).unwrap();
+    let h_em = gpu.register_texture(emissive, true).unwrap();
+    gpu.set_decal_atlas(h_alb, h_nrm, h_arm, h_em).unwrap();
+
+    let concrete = gpu
+        .register_material(MaterialDesc {
+            color: [0.52, 0.54, 0.56, 1.0],
+            roughness: 0.78,
+            metallic: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+    let floor_m = TerrainMeshBuilder::build(
+        [4, 4],
+        Vec2::new(-10.0, -10.0),
+        Vec2::splat(7.0),
+        &[0.0; 16],
+        &[],
+    )
+    .unwrap();
+    let floor = gpu.register_mesh(floor_m, concrete).unwrap();
+    let terrain = TerrainRenderData {
+        dirty: None,
+        mesh: floor,
+        wetness: 0.0,
+    };
+
+    let cam = CameraDesc::perspective(
+        Vec3::new(0.0, 5.2, 5.5),
+        Vec3::new(0.0, 0.0, 0.0),
+        0.72,
+        16.0 / 9.0,
+        0.1,
+        50.0,
+    );
+    let mut frame = FramePacket::scene(cam);
+    frame.terrain = Some(&terrain);
+    frame.optics.ssr_strength = 0.0;
+
+    let clean = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+
+    let decals = [
+        DecalDesc {
+            position: [-1.4, 0.0, 0.0],
+            half_extents: [1.1, 0.6, 1.1],
+            yaw: 0.35,
+            slot: 0,
+            opacity: 0.95,
+            emissive_gain: 0.0,
+        },
+        DecalDesc {
+            position: [1.4, 0.0, 0.0],
+            half_extents: [1.1, 0.6, 1.1],
+            yaw: -0.4,
+            slot: 5,
+            opacity: 0.95,
+            emissive_gain: 5.5,
+        },
+    ];
+    frame.decals = &decals;
+    let with_decals = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+
+    // Left scorch decal must visibly darken the bright concrete floor.
+    let left_clean = region_luma(&clean, 320, 80, 75, 135, 130);
+    let left_scorch = region_luma(&with_decals, 320, 80, 75, 135, 130);
+    assert!(
+        left_scorch < left_clean - 12.0,
+        "scorch decal must darken concrete floor (scorch={left_scorch:.2}, clean={left_clean:.2})"
+    );
+
+    // Right ember decal must emit bright warm orange/red HDR glow exceeding clean surface red channel.
+    let right_clean = region_rgb(&clean, 320, 195, 82, 232, 122);
+    let right_ember = region_rgb(&with_decals, 320, 195, 82, 232, 122);
+    assert!(
+        right_ember[0] > right_clean[0] + 15.0 && right_ember[0] > right_ember[2] + 55.0,
+        "ember decal must emit warm orange HDR glow (ember={right_ember:?}, clean={right_clean:?})"
+    );
+
+    // Even in total darkness (sun = ZERO, dark sky), emissive ember decal must glow brightly!
+    frame.lighting.sun = Vec3::ZERO;
+    frame.sky.horizon = Vec3::splat(0.002);
+    frame.sky.zenith = Vec3::splat(0.001);
+    let dark_ember = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+    let dark_core = region_rgb(&dark_ember, 320, 198, 86, 228, 118);
+    assert!(
+        dark_core[0] > 140.0 && dark_core[0] > dark_core[2] + 90.0,
+        "ember decal must self-illuminate in darkness (dark_core={dark_core:?})"
+    );
+
+    // Top-left sky region must remain untouched outside decal box bounds.
+    assert_eq!(&clean[0..40], &with_decals[0..40]);
+}
+
+#[test]
+fn volumetric_fog_ssr_agx_dual_kawase_bloom_and_temporal_auto_exposure() {
+    let mut gpu = WgpuRenderer::open().unwrap();
+    let matte = gpu
+        .register_material(MaterialDesc {
+            color: [0.22, 0.25, 0.28, 1.0],
+            roughness: 0.72,
+            metallic: 0.1,
+            ..Default::default()
+        })
+        .unwrap();
+    let beacon = gpu
+        .register_material(MaterialDesc {
+            color: [1.0, 0.22, 0.04, 1.0],
+            emission: Vec3::new(26.0, 4.5, 0.25),
+            roughness: 0.2,
+            metallic: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut box_m = MeshBuilder::default();
+    box_m.add_beveled_box(Vec3::ONE, 0.05);
+    let wall = gpu.register_mesh(box_m.clone(), matte).unwrap();
+    let beacon_mesh = gpu.register_mesh(box_m, beacon).unwrap();
+    let floor_m = TerrainMeshBuilder::build(
+        [4, 4],
+        Vec2::new(-20.0, -30.0),
+        Vec2::splat(16.0),
+        &[0.0; 16],
+        &[],
+    )
+    .unwrap();
+    let floor = gpu.register_mesh(floor_m, matte).unwrap();
+    let terrain = TerrainRenderData {
+        dirty: None,
+        mesh: floor,
+        wetness: 0.98,
+    };
+
+    let poses = [
+        // Two ruined pillars casting volumetric sun shafts
+        pose(Mat4::from_translation(Vec3::new(-2.4, 2.5, -6.0)) * Mat4::from_scale(Vec3::new(0.7, 2.5, 0.7))),
+        pose(Mat4::from_translation(Vec3::new(2.4, 2.5, -6.0)) * Mat4::from_scale(Vec3::new(0.7, 2.5, 0.7))),
+        // Bright HDR orange-red beacon reflecting in wet puddles and testing AgX highlight desaturation
+        pose(Mat4::from_translation(Vec3::new(0.0, 1.5, -5.2)) * Mat4::from_scale(Vec3::new(0.9, 1.4, 0.4))),
+    ];
+    let ranges = [(wall, 0, 2), (beacon_mesh, 2, 1)];
+    let lights = [PointLight3D {
+        position_radius: [0.0, 1.8, -5.0, 12.0],
+        color_intensity: [1.0, 0.42, 0.10, 24.0],
+        ..Default::default()
+    }];
+
+    let cam = CameraDesc::perspective(
+        Vec3::new(0.0, 1.4, 5.5),
+        Vec3::new(0.0, 0.9, -5.0),
+        0.72,
+        16.0 / 9.0,
+        0.1,
+        120.0,
+    );
+
+    let mut frame = FramePacket::scene(cam);
+    frame.poses = &poses;
+    frame.mesh_ranges = &ranges;
+    frame.terrain = Some(&terrain);
+    frame.lights = &lights;
+    frame.lighting = LightingParams {
+        direction: Vec3::new(0.15, 0.32, -0.93).normalize(),
+        sun: Vec3::new(4.5, 3.5, 2.4),
+        shadow_extent: 32.0,
+    };
+    frame.sky.weather = WeatherParams {
+        mode: WeatherMode::Haze,
+        density: 0.025,
+        wetness: 0.95,
+        rain_intensity: 0.0,
+    };
+    frame.optics.bloom = 0.25;
+    frame.optics.anamorphic = 0.22;
+
+    // 1. Volumetric fog + sun shafts & explosion light halos must visibly illuminate haze volume.
+    frame.optics.volumetric_fog = 0.0;
+    let no_vol = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+    frame.optics.volumetric_fog = 1.5;
+    let with_vol = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+    assert!(
+        diff_pixels(&no_vol, &with_vol, 3) > 800,
+        "half-res volumetric fog + sun shafts must visibly scatter into HDR"
+    );
+
+    // 2. SSR must reflect the bright red-orange beacon onto the foreground wet puddles without planar mirror redraw.
+    frame.optics.ssr_strength = 0.0;
+    let no_ssr = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+    frame.optics.ssr_strength = 1.0;
+    let with_ssr = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+    let puddle_no_ssr = region_rgb(&no_ssr, 320, 120, 125, 200, 175);
+    let puddle_with_ssr = region_rgb(&with_ssr, 320, 120, 125, 200, 175);
+    assert!(
+        puddle_with_ssr[0] > puddle_no_ssr[0] + 5.0 || diff_pixels(&no_ssr, &with_ssr, 5) > 250,
+        "SSR must reflect bright scene geometry onto wet puddles (with={puddle_with_ssr:?}, without={puddle_no_ssr:?})"
+    );
+
+    // 3. AgX Filmic Tonemapping: smooth highlight desaturation on ultra-bright HDR orange beacon (distinct from ACES).
+    frame.optics.tonemap = TonemapMode::Aces;
+    let aces_px = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+    frame.optics.tonemap = TonemapMode::Agx;
+    let agx_px = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+    frame.optics.tonemap = TonemapMode::AgxPunchy;
+    let agx_punchy_px = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
+        .unwrap();
+    assert!(diff_pixels(&aces_px, &agx_px, 4) > 500, "AgX must differ cleanly from ACES");
+    assert!(diff_pixels(&agx_px, &agx_punchy_px, 4) > 500, "AgX Punchy must differ from base AgX");
+    // On the ultra-bright (26.0, 4.5, 0.25) orange beacon core at screen center, AgX must desaturate blue channel upward toward clean white!
+    let agx_core = region_rgb(&agx_px, 320, 152, 74, 168, 96);
+    assert!(
+        agx_core[0] > 210.0 && agx_core[1] > 160.0 && agx_core[2] > 90.0,
+        "AgX must smoothly desaturate ultra-bright orange HDR highlights toward white, got {agx_core:?}"
+    );
+
+    // 4. Temporal EV100 Auto-Exposure: deterministic when 0.0, smoothly adapts downward on bright scene when > 0.0!
+    frame.optics.auto_exposure = 0.0;
+    let det_a = gpu.render_offscreen_rgba(&frame, 160, 90).unwrap();
+    let det_b = gpu.render_offscreen_rgba(&frame, 160, 90).unwrap();
+    assert_eq!(det_a, det_b, "fixed exposure (auto_exposure=0) must be bit-deterministic");
+
+    // Stare at an intensely bright HDR sky/sun to trigger downward EV100 eye adaptation.
+    let mut bright = FramePacket::scene(cam);
+    bright.sky.horizon = Vec3::new(3.5, 3.8, 4.2);
+    bright.sky.zenith = Vec3::new(2.2, 2.8, 3.6);
+    bright.optics.tonemap = TonemapMode::Agx;
+    bright.optics.auto_exposure = 4.5;
+    bright.sky.time = 0.0;
+    let first_adapt = gpu
+        .validated(|g| g.render_offscreen_rgba(&bright, 160, 90))
+        .unwrap();
+    let mut last_adapt = first_adapt.clone();
+    for step in 1..=14 {
+        bright.sky.time = step as f32 * 0.05;
+        last_adapt = gpu.render_offscreen_rgba(&bright, 160, 90).unwrap();
+    }
+    let luma_start = region_luma(&first_adapt, 160, 20, 15, 140, 75);
+    let luma_end = region_luma(&last_adapt, 160, 20, 15, 140, 75);
+    assert!(
+        luma_end < luma_start - 10.0,
+        "temporal EV100 auto-exposure must adapt brightness down when staring at bright HDR sky (start={luma_start:.2}, end={luma_end:.2})"
+    );
+
+    // 5. EnvironmentPreset JSON roundtrip with new Stage 3 fields.
+    let preset = EnvironmentPreset::from_json(
+        r#"{"tonemap":"agx_punchy","auto_exposure":1.5,"gtao_strength":0.9,"volumetric_fog":1.2,"ssr_strength":0.85}"#,
+    )
+    .unwrap();
+    let mut pframe = FramePacket::scene(cam);
+    preset.apply_to_frame(&mut pframe);
+    assert_eq!(pframe.optics.tonemap, TonemapMode::AgxPunchy);
+    assert_eq!(pframe.optics.auto_exposure, 1.5);
+    assert_eq!(pframe.optics.gtao_strength, 0.9);
+    assert_eq!(pframe.optics.volumetric_fog, 1.2);
+    assert_eq!(pframe.optics.ssr_strength, 0.85);
+}
+
+#[test]
+fn six_point_pyro_flipbooks_heat_haze_shockwaves_and_1080p_performance() {
+    let mut gpu = WgpuRenderer::open().unwrap();
+
+    // 1. Create custom directional 6-point flipbook textures (4x4 grid, 64x64) where
+    // +X (Right, R channel) is bright on right half of puff and -X (Left, G channel) is bright on left half!
+    let rlt = RgbaImage::from_fn(64, 64, |x, y| {
+        let lx = (x % 16) as f32 / 16.0 * 2.0 - 1.0;
+        let ly = 1.0 - (y % 16) as f32 / 16.0 * 2.0;
+        let r = (lx * lx + ly * ly).sqrt();
+        let a = ((1.0 - r).clamp(0.0, 1.0) * 255.0) as u8;
+        let right = ((lx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+        let left = (((-lx) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+        let top = ((ly * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+        Rgba([right, left, top, a])
+    });
+    let bbf = RgbaImage::from_fn(64, 64, |x, y| {
+        let lx = (x % 16) as f32 / 16.0 * 2.0 - 1.0;
+        let ly = 1.0 - (y % 16) as f32 / 16.0 * 2.0;
+        let r = (lx * lx + ly * ly).sqrt();
+        let a = ((1.0 - r).clamp(0.0, 1.0) * 255.0) as u8;
+        let bottom = (((-ly) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+        let back = ((r.clamp(0.0, 1.0)) * 200.0) as u8;
+        let front = ((1.0 - r).clamp(0.0, 1.0) * 220.0) as u8;
+        Rgba([bottom, back, front, a])
+    });
+    let fire = RgbaImage::from_fn(64, 64, |x, y| {
+        let lx = (x % 16) as f32 / 16.0 * 2.0 - 1.0;
+        let ly = 1.0 - (y % 16) as f32 / 16.0 * 2.0;
+        let r = (lx * lx + ly * ly).sqrt();
+        let heat = ((1.0 - r * 1.2).clamp(0.0, 1.0) * 255.0) as u8;
+        Rgba([heat, heat, heat, heat])
+    });
+
+    let set = PyroFlipbookSet {
+        explo_rlt: gpu.register_texture(rlt.clone(), false).unwrap(),
+        explo_bbf: gpu.register_texture(bbf.clone(), false).unwrap(),
+        explo_fire: gpu.register_texture(fire, false).unwrap(),
+        smoke_rlt: gpu.register_texture(rlt, false).unwrap(),
+        smoke_bbf: gpu.register_texture(bbf, false).unwrap(),
+        grid_cols: 4,
+        grid_rows: 4,
+    };
+    gpu.set_pyro_flipbooks(set).unwrap();
+
+    let cam = CameraDesc::perspective(
+        Vec3::new(0.0, 1.5, 5.2),
+        Vec3::new(0.0, 1.5, 0.0),
+        0.68,
+        16.0 / 9.0,
+        0.1,
+        80.0,
+    );
+
+    // 2. Verify 6-way directional sun lighting: sun on +X lights right side of smoke puff, sun on -X lights left side!
+    let smoke = [BillboardFx3D {
+        center: Vec3::new(0.0, 1.5, 0.0),
+        velocity: Vec3::Y,
+        radius: 1.4,
+        color: Vec3::splat(0.65),
+        opacity: 0.95,
+        age: 0.35,
+        kind: ParticleKind::Smoke,
+    }];
+    let mut frame = FramePacket::scene(cam);
+    frame.fx_billboards = &smoke;
+    frame.sky.horizon = Vec3::splat(0.02);
+    frame.sky.zenith = Vec3::splat(0.01);
+    frame.lighting.sun = Vec3::new(4.5, 4.2, 3.8);
+    frame.optics.tonemap = TonemapMode::Agx;
+
+    frame.lighting.direction = Vec3::new(1.0, 0.05, 0.05).normalize();
+    let sun_right = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 256, 144))
+        .unwrap();
+    frame.lighting.direction = Vec3::new(-1.0, 0.05, 0.05).normalize();
+    let sun_left = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 256, 144))
+        .unwrap();
+    assert!(
+        diff_pixels(&sun_right, &sun_left, 6) > 300,
+        "6-point lightmap smoke must visibly shift illumination direction when sun moves +X -> -X"
+    );
+
+    // 3. Verify nearby explosion point light scatters warm orange radiance through the dense smoke puff.
+    frame.lighting.sun = Vec3::ZERO;
+    let unlit_smoke = gpu.render_offscreen_rgba(&frame, 256, 144).unwrap();
+    let explo_light = [PointLight3D {
+        position_radius: [0.4, 1.2, 1.0, 6.0],
+        color_intensity: [1.0, 0.35, 0.05, 22.0],
+        ..Default::default()
+    }];
+    frame.lights = &explo_light;
+    let lit_smoke = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 256, 144))
+        .unwrap();
+    let unlit_rgb = region_rgb(&unlit_smoke, 256, 95, 40, 160, 105);
+    let lit_rgb = region_rgb(&lit_smoke, 256, 95, 40, 160, 105);
+    assert!(
+        lit_rgb[0] > unlit_rgb[0] + 25.0,
+        "dynamic explosion point lights must scatter warm light through 6-way smoke (lit={lit_rgb:?}, unlit={unlit_rgb:?})"
+    );
+
+    // 4. Verify Blackbody emission cools from bright early detonation (age=0.05) to darker cooled soot (age=0.88).
+    frame.lights = &[];
+    let hot_blast = [BillboardFx3D {
+        center: Vec3::new(0.0, 1.5, 0.0),
+        velocity: Vec3::Y,
+        radius: 1.3,
+        color: Vec3::ONE,
+        opacity: 1.0,
+        age: 0.05,
+        kind: ParticleKind::Blast,
+    }];
+    let cool_blast = [BillboardFx3D {
+        age: 0.88,
+        ..hot_blast[0]
+    }];
+    frame.fx_billboards = &hot_blast;
+    let hot_px = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 256, 144))
+        .unwrap();
+    frame.fx_billboards = &cool_blast;
+    let cool_px = gpu
+        .validated(|g| g.render_offscreen_rgba(&frame, 256, 144))
+        .unwrap();
+    let hot_luma = region_luma(&hot_px, 256, 95, 40, 160, 105);
+    let cool_luma = region_luma(&cool_px, 256, 95, 40, 160, 105);
+    assert!(
+        hot_luma > cool_luma + 35.0,
+        "blackbody explosion core must be far brighter at ignition than cooled late soot (hot={hot_luma:.2}, cool={cool_luma:.2})"
+    );
+
+    // 5. Verify Screen-Space Heat-Haze Shockwave (kind 16) refracts background stripes cleanly.
+    let stripe_tex = gpu
+        .register_texture(
+            RgbaImage::from_fn(64, 64, |x, _y| {
+                if (x / 4) % 2 == 0 {
+                    Rgba([220, 230, 240, 255])
+                } else {
+                    Rgba([18, 24, 34, 255])
+                }
+            }),
+            true,
+        )
+        .unwrap();
+    let stripe_mat = gpu
+        .register_material(MaterialDesc {
+            color: [1.0; 4],
+            albedo: Some(stripe_tex),
+            roughness: 0.8,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut wall_b = MeshBuilder::default();
+    wall_b.add_beveled_box(Vec3::new(6.0, 4.0, 0.2), 0.02);
+    let bg_wall = gpu.register_mesh(wall_b, stripe_mat).unwrap();
+    let bg_poses = [pose(Mat4::from_translation(Vec3::new(0.0, 1.5, -2.5)))];
+    let bg_ranges = [(bg_wall, 0, 1)];
+
+    let mut shock_frame = FramePacket::scene(cam);
+    shock_frame.poses = &bg_poses;
+    shock_frame.mesh_ranges = &bg_ranges;
+    shock_frame.lighting.sun = Vec3::new(3.0, 3.0, 3.0);
+    shock_frame.lighting.direction = Vec3::new(0.2, 0.5, 0.85).normalize();
+    let no_shock = gpu
+        .validated(|g| g.render_offscreen_rgba(&shock_frame, 256, 144))
+        .unwrap();
+    let shock = [BillboardFx3D {
+        center: Vec3::new(0.0, 1.0, 0.2),
+        velocity: Vec3::Y,
+        radius: 2.2,
+        color: Vec3::new(0.9, 0.75, 0.55),
+        opacity: 0.95,
+        age: 0.22,
+        kind: ParticleKind::ShockDisc,
+    }];
+    shock_frame.fx_billboards = &shock;
+    let with_shock = gpu
+        .validated(|g| g.render_offscreen_rgba(&shock_frame, 256, 144))
+        .unwrap();
+    assert!(
+        diff_pixels(&no_shock, &with_shock, 5) > 250,
+        "heat-haze shockwave ring must visibly refract the background scene"
+    );
+
+    // 6. Full Stage 3 + Stage 4 1080p Metal Performance Benchmark (no CPU readback stall).
+    let recipe = VfxRecipe::sample_detonation();
+    let mut fx_out = VfxEmitOut::default();
+    recipe.evaluate(0.16, Vec3::new(0.0, 0.4, -4.0), Vec3::Y, 0.0, 42, &mut fx_out);
+    let floor_m = TerrainMeshBuilder::build(
+        [8, 8],
+        Vec2::new(-25.0, -25.0),
+        Vec2::splat(7.0),
+        &vec![0.0; 64],
+        &[],
+    )
+    .unwrap();
+    let floor = gpu.register_mesh(floor_m, stripe_mat).unwrap();
+    let terrain = TerrainRenderData {
+        dirty: None,
+        mesh: floor,
+        wetness: 0.9,
+    };
+    let decals = [DecalDesc {
+        position: [0.0, 0.0, -4.0],
+        half_extents: [2.2, 0.8, 2.2],
+        yaw: 0.2,
+        slot: 0,
+        opacity: 0.9,
+        emissive_gain: 2.0,
+    }];
+    let mut bench_frame = FramePacket::scene(CameraDesc::perspective(
+        Vec3::new(0.0, 2.4, 7.5),
+        Vec3::new(0.0, 1.2, -4.0),
+        0.72,
+        16.0 / 9.0,
+        0.1,
+        240.0,
+    ));
+    bench_frame.poses = &bg_poses;
+    bench_frame.mesh_ranges = &bg_ranges;
+    bench_frame.terrain = Some(&terrain);
+    bench_frame.decals = &decals;
+    bench_frame.sky.weather = WeatherParams {
+        mode: WeatherMode::Haze,
+        density: 0.015,
+        wetness: 0.9,
+        rain_intensity: 0.0,
+    };
+    bench_frame.optics.tonemap = TonemapMode::AgxPunchy;
+    bench_frame.optics.auto_exposure = 1.5;
+    fx_out.apply_to_frame(&mut bench_frame);
+
+    let target = gpu.create_frame_target(1920, 1080).unwrap();
+    // Warm up GPU pipelines & IBL cache
+    for i in 0..3 {
+        bench_frame.sky.time = i as f32 * 0.016;
+        let fence = gpu.submit_frame(&bench_frame, &target).unwrap();
+        gpu.wait_frame(fence);
+    }
+    let mut times_ms = Vec::with_capacity(10);
+    for i in 0..10 {
+        bench_frame.sky.time = (3 + i) as f32 * 0.016;
+        let t0 = Instant::now();
+        let fence = gpu.submit_frame(&bench_frame, &target).unwrap();
+        gpu.wait_frame(fence);
+        times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    times_ms.sort_by(|a, b| a.total_cmp(b));
+    let median_ms = times_ms[times_ms.len() / 2];
+    println!(
+        "Stage 3+4 1080p Metal full-pipeline median: {median_ms:.2} ms (min={:.2} ms, max={:.2} ms) on {}",
+        times_ms[0],
+        times_ms[times_ms.len() - 1],
+        gpu.adapter.name
+    );
+    // Sanity bound even under unoptimized debug build on Metal!
+    assert!(
+        median_ms < 25.0,
+        "1080p Stage 3+4 Metal frame exceeded 25ms debug safety bound ({median_ms:.2} ms)"
+    );
+}

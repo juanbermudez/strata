@@ -3,6 +3,8 @@
 @group(3) @binding(2) var bloom: texture_2d<f32>;
 @group(3) @binding(3) var linear: sampler;
 @group(3) @binding(4) var filtered_glare: texture_2d<f32>;
+@group(3) @binding(5) var exposure_tex: texture_2d<f32>;
+
 fn sample_src(uv: vec2f) -> vec3f {
     return textureSampleLevel(source, linear, uv, 0.0).rgb;
 }
@@ -11,32 +13,129 @@ fn luma(c: vec3f) -> f32 {
     return dot(c, vec3f(0.2126, 0.7152, 0.0722));
 }
 
-fn downsample(i: Screen, first: bool) -> vec4f {
-    let px = 0.5/vec2f(textureDimensions(source));
-    var total = vec3f(0);
-    var wt = 0.;
-    var heat = 0.;
-    for (var j = 0u;j<4u;j++) {
-        let o = vec2f(f32(j&1u), f32(j>>1u))*2.-1.;
-        var s = sample_src(i.uv+o*px);
-        if first && f.optics.x!=1. {
-            let peak = max(s.r,max(s.g,s.b));
-            s*=max(0.,peak-1.8)/max(peak,0.001);
-        }
-        let w = 1./(1.+0.035*luma(s));
-        total+=s*w;
-        wt+=w;
-        heat+=select(textureSampleLevel(source, linear, i.uv+o*px, 0.0).a, textureSampleLevel(thermal, linear, i.uv+o*px, 0.0).r, first)*0.25;
-    }
-    return vec4f(total/wt, heat);
+fn soft_bloom_threshold(c: vec3f) -> vec3f {
+    let peak = max(c.r, max(c.g, c.b));
+    let threshold = 1.45;
+    let knee = 0.65;
+    let soft = clamp(peak - threshold + knee, 0.0, 2.0 * knee);
+    let contrib = max(peak - threshold, (soft * soft) / max(4.0 * knee, 0.0001));
+    return c * (contrib / max(peak, 0.0001));
 }
 
+// 5-tap Karis-averaged Dual-Kawase downsample for fast, firefly-free bloom extraction.
+// Packs clamped log2 scene luminance in `.a` (Standard/NV) or thermal heat in `.a` (Thermal modes).
 @fragment fn extract(i: Screen) -> @location(0) vec4f {
-    return downsample(i, true);
+    let px = 1.0 / max(vec2f(textureDimensions(source)), vec2f(1.0));
+    let uv = i.uv;
+
+    let c0 = sample_src(uv);
+    let c1 = sample_src(uv + vec2f(-px.x, -px.y));
+    let c2 = sample_src(uv + vec2f( px.x, -px.y));
+    let c3 = sample_src(uv + vec2f(-px.x,  px.y));
+    let c4 = sample_src(uv + vec2f( px.x,  px.y));
+
+    var s0 = c0;
+    var s1 = c1;
+    var s2 = c2;
+    var s3 = c3;
+    var s4 = c4;
+    if f.optics.x != 1.0 {
+        s0 = soft_bloom_threshold(c0);
+        s1 = soft_bloom_threshold(c1);
+        s2 = soft_bloom_threshold(c2);
+        s3 = soft_bloom_threshold(c3);
+        s4 = soft_bloom_threshold(c4);
+    }
+
+    // Karis weights suppress single-pixel HDR specular fireflies cleanly.
+    let w0 = 0.5 / (1.0 + luma(s0));
+    let w1 = 0.125 / (1.0 + luma(s1));
+    let w2 = 0.125 / (1.0 + luma(s2));
+    let w3 = 0.125 / (1.0 + luma(s3));
+    let w4 = 0.125 / (1.0 + luma(s4));
+    let bloom_rgb = (s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) / max(w0 + w1 + w2 + w3 + w4, 0.0001);
+
+    var aux_val: f32;
+    if f.optics.x >= 1.5 {
+        // Thermal radiometric heat average for thermal auto-ranging.
+        aux_val = 0.25 * (
+            textureSampleLevel(thermal, linear, uv + vec2f(-0.5, -0.5) * px, 0.0).r
+            + textureSampleLevel(thermal, linear, uv + vec2f( 0.5, -0.5) * px, 0.0).r
+            + textureSampleLevel(thermal, linear, uv + vec2f(-0.5,  0.5) * px, 0.0).r
+            + textureSampleLevel(thermal, linear, uv + vec2f( 0.5,  0.5) * px, 0.0).r
+        );
+    } else {
+        // Clamped log2 scene luminance for temporal EV100 auto-exposure.
+        let avg_raw = 0.5 * luma(c0) + 0.125 * (luma(c1) + luma(c2) + luma(c3) + luma(c4));
+        aux_val = log2(clamp(avg_raw, 0.004, 16.0));
+    }
+    return vec4f(bloom_rgb, aux_val);
 }
 
+// Energy-conserving 5-tap Dual-Kawase downsample.
 @fragment fn down(i: Screen) -> @location(0) vec4f {
-    return downsample(i, false);
+    let px = 0.5 / max(vec2f(textureDimensions(source)), vec2f(1.0));
+    let uv = i.uv;
+    let c = textureSampleLevel(source, linear, uv, 0.0);
+    let s0 = textureSampleLevel(source, linear, uv + vec2f(-px.x, -px.y), 0.0);
+    let s1 = textureSampleLevel(source, linear, uv + vec2f( px.x, -px.y), 0.0);
+    let s2 = textureSampleLevel(source, linear, uv + vec2f(-px.x,  px.y), 0.0);
+    let s3 = textureSampleLevel(source, linear, uv + vec2f( px.x,  px.y), 0.0);
+    return c * 0.5 + (s0 + s1 + s2 + s3) * 0.125;
+}
+
+// Energy-conserving 9-tap Tent / Dual-Kawase progressive upsample:
+// `source` = coarser upsampled mip (m + 1), `thermal` = current downsample mip (m).
+@fragment fn bloom_upsample(i: Screen) -> @location(0) vec4f {
+    let px = 1.0 / max(vec2f(textureDimensions(source)), vec2f(1.0));
+    let uv = i.uv;
+    var up = textureSampleLevel(source, linear, uv + vec2f(-px.x, -px.y), 0.0).rgb;
+    up += textureSampleLevel(source, linear, uv + vec2f(0.0, -px.y), 0.0).rgb * 2.0;
+    up += textureSampleLevel(source, linear, uv + vec2f(px.x, -px.y), 0.0).rgb;
+    up += textureSampleLevel(source, linear, uv + vec2f(-px.x, 0.0), 0.0).rgb * 2.0;
+    up += textureSampleLevel(source, linear, uv, 0.0).rgb * 4.0;
+    up += textureSampleLevel(source, linear, uv + vec2f(px.x, 0.0), 0.0).rgb * 2.0;
+    up += textureSampleLevel(source, linear, uv + vec2f(-px.x, px.y), 0.0).rgb;
+    up += textureSampleLevel(source, linear, uv + vec2f(0.0, px.y), 0.0).rgb * 2.0;
+    up += textureSampleLevel(source, linear, uv + vec2f(px.x, px.y), 0.0).rgb;
+    up /= 16.0;
+
+    let curr = textureSampleLevel(thermal, linear, uv, 0.0).rgb;
+    // Energy-conserving blend prevents exponential brightness blowout across mip levels.
+    return vec4f(mix(curr, up, 0.58), 1.0);
+}
+
+// 1x1 Temporal EV100 Eye Adaptation pass:
+// `source` = previous 1x1 exposure state, `bloom` = downsample bloom pyramid (.a = log2 luminance).
+@fragment fn adapt_exposure(i: Screen) -> @location(0) vec4f {
+    let speed = f.stage3.y;
+    if speed <= 0.0001 || f.optics.x >= 0.5 {
+        return vec4f(1.0, -2.47, 0.0, 1.0);
+    }
+    let last_mip = max(f.stage3b.z - 1.0, 0.0);
+    var log_acc = 0.0;
+    var w_acc = 0.0;
+    for (var j = 0u; j < 16u; j++) {
+        let uv = (vec2f(f32(j % 4u), f32(j / 4u)) + 0.5) * 0.25;
+        let dist_c = length(uv - vec2f(0.5));
+        let center_w = 1.0 - smoothstep(0.15, 0.72, dist_c) * 0.65;
+        let sample_log = clamp(textureSampleLevel(bloom, linear, uv, last_mip).a, -6.5, 4.5);
+        log_acc += sample_log * center_w;
+        w_acc += center_w;
+    }
+    let avg_log = log_acc / max(w_acc, 0.0001);
+    let avg_lum = exp2(avg_log);
+    // Middle-gray EV100 key calibration with physical eye-adaptation min/max stops.
+    let target_exp = clamp(0.18 / max(avg_lum, 0.02), 0.28, 3.6);
+
+    let prev = textureSampleLevel(source, linear, vec2f(0.5), 0.0);
+    let dt = clamp(f.stage3b.y, 0.001, 0.25);
+    let prev_exp = select(1.0, prev.r, prev.b > 0.5);
+    // Bright adaptation reacts faster than dark adaptation (photopic vs scotopic eye response).
+    let rate = select(speed * 0.85, speed * 2.1, target_exp < prev_exp);
+    let alpha = 1.0 - exp(-dt * rate);
+    let adapted = mix(prev_exp, target_exp, clamp(alpha, 0.0, 1.0));
+    return vec4f(adapted, avg_log, 1.0, 1.0);
 }
 
 fn iron(h: f32) -> vec3f {
@@ -48,13 +147,14 @@ fn iron(h: f32) -> vec3f {
     c = mix(c, vec3f(255, 254, 242), smoothstep(0.89, 0.98, h))/255.;
     return select(pow((c+0.055)/1.055, vec3f(2.4)), c/12.92, c<=vec3f(0.04045));
 }
+
 // Quality edge search with subpixel blending. Estimate contrast in perceptual luminance.
 fn edge_luma(uv: vec2f) -> f32 {
     return sqrt(max(luma(sample_src(uv)), 0.));
 }
 
 fn filtered(uv: vec2f) -> vec3f {
-    let px = 1./f.viewport.xy;
+    let px = 1./vec2f(textureDimensions(source));
     let dx = vec2f(px.x, 0);
     let dy = vec2f(0, px.y);
     let m = edge_luma(uv);
@@ -109,57 +209,110 @@ fn filtered(uv: vec2f) -> vec3f {
     return sample_src(uv+normal*max(edge, 0.75*fraction*fraction));
 }
 
+// Combines progressive Dual-Kawase upsampled bloom (`source`) with subtle anamorphic
+// horizontal sun/detonation flare triggered on ultra-bright (> 6.0) HDR highlights (`bloom`).
 @fragment fn glare_filter(i: Screen) -> @location(0) vec4f {
     let uv = i.uv;
-    var glow = vec3f(0);
-    for (var j = 0;j<4;j++) {
-        let b = textureSampleLevel(bloom, linear, uv, f32(j)).rgb;
-        glow+=max(b-select(0.,0.28,f.optics.x==1.),vec3f(0))*(0.14+0.075*f32(j));
+    let kawase_bloom = max(textureSampleLevel(source, linear, uv, 0.0).rgb - select(0.0, 0.28, f.optics.x == 1.0), vec3f(0.0));
+    let flare_mip = min(2.0, max(f.stage3b.z - 1.0, 0.0));
+    var streak = vec3f(0.0);
+    let flare_thresh = select(4.5, 0.65, f.optics.x == 1.0);
+    for (var j = 1; j <= 8; j++) {
+        let off = vec2f(f32(j * j) * 2.2 / max(f.viewport.x, 1.0), 0.0);
+        let tap_l = textureSampleLevel(bloom, linear, clamp(uv - off, vec2f(0.001), vec2f(0.999)), flare_mip).rgb;
+        let tap_r = textureSampleLevel(bloom, linear, clamp(uv + off, vec2f(0.001), vec2f(0.999)), flare_mip).rgb;
+        let pair_l = max(tap_l - vec3f(flare_thresh), vec3f(0.0));
+        let pair_r = max(tap_r - vec3f(flare_thresh), vec3f(0.0));
+        let w = (9.0 - f32(j)) / 36.0;
+        streak += (pair_l + pair_r) * 0.5 * w;
     }
-    var streak = vec3f(0);
-    for (var j = 1;j<=6;j++) {
-        let off = vec2f(f32(j*j)*2./f.viewport.x, 0);
-        streak+=max(vec3f(0), (textureSampleLevel(bloom, linear, uv+off, 2.0).rgb+textureSampleLevel(bloom, linear, uv-off, 2.0).rgb)*0.5-select(0.,0.65,f.optics.x==1.))*(7.-f32(j))/21.;
-    }
-    return vec4f(glow*f.lens.y+streak*f.lens.z, 1.);
+    let anamorphic_tint = vec3f(0.88, 0.96, 1.15);
+    return vec4f(kawase_bloom * f.lens.y + streak * anamorphic_tint * f.lens.z * 0.65, 1.0);
 }
 
 @fragment fn post(i: Screen) -> @location(0) vec4f {
     let uv = i.uv;
-    let r = uv-0.5;
-    let ca = r*dot(r, r)*f.lens.w;
+    if f.extra.y > 0.5 {
+        return vec4f(clamp(sample_src(uv), vec3f(0.0), vec3f(1.0)), 1.0);
+    }
+    let r = uv - 0.5;
+    let ca = r * dot(r, r) * f.lens.w;
     var c = filtered(uv);
-    c+=vec3f(sample_src(uv+ca).r-sample_src(uv).r, 0, sample_src(uv-ca).b-sample_src(uv).b);
-    c = max(c, vec3f(0));
-    c = (c+textureSampleLevel(filtered_glare, linear, uv, 0.).rgb)*f.optics.y;
-    let avg = luma(textureSampleLevel(bloom, linear, uv, 3.0).rgb);
-    let gain = f.optics.z/clamp(0.12+avg, 0.18, 1.8);
-    if f.optics.x<0.5 {
-        c = pow(max(vec3f(0), aces(c)-0.00042), vec3f(1.04));
-    } else if f.optics.x<1.5 {
-        let d = length(vec2f(min(abs(uv.x-0.31), abs(uv.x-0.69))*1.6, r.y));
-        c = vec3f(0.16, 0.93, 0.27)*(1.-exp(-luma(c)*gain*3.))*(1.-smoothstep(0.39, 0.57, d))*(0.96+0.06*noise(vec3f(i.pos.xy, f.eye.w)));
+    c += vec3f(sample_src(uv + ca).r - sample_src(uv).r, 0.0, sample_src(uv - ca).b - sample_src(uv).b);
+    c = max(c, vec3f(0.0));
+
+    let adapted_exp = select(1.0, clamp(textureSampleLevel(exposure_tex, linear, vec2f(0.5), 0.0).r, 0.25, 4.0), f.stage3.y > 0.0001);
+    c = (c + textureSampleLevel(filtered_glare, linear, uv, 0.0).rgb) * f.optics.y * adapted_exp;
+
+    let last_mip = max(f.stage3b.z - 1.0, 0.0);
+    let avg = luma(textureSampleLevel(bloom, linear, uv, last_mip).rgb);
+    let gain = f.optics.z / clamp(0.12 + avg, 0.18, 1.8);
+    if f.optics.x < 0.5 {
+        c = tonemap_filmic(c);
+    } else if f.optics.x < 1.5 {
+        let d = length(vec2f(min(abs(uv.x - 0.31), abs(uv.x - 0.69)) * 1.6, r.y));
+        c = vec3f(0.16, 0.93, 0.27) * (1.0 - exp(-luma(c) * gain * 3.0)) * (1.0 - smoothstep(0.39, 0.57, d)) * (0.96 + 0.06 * noise(vec3f(i.pos.xy, f.eye.w)));
     } else {
         // Estimate the operating range using only radiometric samples.
-        var mean = 0.;
-        var square = 0.;
-        for (var j = 0u;j<16u;j++) {
-            let meter = (vec2f(f32(j%4u), f32(j/4u))+0.5)*0.25;
-            let heat = textureSampleLevel(bloom, linear, meter, 3.0).a;
-            mean+=heat/16.;
-            square+=heat*heat/16.;
+        var mean = 0.0;
+        var square = 0.0;
+        for (var j = 0u; j < 16u; j++) {
+            let meter = (vec2f(f32(j % 4u), f32(j / 4u)) + 0.5) * 0.25;
+            let heat = textureSampleLevel(bloom, linear, meter, last_mip).a;
+            mean += heat / 16.0;
+            square += heat * heat / 16.0;
         }
-        let span = clamp(0.55+2.8*sqrt(max(0., square-mean*mean)), 0.55, 1.35);
-        let black = clamp(mean*0.13, 0.01, 0.08);
-        let h = clamp((textureSampleLevel(thermal, linear, uv, 0.0).r-black)*f.optics.z/span, 0., 1.);
-        c = select(vec3f(h*h), iron(h), f.optics.x>2.5);
-        if f.optics.w>0. {
-            c*=1.-0.85*(1.-smoothstep(0., 0.035, abs(uv.y-f.optics.w)));
+        let span = clamp(0.55 + 2.8 * sqrt(max(0.0, square - mean * mean)), 0.55, 1.35);
+        let black = clamp(mean * 0.13, 0.01, 0.08);
+        let h = clamp((textureSampleLevel(thermal, linear, uv, 0.0).r - black) * f.optics.z / span, 0.0, 1.0);
+        c = select(vec3f(h * h), iron(h), f.optics.x > 2.5);
+        if f.optics.w > 0.0 {
+            c *= 1.0 - 0.85 * (1.0 - smoothstep(0.0, 0.035, abs(uv.y - f.optics.w)));
         }
     }
-    return vec4f(c*(1.-f.lens.x*smoothstep(0.25, 0.72, length(r))), 1);
+    return vec4f(c * (1.0 - f.lens.x * smoothstep(0.25, 0.72, length(r))), 1.0);
 }
 
 @fragment fn copy_color(i: Screen) -> @location(0) vec4f {
-    return vec4f(sample_src(i.uv), 1);
+    return vec4f(sample_src(i.uv), 1.0);
+}
+
+// Ring-free 5-tap Catmull-Rom bicubic upscale from internal scene_size to native display resolution.
+@fragment fn upscale(i: Screen) -> @location(0) vec4f {
+    let tex_size = vec2f(textureDimensions(source));
+    let inv_size = 1.0 / tex_size;
+    let sample_pos = i.uv * tex_size;
+    let tc1 = floor(sample_pos - 0.5) + 0.5;
+    let f_xy = sample_pos - tc1;
+    let f2 = f_xy * f_xy;
+    let f3 = f2 * f_xy;
+
+    let w0 = f2 - 0.5 * (f3 + f_xy);
+    let w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    let w3 = 0.5 * (f3 - f2);
+    let w2 = 1.0 - w0 - w1 - w3;
+
+    let w12 = w1 + w2;
+    let offset12 = w2 / max(w12, vec2f(0.0001));
+
+    let tc0 = (tc1 - 1.0) * inv_size;
+    let tc3 = (tc1 + 2.0) * inv_size;
+    let tc12 = (tc1 + offset12) * inv_size;
+
+    let s0 = sample_src(vec2f(tc12.x, tc0.y));
+    let s1 = sample_src(vec2f(tc0.x, tc12.y));
+    let s2 = sample_src(vec2f(tc12.x, tc12.y));
+    let s3 = sample_src(vec2f(tc3.x, tc12.y));
+    let s4 = sample_src(vec2f(tc12.x, tc3.y));
+
+    let cw0 = w12.x * w0.y;
+    let cw1 = w0.x * w12.y;
+    let cw2 = w12.x * w12.y;
+    let cw3 = w3.x * w12.y;
+    let cw4 = w12.x * w3.y;
+    let total_w = cw0 + cw1 + cw2 + cw3 + cw4;
+    let result = (s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / max(total_w, 0.0001);
+    let lo = min(s2, min(min(s0, s1), min(s3, s4)));
+    let hi = max(s2, max(max(s0, s1), max(s3, s4)));
+    return vec4f(clamp(result, lo, hi), 1.0);
 }
