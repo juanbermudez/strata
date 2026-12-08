@@ -24,19 +24,29 @@ fn water_surface(i: Vary) -> Output {
         reflection = mix(reflection, textureSampleLevel(planar, clamp_sampler, uv, 0.0).rgb, valid);
     }
     let sun = f.sun_dir.xyz;
-    let shadow = visibility(i.world, vec3f(0., 1., 0.), max(sun.y, 0.), z, i.pos.xy);
+    // Skip expensive 16-tap CSM PCF beyond the far shadow cascade radius where open fjord water is unshadowed.
+    var shadow = 1.0;
+    if z < f.shadow_splits.z * 0.95 {
+        shadow = visibility(i.world, vec3f(0., 1., 0.), max(sun.y, 0.), z, i.pos.xy);
+    }
     // A pure specular GGX lobe with the air/water normal-incidence reflectance.
     let f0 = vec3f(0.0204);
-    let direct_glint = direct(n, v, sun, f0, 1.0, rough) * f.sun.rgb * shadow
-                     + local_lighting(i.world, n, v, f0, 1.0, rough);
+    var direct_glint = direct(n, v, sun, f0, 1.0, rough) * f.sun.rgb * shadow;
+    if dist < 260.0 {
+        direct_glint += local_lighting(i.world, n, v, f0, 1.0, rough);
+    }
     let wash = 0.5 + 0.5 * sin(depth * 93.0 - f.eye.w * 1.7 + n.x * 3.0);
     let foam = (1.0 - smoothstep(0.012, 0.080, depth)) * smoothstep(0.5, 0.95, wash);
-    let illumination = irradiance(n) / 3.14159 + f.sun.rgb * max(dot(n, sun), 0.0) * shadow;
-    var color = mix(mix(body, vec3f(0.52, 0.60, 0.59), foam * 0.58) * illumination, reflection, fresnel)
+    let trough_ao = 0.78 + 0.22 * clamp(n.y, 0.0, 1.0);
+    let illumination = (irradiance(n) / 3.14159 + f.sun.rgb * max(dot(n, sun), 0.0) * shadow) * trough_ao;
+    var color = mix(mix(body, vec3f(0.52, 0.60, 0.59), foam * 0.58) * illumination, reflection * trough_ao, fresnel)
               + direct_glint * max(mat.water.w, 0.0);
-    let mist = (1.0 - exp(-dist * 0.00065)) * (1.0 - smoothstep(0.01, 0.15, abs(v.y)));
-    color = mix(color, f.horizon.rgb, mist * 0.72);
-    let heat = mix(0.105 - 0.015 * depth + 0.009 * n.x, 0.05, fresnel);
+    let horizon_ray = normalize(vec3f(-v.x, 0.015, -v.z));
+    // Single prefiltered cube sample matches the horizon mist without running procedural mountain noise per water pixel.
+    let horizon_col = mix(f.horizon.rgb, textureSampleLevel(env, clamp_sampler, horizon_ray, 4.5).rgb, 0.42);
+    let horizon_fade = clamp(1.0 - exp(-max(dist - 110.0, 0.0) * 0.0022), 0.0, 0.90) * mix(0.35, 1.0, pow(1.0 - clamp(v.y, 0.0, 1.0), 2.2));
+    color = mix(color, horizon_col, horizon_fade);
+    let heat = mix(0.145 - 0.018 * depth + 0.032 * n.x + 0.022 * n.z, 0.072, fresnel * 0.72);
     return output_ssr(apply_atmosphere_fog(i.world, color, z), heat, z, clamp(fresnel * 0.95, 0., 1.), 1.);
 }
 
@@ -231,7 +241,8 @@ fn shade(i: Vary, ground: bool) -> Output {
     color+=accent_tint*emission_map*max(p.m1.w, 0.)*i.accent;
     color*=mix(0.72, 1., clamp(ao, 0., 1.));
     color += vec3f(5.2, 0.68, 0.045) * scar_glow;
-    let heat = max(scar_heat, max(mat.factors.z, p.m0.z) * thermal_emissivity(n, v, rough, metal, ao));
+    let ambient_base = select(mat.factors.z, max(mat.factors.z, 0.145), mat.factors.z > 0.04);
+    let heat = max(scar_heat, max(ambient_base, p.m0.z) * thermal_emissivity(n, v, rough, metal, ao));
     color = apply_atmosphere_fog(i.world, color, z);
     return output_ssr(color, heat, z, ssr_weight, 1.);
 }

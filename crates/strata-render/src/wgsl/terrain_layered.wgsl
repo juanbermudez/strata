@@ -214,8 +214,9 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
 
     color *= mix(0.72, 1.0, ao);
     color = apply_atmosphere_fog(i.world, color, z);
-    let dryness = (1.0 - dampness) * (0.85 + 0.15 * blended_h);
-    let dry_heat = terrain_u.tint.a * thermal_emissivity(n, v, rough, metal, ao) * (0.80 + 0.40 * dryness);
-    let heat = mix(dry_heat, dry_heat * 0.68, puddle_mask);
+    let dryness = (1.0 - dampness) * (0.80 + 0.25 * blended_h);
+    let base_heat = max(terrain_u.tint.a, 0.155);
+    let dry_heat = base_heat * thermal_emissivity(n, v, rough, metal, ao) * (0.85 + 0.45 * dryness);
+    let heat = mix(dry_heat, dry_heat * 0.62, puddle_mask);
     return output_ssr(color, heat, z, ssr_weight, 1.0);
 }

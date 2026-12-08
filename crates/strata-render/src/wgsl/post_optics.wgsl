@@ -164,8 +164,8 @@ fn thermal_view(i: Screen, last_mip: f32) -> vec3f {
     let mean = dot(radiance, vec4f(0.25));
     let deviation = radiance - mean;
     let sigma = sqrt(dot(deviation, deviation) * 0.25);
-    let black = clamp(0.50 * mean - 0.20 * sigma, 0.020, 0.075);
-    let span = clamp(0.27 + mean * 0.5 + sigma * 2.5, 0.30, 1.1);
+    let black = clamp(0.24 * mean - 0.18 * sigma, 0.010, 0.036);
+    let span = clamp(0.28 + mean * 0.48 + sigma * 2.1, 0.32, 0.96);
     let px = 1.0 / vec2f(textureDimensions(thermal));
     let dx = vec2f(px.x, 0.);
     let dy = vec2f(0., px.y);
@@ -174,11 +174,13 @@ fn thermal_view(i: Screen, last_mip: f32) -> vec3f {
                   + textureSampleLevel(thermal, linear, i.uv + dx, 0.0).r
                   + textureSampleLevel(thermal, linear, i.uv - dy, 0.0).r
                   + textureSampleLevel(thermal, linear, i.uv + dy, 0.0).r;
-    let sharpened = raw + 0.12 * (raw - 0.25 * neighbors);
-    let sensor = (ign(i.pos.xy + floor(f.eye.w * 60.0) * 0.7549) - 0.5) * 0.014;
-    let column = (ign(vec2f(floor(i.pos.x), 3.0)) - 0.5) * 0.006;
-    let h = clamp((sharpened - black) * f.optics.z / span + sensor + column, 0.0, 1.0);
-    var phosphor = vec3f(pow(h, 1.15)) * mix(vec3f(1.0), vec3f(0.95, 0.98, 1.0), h);
+    let sharpened = raw + 0.22 * (raw - 0.25 * neighbors);
+    let sensor = (ign(i.pos.xy + floor(f.eye.w * 60.0) * 0.7549) - 0.5) * 0.013;
+    let column = (ign(vec2f(floor(i.pos.x), 3.0)) - 0.5) * 0.005;
+    let h_lin = clamp((sharpened - black) * f.optics.z / span + sensor + column, 0.0, 1.0);
+    // Military FLIR AGC response lifts cool structures/terrain into legible tonal gradation without washing cold sky.
+    let h = pow(h_lin, 0.76);
+    var phosphor = vec3f(h) * mix(vec3f(0.94, 0.96, 1.0), vec3f(1.0), h);
     if f.optics.x > 2.5 {
         phosphor = iron(h);
     }
@@ -295,16 +297,16 @@ fn filtered(uv: vec2f) -> vec3f {
     }
 
     let log_luma = textureSampleLevel(bloom, linear, uv, last_mip).a;
-    let gain = f.optics.z * clamp(inverseSqrt(exp2(log_luma) * adapted_exp + 0.018), 0.55, 6.0);
-    let x = max(0.0, luma(c) * gain * 2.2);
-    let y = x / (1.0 + 0.85 * x);
+    let gain = f.optics.z * clamp(inverseSqrt(exp2(log_luma) * adapted_exp + 0.022), 0.50, 5.2);
+    let x = max(0.0, luma(c) * gain * 1.95);
+    let y = x / (1.0 + 0.90 * x);
     let grain = ign(i.pos.xy + floor(f.eye.w * 60.0) * 0.7549) - 0.5;
-    let signal = clamp(0.85 * y + grain * mix(0.032, 0.003, min(y, 1.0)), 0.0, 1.0);
-    let shadow = vec3f(0.02, 0.14, 0.05) * smoothstep(0.0, 0.15, signal);
-    let green = mix(shadow, vec3f(0.18, 0.82, 0.34), smoothstep(0.035, 0.66, signal));
-    let mint = mix(green, vec3f(0.76, 0.99, 0.82), smoothstep(0.62, 1.0, signal));
-    let scan = 0.995 + 0.005 * cos(i.pos.y * 3.14159);
-    let edge = 1.0 - 0.22 * smoothstep(0.28, 0.73, length(r * vec2f(0.94, 1.0)));
+    let signal = clamp(pow(0.92 * y, 1.08) + grain * mix(0.036, 0.004, min(y, 1.0)), 0.0, 1.0);
+    let shadow = vec3f(0.014, 0.10, 0.036) * smoothstep(0.01, 0.18, signal);
+    let green = mix(shadow, vec3f(0.16, 0.80, 0.31), smoothstep(0.06, 0.68, signal));
+    let mint = mix(green, vec3f(0.80, 0.99, 0.85), smoothstep(0.64, 0.98, signal));
+    let scan = 0.992 + 0.008 * cos(i.pos.y * 3.14159);
+    let edge = 1.0 - 0.28 * smoothstep(0.28, 0.73, length(r * vec2f(0.94, 1.0)));
     return vec4f(display_linear(mint) * scan * edge * vignette, 1.0);
 }
 

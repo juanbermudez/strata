@@ -21,14 +21,14 @@ fn brass_casing(i: FxVary, e: Effect, pixel_width: vec2f) -> FxSample {
     let ndl = max(dot(n, sun_dir), 0.0);
     let glint = pow(max(dot(n, h), 0.0), 46.0) * ndl;
 
-    let brass = clamp(e.color.rgb, vec3f(0.05), vec3f(0.85, 0.70, 0.38));
+    let brass = clamp(e.color.rgb, vec3f(0.05), vec3f(0.86, 0.66, 0.30));
     let tarnish = max(rim_groove, 0.36 * smoothstep(0.77, 0.94, x));
-    let metal = brass * mix(vec3f(1.0), vec3f(0.54, 0.40, 0.27), tarnish);
+    let metal = brass * mix(vec3f(1.0), vec3f(0.50, 0.36, 0.22), tarnish);
     let reflected = reflect(-view_dir, n);
     let sky = mix(f.horizon.rgb, f.zenith.rgb, smoothstep(0.0, 0.88, reflected.y));
-    let ground = f.horizon.rgb * vec3f(0.13, 0.11, 0.09);
+    let ground = f.horizon.rgb * vec3f(0.11, 0.09, 0.07);
     let environment = mix(ground, sky, smoothstep(-0.24, 0.26, reflected.y));
-    let radiance = metal * (environment * 0.82 + f.sun.rgb * (0.052 * ndl + 0.86 * glint));
+    let radiance = metal * (environment * 0.90 + f.sun.rgb * (0.06 * ndl + 1.05 * glint));
     let alpha = coverage * clamp(e.color.a, 0.0, 1.0);
     let warmth = mix(0.58, 0.18, clamp(e.param.y * 0.45, 0.0, 1.0));
     let thermal_profile = mix(0.48, 0.90, z * z * z);
