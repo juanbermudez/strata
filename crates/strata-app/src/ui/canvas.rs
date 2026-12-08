@@ -1329,69 +1329,55 @@ impl VectorCanvas {
         let charge = charge_01.clamp(0.0, 1.0);
         let heat = heat_01.clamp(0.0, 1.0);
 
-        let mut ticks = PathBuilder::new();
-        let start = spread - (3.3 * scale + spread * 0.12);
-        for (dx, dy) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)] {
-            for (index, (along, across)) in [
-                (start, -0.75),
-                (spread - 0.5, -0.75),
-                (spread, -0.25),
-                (spread, 0.25),
-                (spread - 0.5, 0.75),
-                (start, 0.75),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let x = center[0] + dx * along - dy * across;
-                let y = center[1] + dy * along + dx * across;
-                if index == 0 {
-                    ticks.move_to(x, y);
-                } else {
-                    ticks.line_to(x, y);
-                }
-            }
-            ticks.close();
-        }
-        if let Some(path) = ticks.finish() {
-            self.stroke_path_rounded(
-                &path,
-                LineStyle {
-                    color: sight_backing(primary_color),
-                    width_px: 1.4,
-                },
-            );
-            self.fill_path(&path, primary_color);
-        }
-        self.sight_dot(
-            center,
-            1.0,
-            if locked { alert_color } else { primary_color },
-        );
+        let sight_color = if locked { alert_color } else { primary_color };
 
-        let bracket_color = if locked {
-            scale_alpha(alert_color, 0.78)
-        } else {
-            scale_alpha(primary_color, 0.26 + charge * 0.32)
-        };
-        for start in [-FRAC_PI_2 - 0.28, FRAC_PI_2 - 0.28] {
+        // 4 diagonal quarter-circle aperture arcs (leaving clean open cardinal channels).
+        for quad in [0.0_f32, FRAC_PI_2, PI, 3.0 * FRAC_PI_2] {
             self.sight_arc(
                 ArcGeometry {
                     center,
-                    radius: gauge_r,
-                    start,
-                    sweep: 0.56,
+                    radius: spread,
+                    start: quad + 0.34,
+                    sweep: 0.88,
                 },
-                bracket_color,
-                1.3,
+                scale_alpha(sight_color, if locked { 0.96 } else { 0.86 }),
+                1.35,
             );
         }
 
-        // Both side gauges fill upward from their lower ends.
+        // 4 crisp directional chevrons at the cardinal axes that tighten inward on target lock.
+        let chev_r = spread + if locked { 1.4 * scale } else { 3.2 * scale };
+        let chev_d = 3.2 * scale;
+        let chev_w = 2.6 * scale;
+        let mut chevrons = PathBuilder::new();
+        for (dx, dy) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)] {
+            let px = -dy;
+            let py = dx;
+            let tip_x = center[0] + dx * (chev_r - chev_d);
+            let tip_y = center[1] + dy * (chev_r - chev_d);
+            let tail_x = center[0] + dx * chev_r;
+            let tail_y = center[1] + dy * chev_r;
+            chevrons.move_to(tail_x + px * chev_w, tail_y + py * chev_w);
+            chevrons.line_to(tip_x, tip_y);
+            chevrons.line_to(tail_x - px * chev_w, tail_y - py * chev_w);
+        }
+        if let Some(path) = chevrons.finish() {
+            self.stroke_sight(&path, sight_color, 1.45);
+        }
+
+        // Pinpoint center dot with crisp dark contrast halo.
+        self.sight_dot(center, 1.25, sight_color);
+
+        // Right-hand charge gauge and left-hand thermal gauge, both filling upward from their lower ends.
+        let charge_color = if charge >= 0.99 {
+            primary_color
+        } else {
+            lerp_rgba(alert_color, primary_color, charge)
+        };
         let heat_color = lerp_rgba(primary_color, alert_color, heat);
         for (start, sweep, amount, color) in [
-            (PI - 0.55, 1.10, charge, primary_color),
-            (0.55, -1.10, heat, heat_color),
+            (0.55, -1.10, charge, charge_color),
+            (PI - 0.55, 1.10, heat, heat_color),
         ] {
             let track = ArcGeometry {
                 center,
@@ -1399,15 +1385,17 @@ impl VectorCanvas {
                 start,
                 sweep,
             };
-            self.sight_arc(track, scale_alpha(color, 0.25), 1.3);
-            self.sight_arc(
-                ArcGeometry {
-                    sweep: sweep * amount,
-                    ..track
-                },
-                color,
-                1.5,
-            );
+            self.sight_arc(track, scale_alpha(color, 0.24), 1.35);
+            if amount > 0.01 {
+                self.sight_arc(
+                    ArcGeometry {
+                        sweep: sweep * amount,
+                        ..track
+                    },
+                    color,
+                    1.75,
+                );
+            }
         }
 
         if let Some(progress) = feedback

@@ -161,14 +161,14 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
     let macro_var = 0.88 + 0.24 * lattice_fbm(vec3f(i.world.x * 0.08, 0.0, i.world.z * 0.08));
     base *= macro_var * mix(0.65, 1.0, i.ao);
 
-    // Wet Puddle Cavity Pooling: water gathers strictly inside lowest height-map depressions.
+    // Wet Puddle Cavity Pooling: water gathers smoothly inside lowest height-map depressions.
     let effective_wet = clamp(f.weather.w, 0.0, 1.0);
-    let puddle_noise = lattice_fbm(vec3f(i.world.x * 0.11, 0.25, i.world.z * 0.11));
-    let puddle_thresh = puddle_level * effective_wet * (0.55 + 0.90 * puddle_noise) + (1.0 - i.ao) * 0.24 * effective_wet;
-    let dampness = clamp(smoothstep(puddle_thresh + 0.18, puddle_thresh - 0.04, blended_h) * effective_wet, 0.0, 1.0);
-    let flat_slope = smoothstep(0.75, 0.94, ns.y);
-    let puddle_mask = smoothstep(puddle_thresh + 0.035, puddle_thresh - 0.035, blended_h)
-        * smoothstep(0.05, 0.25, effective_wet)
+    let puddle_noise = lattice_fbm(vec3f(i.world.x * 0.09, 0.25, i.world.z * 0.09));
+    let puddle_thresh = puddle_level * effective_wet * (0.50 + 0.85 * puddle_noise) + (1.0 - i.ao) * 0.22 * effective_wet;
+    let dampness = clamp(smoothstep(puddle_thresh + 0.20, puddle_thresh - 0.05, blended_h) * effective_wet, 0.0, 1.0);
+    let flat_slope = smoothstep(0.78, 0.95, ns.y);
+    let puddle_mask = smoothstep(puddle_thresh + 0.075, puddle_thresh - 0.065, blended_h)
+        * smoothstep(0.08, 0.30, effective_wet)
         * flat_slope;
 
     // Porous darkening on damp mud/asphalt rims + flat ripple-perturbed water meniscus in puddles.
@@ -201,12 +201,13 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
     var ssr_weight = 0.0;
     if puddle_mask > 0.001 {
         let fresnel = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
-        let refl_w = puddle_mask * clamp(0.14 + 0.82 * fresnel, 0.0, 0.92);
+        let refl_w = puddle_mask * clamp(fresnel * 1.15, 0.02, 0.84);
+        let refl_occ = ao * mix(0.45, 0.90, sun_vis);
         if f.extra.x > 0.5 {
             let ripple = vec2f(r1, r2) * 0.002 * puddle_mask;
-            color = mix(color, textureSampleLevel(planar, clamp_sampler, i.pos.xy / f.viewport.xy + ripple + n.xz * 0.025, 0.0).rgb, refl_w);
+            color = mix(color, textureSampleLevel(planar, clamp_sampler, i.pos.xy / f.viewport.xy + ripple + n.xz * 0.025, 0.0).rgb * refl_occ, refl_w);
         } else {
-            let puddle_refl = puddle_ibl_reflection(i.world, n, v, 0.045, puddle_mask);
+            let puddle_refl = puddle_ibl_reflection(i.world, n, v, 0.06, puddle_mask) * refl_occ;
             color = mix(color, puddle_refl, refl_w);
             ssr_weight = refl_w;
         }
@@ -214,9 +215,9 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
 
     color *= mix(0.72, 1.0, ao);
     color = apply_atmosphere_fog(i.world, color, z);
-    let dryness = (1.0 - dampness) * (0.80 + 0.25 * blended_h);
-    let base_heat = max(terrain_u.tint.a, 0.155);
-    let dry_heat = base_heat * thermal_emissivity(n, v, rough, metal, ao) * (0.85 + 0.45 * dryness);
-    let heat = mix(dry_heat, dry_heat * 0.62, puddle_mask);
+    let dryness = (1.0 - dampness) * (0.72 + 0.36 * blended_h);
+    let base_heat = max(terrain_u.tint.a, 0.115);
+    let dry_heat = base_heat * thermal_emissivity(n, v, rough, metal, ao) * (0.76 + 0.52 * dryness);
+    let heat = mix(dry_heat, dry_heat * 0.58, puddle_mask);
     return output_ssr(color, heat, z, ssr_weight, 1.0);
 }

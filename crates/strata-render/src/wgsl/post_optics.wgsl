@@ -13,13 +13,15 @@ fn luma(c: vec3f) -> f32 {
     return dot(c, vec3f(0.2126, 0.7152, 0.0722));
 }
 
-fn soft_bloom_threshold(c: vec3f) -> vec3f {
+fn soft_bloom_threshold_at(c: vec3f, threshold: f32, knee: f32) -> vec3f {
     let peak = max(c.r, max(c.g, c.b));
-    let threshold = 1.45;
-    let knee = 0.65;
     let soft = clamp(peak - threshold + knee, 0.0, 2.0 * knee);
     let contrib = max(peak - threshold, (soft * soft) / max(4.0 * knee, 0.0001));
     return c * (contrib / max(peak, 0.0001));
+}
+
+fn soft_bloom_threshold(c: vec3f) -> vec3f {
+    return soft_bloom_threshold_at(c, 1.45, 0.65);
 }
 
 // 5-tap Karis-averaged Dual-Kawase downsample for fast, firefly-free bloom extraction.
@@ -34,18 +36,13 @@ fn soft_bloom_threshold(c: vec3f) -> vec3f {
     let c3 = sample_src(uv + vec2f(-px.x,  px.y));
     let c4 = sample_src(uv + vec2f( px.x,  px.y));
 
-    var s0 = c0;
-    var s1 = c1;
-    var s2 = c2;
-    var s3 = c3;
-    var s4 = c4;
-    if f.optics.x != 1.0 {
-        s0 = soft_bloom_threshold(c0);
-        s1 = soft_bloom_threshold(c1);
-        s2 = soft_bloom_threshold(c2);
-        s3 = soft_bloom_threshold(c3);
-        s4 = soft_bloom_threshold(c4);
-    }
+    let thresh = select(1.45, 0.42, f.optics.x == 1.0);
+    let knee = select(0.65, 0.35, f.optics.x == 1.0);
+    let s0 = soft_bloom_threshold_at(c0, thresh, knee);
+    let s1 = soft_bloom_threshold_at(c1, thresh, knee);
+    let s2 = soft_bloom_threshold_at(c2, thresh, knee);
+    let s3 = soft_bloom_threshold_at(c3, thresh, knee);
+    let s4 = soft_bloom_threshold_at(c4, thresh, knee);
 
     // Karis weights suppress single-pixel HDR specular fireflies cleanly.
     let w0 = 0.5 / (1.0 + luma(s0));
@@ -143,10 +140,10 @@ fn display_linear(c: vec3f) -> vec3f {
 }
 
 fn iron(h: f32) -> vec3f {
-    let stops = array<f32, 7>(0.0, 0.18, 0.36, 0.54, 0.70, 0.86, 1.0);
+    let stops = array<f32, 7>(0.0, 0.16, 0.34, 0.52, 0.70, 0.86, 1.0);
     let colors = array<vec3f, 7>(
-        vec3f(2, 2, 10), vec3f(38, 13, 76), vec3f(118, 23, 135), vec3f(191, 32, 62),
-        vec3f(234, 97, 18), vec3f(255, 204, 43), vec3f(255, 255, 239)
+        vec3f(4, 4, 18), vec3f(24, 14, 78), vec3f(82, 22, 134), vec3f(178, 30, 88),
+        vec3f(236, 98, 16), vec3f(255, 206, 48), vec3f(255, 255, 244)
     );
     var j = 0u;
     while j < 5u && h > stops[j + 1u] { j++; }
@@ -164,8 +161,8 @@ fn thermal_view(i: Screen, last_mip: f32) -> vec3f {
     let mean = dot(radiance, vec4f(0.25));
     let deviation = radiance - mean;
     let sigma = sqrt(dot(deviation, deviation) * 0.25);
-    let black = clamp(0.24 * mean - 0.18 * sigma, 0.010, 0.036);
-    let span = clamp(0.28 + mean * 0.48 + sigma * 2.1, 0.32, 0.96);
+    let black = clamp(0.015 + 0.14 * mean - 0.10 * sigma, 0.014, 0.044);
+    let span = clamp(0.52 + mean * 0.34 + sigma * 1.05, 0.52, 0.92);
     let px = 1.0 / vec2f(textureDimensions(thermal));
     let dx = vec2f(px.x, 0.);
     let dy = vec2f(0., px.y);
@@ -174,13 +171,13 @@ fn thermal_view(i: Screen, last_mip: f32) -> vec3f {
                   + textureSampleLevel(thermal, linear, i.uv + dx, 0.0).r
                   + textureSampleLevel(thermal, linear, i.uv - dy, 0.0).r
                   + textureSampleLevel(thermal, linear, i.uv + dy, 0.0).r;
-    let sharpened = raw + 0.22 * (raw - 0.25 * neighbors);
-    let sensor = (ign(i.pos.xy + floor(f.eye.w * 60.0) * 0.7549) - 0.5) * 0.013;
-    let column = (ign(vec2f(floor(i.pos.x), 3.0)) - 0.5) * 0.005;
+    let sharpened = raw + 0.36 * (raw - 0.25 * neighbors);
+    let sensor = (ign(i.pos.xy + floor(f.eye.w * 60.0) * 0.7549) - 0.5) * 0.012;
+    let column = (ign(vec2f(floor(i.pos.x), 3.0)) - 0.5) * 0.004;
     let h_lin = clamp((sharpened - black) * f.optics.z / span + sensor + column, 0.0, 1.0);
-    // Military FLIR AGC response lifts cool structures/terrain into legible tonal gradation without washing cold sky.
-    let h = pow(h_lin, 0.76);
-    var phosphor = vec3f(h) * mix(vec3f(0.94, 0.96, 1.0), vec3f(1.0), h);
+    // Preserve deep cool sky/water/terrain separation while lifting warm hulls into rich WHOT/Ironbow thermal range.
+    let h = clamp(pow(h_lin, 0.88), 0.0, 1.0);
+    var phosphor = vec3f(pow(h, 0.98)) * mix(vec3f(0.89, 0.94, 1.0), vec3f(1.0), h);
     if f.optics.x > 2.5 {
         phosphor = iron(h);
     }
@@ -256,10 +253,10 @@ fn filtered(uv: vec2f) -> vec3f {
 // horizontal sun/detonation flare triggered on ultra-bright (> 6.0) HDR highlights (`bloom`).
 @fragment fn glare_filter(i: Screen) -> @location(0) vec4f {
     let uv = i.uv;
-    let kawase_bloom = max(textureSampleLevel(source, linear, uv, 0.0).rgb - select(0.0, 0.28, f.optics.x == 1.0), vec3f(0.0));
+    let kawase_bloom = max(textureSampleLevel(source, linear, uv, 0.0).rgb - select(0.0, 0.14, f.optics.x == 1.0), vec3f(0.0));
     let flare_mip = min(2.0, max(f.stage3b.z - 1.0, 0.0));
     var streak = vec3f(0.0);
-    let flare_thresh = select(4.5, 0.65, f.optics.x == 1.0);
+    let flare_thresh = select(4.5, 1.35, f.optics.x == 1.0);
     for (var j = 1; j <= 8; j++) {
         let off = vec2f(f32(j * j) * 2.2 / max(f.viewport.x, 1.0), 0.0);
         let tap_l = textureSampleLevel(bloom, linear, clamp(uv - off, vec2f(0.001), vec2f(0.999)), flare_mip).rgb;
@@ -297,16 +294,16 @@ fn filtered(uv: vec2f) -> vec3f {
     }
 
     let log_luma = textureSampleLevel(bloom, linear, uv, last_mip).a;
-    let gain = f.optics.z * clamp(inverseSqrt(exp2(log_luma) * adapted_exp + 0.022), 0.50, 5.2);
-    let x = max(0.0, luma(c) * gain * 1.95);
-    let y = x / (1.0 + 0.90 * x);
+    let gain = f.optics.z * clamp(inverseSqrt(exp2(log_luma) * adapted_exp + 0.028), 0.48, 4.6);
+    let x = max(0.0, luma(c) * gain * 2.18);
+    let y = x / (1.0 + 0.95 * x);
     let grain = ign(i.pos.xy + floor(f.eye.w * 60.0) * 0.7549) - 0.5;
-    let signal = clamp(pow(0.92 * y, 1.08) + grain * mix(0.036, 0.004, min(y, 1.0)), 0.0, 1.0);
-    let shadow = vec3f(0.014, 0.10, 0.036) * smoothstep(0.01, 0.18, signal);
-    let green = mix(shadow, vec3f(0.16, 0.80, 0.31), smoothstep(0.06, 0.68, signal));
-    let mint = mix(green, vec3f(0.80, 0.99, 0.85), smoothstep(0.64, 0.98, signal));
-    let scan = 0.992 + 0.008 * cos(i.pos.y * 3.14159);
-    let edge = 1.0 - 0.28 * smoothstep(0.28, 0.73, length(r * vec2f(0.94, 1.0)));
+    let signal = clamp(pow(0.98 * y, 1.04) + grain * mix(0.044, 0.005, min(y, 1.0)), 0.0, 1.0);
+    let shadow = vec3f(0.010, 0.052, 0.022) * smoothstep(0.008, 0.16, signal);
+    let green = mix(shadow, vec3f(0.13, 0.76, 0.32), smoothstep(0.04, 0.66, signal));
+    let mint = mix(green, vec3f(0.80, 0.99, 0.88), smoothstep(0.62, 0.97, signal));
+    let scan = 0.988 + 0.012 * cos(i.pos.y * 3.14159);
+    let edge = 1.0 - 0.34 * smoothstep(0.32, 0.76, length(r * vec2f(0.92, 1.0)));
     return vec4f(display_linear(mint) * scan * edge * vignette, 1.0);
 }
 

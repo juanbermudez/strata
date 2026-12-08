@@ -721,7 +721,24 @@ impl Graph {
         q: &g::Queue,
         bytes: &[u8],
     ) -> Result<TextureHandle, String> {
-        let (width, height, pixels) = crate::ibl::decode_radiance_hdr(bytes)?;
+        self.register_hdr_texture_scaled(d, q, bytes, [1.0, 1.0, 1.0])
+    }
+
+    pub(crate) fn register_hdr_texture_scaled(
+        &mut self,
+        d: &g::Device,
+        q: &g::Queue,
+        bytes: &[u8],
+        rgb_scale: [f32; 3],
+    ) -> Result<TextureHandle, String> {
+        let (width, height, mut pixels) = crate::ibl::decode_radiance_hdr(bytes)?;
+        if rgb_scale != [1.0, 1.0, 1.0] {
+            for px in &mut pixels {
+                px[0] *= rgb_scale[0];
+                px[1] *= rgb_scale[1];
+                px[2] *= rgb_scale[2];
+            }
+        }
         self.register_hdr_pixels(d, q, width, height, pixels)
     }
 

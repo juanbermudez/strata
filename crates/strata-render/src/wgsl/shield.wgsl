@@ -53,8 +53,8 @@ fn casing_basis(angle: f32) -> mat3x3f {
         let aligned = select(fallback, -fallback, dot(fallback, across) < 0.0);
         let end_on = smoothstep(0.96, 0.998, abs(dot(axis, view_dir)));
         let side = normalize(mix(across / max(length(across), 1e-5), aligned, end_on));
-        let plume_length = e.origin.w * 5.6;
-        let plume_radius = e.origin.w * 1.05;
+        let plume_length = e.origin.w * 4.6;
+        let plume_radius = e.origin.w * 1.65;
         let u = v.uv.y;
         let ribbon_offset = axis * (u * plume_length);
         // Crossfade the foreshortened ribbon into a nozzle-facing disk centered at the exit.
@@ -63,7 +63,7 @@ fn casing_basis(angle: f32) -> mat3x3f {
         local = vec3f(v.pos.x, u, end_on);
     } else if kind == 7 {
         let basis = casing_basis(e.param.y * 9.0);
-        w += (basis[0] * v.pos.x + basis[1] * (v.pos.y * 0.30)) * e.origin.w;
+        w += (basis[0] * v.pos.x + basis[1] * (v.pos.y * 0.35)) * e.origin.w;
     } else if kind>=9 && kind<=12 {
         let dir = e.axis.xyz-origin;
         let across = normalize(cross(normalize(dir), normalize(f.eye.xyz-origin))+right*0.00001);

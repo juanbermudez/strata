@@ -49,40 +49,54 @@ fn thruster_plume(i: FxVary, e: Effect, pixel_width: vec2f) -> FxSample {
     let u = clamp(i.uv.y, 0.0, 1.0);
     let r = abs(i.local.x);
     let end_on = i.local.z;
-    let width = mix(0.46, 0.14, pow(u, 0.85)) + 0.07 * sin(3.14159 * smoothstep(0.0, 0.24, u));
-    let core_w = width * 0.58;
-    let fade = 1.0 - smoothstep(0.70, 1.0, u);
-    let edge_noise = lattice_fbm(vec3f(u * 34.0 - f.eye.w * 18.0, r * 11.0, e.origin.x + e.origin.z));
-    let shear_width = width * (1.32 + 0.24 * edge_noise);
-    let shear = (1.0 - smoothstep(width * 0.62, shear_width, r)) * (0.72 + 0.28 * edge_noise);
-    let core = 1.0 - smoothstep(core_w * 0.38, core_w, r);
-    let throat = core * (1.0 - smoothstep(0.02, 0.14, u));
 
-    // Standing compression cells with a slight oscillation around their rest positions.
-    let flicker = 0.035 * sin(f.eye.w * 28.0 + e.param.y * 12.0);
-    let axial = abs(fract(u * 5.2 - flicker) - 0.5) * 1.65;
-    let diamond = r / max(core_w, 0.05) + axial;
-    let aa = clamp((pixel_width.x / max(core_w, 0.05) + pixel_width.y * 8.58) * 0.55, 0.025, 0.24);
-    let resolved = 1.0 - smoothstep(0.06, 0.19, pixel_width.y);
-    let cells = smoothstep(0.045, 0.075, u) * (1.0 - smoothstep(0.73, 0.80, u));
-    let shock = (1.0 - smoothstep(0.69 - aa, 0.69 + aa, diamond)) * cells * resolved;
-    let apex = shock * mix(0.58, 1.0, 1.0 - smoothstep(0.04, 0.61, diamond));
+    // Under-expanded rocket-booster barrel swell at the nozzle exit, pinching into supersonic shock cells.
+    let flicker = 0.06 * sin(f.eye.w * 38.0 + e.param.y * 16.0);
+    let cell_u = u * 4.2 - flicker;
+    let pinch = 0.055 * cos(cell_u * 6.2831853) * (1.0 - smoothstep(0.65, 0.96, u));
+    let barrel = 0.12 * sin(3.14159 * smoothstep(0.0, 0.26, u));
+    let width = clamp(mix(0.54, 0.16, pow(u, 0.88)) + barrel + pinch, 0.10, 0.72);
+    let core_w = width * 0.62;
+    let fade = 1.0 - smoothstep(0.66, 1.0, u);
+
+    let edge_noise = lattice_fbm(vec3f(u * 26.0 - f.eye.w * 24.0, r * 9.0, e.origin.x + e.origin.z));
+    let shear_w = width * (1.34 + 0.24 * edge_noise);
+    let shear = (1.0 - smoothstep(width * 0.50, shear_w, r)) * (0.70 + 0.30 * edge_noise);
+    let core_body = 1.0 - smoothstep(core_w * 0.30, core_w, r);
+    // Bright rocket nozzle throat ignition flare right at the bell exit.
+    let throat = (1.0 - smoothstep(0.18, 0.56, r)) * (1.0 - smoothstep(0.01, 0.16, u));
+
+    // 4 unmistakable standing Mach shock diamonds separated by translucent expansion fans.
+    let axial = abs(fract(cell_u) - 0.5) * 1.90;
+    let diamond = r / max(core_w * 0.92, 0.06) + axial;
+    let aa = clamp((pixel_width.x / max(core_w, 0.06) + pixel_width.y * 6.2) * 0.50, 0.03, 0.26);
+    let resolved = 1.0 - smoothstep(0.14, 0.34, pixel_width.y);
+    let cell_env = smoothstep(0.03, 0.08, u) * (1.0 - smoothstep(0.72, 0.88, u));
+    let shock = (1.0 - smoothstep(0.76 - aa, 0.76 + aa, diamond)) * cell_env * resolved;
+    let apex = shock * mix(0.65, 1.35, 1.0 - smoothstep(0.05, 0.58, diamond));
+    let cell_dip = mix(0.48, 1.0, shock + throat);
 
     let cap_r = length(vec2f(i.local.x, u * 2.0 - 1.0));
-    let cap_core = 1.0 - smoothstep(0.18, 0.43, cap_r);
-    let cap_shear = 1.0 - smoothstep(0.38, 0.66, cap_r);
-    let core_intensity = mix(max(throat, apex) * fade, cap_core, end_on);
-    let inner = mix(core * fade, cap_core, end_on);
+    let cap_core = 1.0 - smoothstep(0.16, 0.44, cap_r);
+    let cap_shear = 1.0 - smoothstep(0.36, 0.70, cap_r);
+    let core_intensity = mix(max(throat * 1.15, apex) * fade, cap_core * 1.1, end_on);
+    let inner = mix(core_body * cell_dip * fade, cap_core, end_on);
     let outer = mix(shear * fade, cap_shear, end_on);
 
     let tint = max(e.color.rgb, vec3f(0.0));
     let warm = smoothstep(0.02, 0.70, tint.r - tint.b);
-    let white_hot = mix(vec3f(0.88, 0.96, 1.0), vec3f(1.0, 0.93, 0.76), warm);
-    let hot = mix(min(tint, vec3f(1.6)) * 1.6, white_hot, 0.72) * 3.8;
-    let veil = tint * mix(vec3f(0.27, 0.40, 0.68), vec3f(0.65, 0.35, 0.15), warm);
-    let radiance = veil + tint * (inner * 0.95) + hot * core_intensity;
-    let alpha = clamp((outer * 0.36 + inner * 0.42 + core_intensity * 0.22) * e.color.a, 0.0, 1.0);
-    return FxSample(vec4f(radiance, alpha), clamp(core_intensity * 1.15, 0.0, 1.0));
+    // Authentic small rocket-ship booster spectrum: incandescent gold-white Mach diamonds
+    // pulsing inside a rich sapphire-blue / warm amber supersonic exhaust cone.
+    let nozzle_hot = mix(vec3f(1.0, 0.94, 0.84), vec3f(1.0, 0.88, 0.62), warm);
+    let diamond_col = mix(vec3f(1.0, 0.76, 0.34), vec3f(1.0, 0.62, 0.18), warm) * 7.2;
+    let hot = mix(diamond_col, nozzle_hot * 8.2, clamp(throat + 0.22 * (1.0 - u), 0.0, 1.0));
+    let blue_sheath = vec3f(0.18, 0.44, 1.55);
+    let amber_tail = vec3f(1.45, 0.48, 0.10);
+    let sheath_col = mix(blue_sheath, amber_tail, smoothstep(0.28, 0.92, u) * (0.62 + 0.38 * warm));
+    let veil = mix(tint * 0.55, sheath_col, 0.68) * outer;
+    let radiance = veil + mix(tint, sheath_col * 1.25, 0.45) * (inner * 1.45) + hot * core_intensity;
+    let alpha = clamp((outer * 0.46 + inner * 0.42 + core_intensity * 0.32) * e.color.a, 0.0, 1.0);
+    return FxSample(vec4f(radiance, alpha), clamp(max(core_intensity, inner * 0.85) * 1.25, 0.0, 1.0));
 }
 
 fn cloud(i: FxVary, e: Effect) -> vec4f {

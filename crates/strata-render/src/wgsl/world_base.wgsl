@@ -292,8 +292,9 @@ fn local_lighting(world: vec3f, n: vec3f, v: vec3f, base: vec3f, metal: f32, rou
 }
 
 fn thermal_emissivity(n: vec3f, v: vec3f, rough: f32, metal: f32, ao: f32) -> f32 {
-    let contour = 0.72 + 0.22 * pow(max(dot(n, v), 0.0), 0.7) + 0.08 * clamp(n.y, -0.5, 1.0);
-    return contour * mix(0.74, 1.10, rough) * mix(1.0, 0.77, metal) * mix(0.70, 1.0, ao);
+    let nv = clamp(dot(n, v), 0.0, 1.0);
+    let contour = 0.54 + 0.34 * pow(nv, 0.72) + 0.12 * clamp(n.y, -0.4, 1.0);
+    return contour * mix(0.66, 1.12, rough) * mix(1.0, 0.72, metal) * mix(0.56, 1.04, ao);
 }
 
 fn irradiance(n: vec3f) -> vec3f {

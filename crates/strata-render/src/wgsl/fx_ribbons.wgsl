@@ -19,19 +19,25 @@ fn brass_casing(i: FxVary, e: Effect, pixel_width: vec2f) -> FxSample {
     let half_vec = view_dir + sun_dir;
     let h = half_vec / max(length(half_vec), 1e-5);
     let ndl = max(dot(n, sun_dir), 0.0);
-    let glint = pow(max(dot(n, h), 0.0), 46.0) * ndl;
+    let ndv = max(dot(n, view_dir), 0.0);
+    let ndh = max(dot(n, h), 0.0);
+    let sheen = pow(ndh, 14.0) * (0.35 + 0.65 * ndl);
+    let glint = pow(ndh, 58.0) * (0.45 + 0.55 * ndl);
 
-    let brass = clamp(e.color.rgb, vec3f(0.05), vec3f(0.86, 0.66, 0.30));
-    let tarnish = max(rim_groove, 0.36 * smoothstep(0.77, 0.94, x));
-    let metal = brass * mix(vec3f(1.0), vec3f(0.50, 0.36, 0.22), tarnish);
+    let brass = clamp(e.color.rgb, vec3f(0.08, 0.05, 0.02), vec3f(0.84, 0.62, 0.26));
+    let tarnish = max(rim_groove, 0.40 * smoothstep(0.76, 0.94, x));
+    let metal = brass * mix(vec3f(1.0), vec3f(0.46, 0.32, 0.18), tarnish);
     let reflected = reflect(-view_dir, n);
-    let sky = mix(f.horizon.rgb, f.zenith.rgb, smoothstep(0.0, 0.88, reflected.y));
-    let ground = f.horizon.rgb * vec3f(0.11, 0.09, 0.07);
-    let environment = mix(ground, sky, smoothstep(-0.24, 0.26, reflected.y));
-    let radiance = metal * (environment * 0.90 + f.sun.rgb * (0.06 * ndl + 1.05 * glint));
+    let sky_env = max(mix(f.horizon.rgb, f.zenith.rgb, smoothstep(0.0, 0.85, reflected.y)), vec3f(0.18, 0.20, 0.22));
+    let ground_env = max(f.horizon.rgb * vec3f(0.14, 0.11, 0.09), vec3f(0.03, 0.025, 0.02));
+    let environment = mix(ground_env, sky_env * 1.75, smoothstep(-0.22, 0.24, reflected.y));
+    let fresnel_col = mix(metal, vec3f(0.96, 0.86, 0.64), pow(1.0 - ndv, 3.0) * 0.45);
+    let spec_band = mix(metal, vec3f(1.0, 0.93, 0.74), 0.45) * (0.58 * sheen + 2.10 * glint);
+    let sun_lit = max(f.sun.rgb, vec3f(0.95, 0.88, 0.76));
+    let radiance = fresnel_col * environment + sun_lit * (metal * 0.12 * ndl + spec_band * 0.65);
     let alpha = coverage * clamp(e.color.a, 0.0, 1.0);
-    let warmth = mix(0.58, 0.18, clamp(e.param.y * 0.45, 0.0, 1.0));
-    let thermal_profile = mix(0.48, 0.90, z * z * z);
+    let warmth = mix(0.64, 0.20, clamp(e.param.y * 0.45, 0.0, 1.0));
+    let thermal_profile = mix(0.46, 0.92, z * z * z);
     let heat = warmth * thermal_profile * alpha;
     return FxSample(vec4f(radiance, alpha), heat);
 }

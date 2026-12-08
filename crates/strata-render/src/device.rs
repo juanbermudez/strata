@@ -253,6 +253,17 @@ impl WgpuRenderer {
             .register_hdr_texture(&self.device, &self.queue, bytes)
     }
 
+    /// Decode a 32-bit Radiance RGBE `.hdr` panorama, apply linear RGB exposure/tint scaling,
+    /// and upload it to the GPU as linear `Rgba16Float`.
+    pub fn register_hdr_texture_scaled(
+        &mut self,
+        bytes: &[u8],
+        rgb_scale: [f32; 3],
+    ) -> Result<TextureHandle, String> {
+        self.graph
+            .register_hdr_texture_scaled(&self.device, &self.queue, bytes, rgb_scale)
+    }
+
     /// Bind a global 2×2 tileable micro-detail normal & roughness atlas used by
     /// PBR materials with `detail_strength > 0.0` (Reoriented Normal Mapping).
     pub fn set_micro_detail_atlas(

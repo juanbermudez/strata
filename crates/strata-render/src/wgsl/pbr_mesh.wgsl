@@ -37,17 +37,26 @@ fn water_surface(i: Vary) -> Output {
     }
     let wash = 0.5 + 0.5 * sin(depth * 93.0 - f.eye.w * 1.7 + n.x * 3.0);
     let foam = (1.0 - smoothstep(0.012, 0.080, depth)) * smoothstep(0.5, 0.95, wash);
-    let trough_ao = 0.78 + 0.22 * clamp(n.y, 0.0, 1.0);
-    let illumination = (irradiance(n) / 3.14159 + f.sun.rgb * max(dot(n, sun), 0.0) * shadow) * trough_ao;
-    var color = mix(mix(body, vec3f(0.52, 0.60, 0.59), foam * 0.58) * illumination, reflection * trough_ao, fresnel)
-              + direct_glint * max(mat.water.w, 0.0);
-    let horizon_ray = normalize(vec3f(-v.x, 0.015, -v.z));
-    // Single prefiltered cube sample matches the horizon mist without running procedural mountain noise per water pixel.
-    let horizon_col = mix(f.horizon.rgb, textureSampleLevel(env, clamp_sampler, horizon_ray, 4.5).rgb, 0.42);
-    let horizon_fade = clamp(1.0 - exp(-max(dist - 110.0, 0.0) * 0.0022), 0.0, 0.90) * mix(0.35, 1.0, pow(1.0 - clamp(v.y, 0.0, 1.0), 2.2));
-    color = mix(color, horizon_col, horizon_fade);
-    let heat = mix(0.145 - 0.018 * depth + 0.032 * n.x + 0.022 * n.z, 0.072, fresnel * 0.72);
-    return output_ssr(apply_atmosphere_fog(i.world, color, z), heat, z, clamp(fresnel * 0.95, 0., 1.), 1.);
+    let chop_crest = smoothstep(0.12, 0.28, length(n.xz)) * (1.0 - smoothstep(55.0, 260.0, dist)) * 0.20;
+    let trough_ao = 0.58 + 0.42 * clamp(n.y, 0.0, 1.0);
+    let wave_slope_shade = clamp(0.76 + 0.48 * dot(n.xz, normalize(sun.xz + vec2f(0.001))), 0.45, 1.35);
+    let illumination = (irradiance(n) / 3.14159 + f.sun.rgb * max(dot(n, sun), 0.0) * shadow) * trough_ao * wave_slope_shade;
+    let water_body = mix(body, vec3f(0.62, 0.70, 0.72), clamp(foam * 0.58 + chop_crest, 0.0, 0.68));
+    var color = mix(water_body * illumination, reflection * trough_ao * 0.92, fresnel * 0.88)
+              + direct_glint * max(mat.water.w, 0.0) * 1.55;
+    let horizon_ray = normalize(vec3f(-v.x, 0.002, -v.z));
+    // Sample prefiltered sky cube right at the shoreline veil so distant water dissolves seamlessly into horizon mist.
+    let env_horizon = textureSampleLevel(env, clamp_sampler, horizon_ray, 1.2).rgb;
+    let horizon_col = mix(env_horizon, f.horizon.rgb, 0.18);
+    let dist_fade = clamp(1.0 - exp(-max(dist - 190.0, 0.0) * 0.0018), 0.0, 0.90) * mix(0.24, 1.0, pow(1.0 - clamp(v.y, 0.0, 1.0), 2.5));
+    let edge_fade = smoothstep(560.0, 1320.0, dist);
+    let horizon_fade = clamp(max(dist_fade, edge_fade), 0.0, 1.0);
+    let fogged = apply_atmosphere_fog(i.world, color, min(z, 260.0));
+    color = mix(fogged, horizon_col, horizon_fade);
+    let wave_th = (n.x * 0.016 + n.z * 0.009) * (1.0 - smoothstep(45.0, 320.0, dist));
+    let water_heat = mix(0.098 - 0.014 * depth + wave_th, 0.062, fresnel * 0.55);
+    let heat = mix(water_heat, 0.072, horizon_fade);
+    return output_ssr(color, heat, z, clamp(fresnel * (1.0 - horizon_fade) * 0.92, 0., 1.), 1.);
 }
 
 fn shade(i: Vary, ground: bool) -> Output {
@@ -161,27 +170,27 @@ fn shade(i: Vary, ground: bool) -> Output {
         if face <= 0.0 {
             continue;
         }
-        let grain = lattice_noise(delta * 2.3 + s.pr.xyz);
-        let r = max(d + 0.18 * (2.0 * grain - 1.0), 0.0);
+        let grain = lattice_noise(delta * 2.5 + s.pr.xyz);
+        let r = max(d + 0.22 * (2.0 * grain - 1.0), 0.0);
         let mask = face * (1.0 - smoothstep(1.35, 1.5, d));
-        let pit = mask * (1.0 - smoothstep(0.40, 0.75, r));
-        let rim = mask * smoothstep(0.55, 0.73, r) * (1.0 - smoothstep(0.81, 0.99, r));
-        let soot = mask * (1.0 - smoothstep(0.90, 1.45, r));
-        base *= 1.0 - 0.28 * soot;
-        base = mix(base, base * 0.09, pit);
-        base = mix(base, vec3f(0.54, 0.52, 0.48), rim);
-        ao *= 1.0 - 0.60 * pit;
-        rough = mix(mix(rough, 0.82, pit), 0.28, rim);
-        metal = mix(mix(metal, 0.05, pit), 0.85, rim);
+        let pit = mask * (1.0 - smoothstep(0.42, 0.76, r));
+        let rim = mask * smoothstep(0.52, 0.74, r) * (1.0 - smoothstep(0.84, 1.04, r));
+        let soot = mask * (1.0 - smoothstep(0.88, 1.48, r));
+        base *= 1.0 - 0.52 * soot;
+        base = mix(base, vec3f(0.012, 0.010, 0.010), pit * 0.96);
+        base = mix(base, vec3f(0.76, 0.74, 0.70), rim);
+        ao *= 1.0 - 0.72 * pit;
+        rough = mix(mix(rough, 0.88, pit), 0.20, rim);
+        metal = mix(mix(metal, 0.04, pit), 0.94, rim);
 
         let radial = vec3f(dot(p.r0.xyz, delta), dot(p.r1.xyz, delta), dot(p.r2.xyz, delta));
         let tangent = radial - ns * dot(ns, radial);
-        let wall = mask * smoothstep(0.16, 0.42, r) * (1.0 - smoothstep(0.52, 0.76, r));
-        n = normalize(n + tangent / max(length(tangent), 0.0001) * (0.16 * rim - 0.28 * wall));
-        let core = pit * (1.0 - smoothstep(0.22, 0.66, r)) * max(s.heat, 0.0);
+        let wall = mask * smoothstep(0.14, 0.44, r) * (1.0 - smoothstep(0.54, 0.78, r));
+        n = normalize(n + tangent / max(length(tangent), 0.0001) * (0.28 * rim - 0.44 * wall));
+        let core = pit * (1.0 - smoothstep(0.24, 0.72, r)) * max(s.heat, 0.0);
         let age = max(s.age, 0.0);
-        scar_glow = max(scar_glow, core * (0.32 + 0.68 * grain) * exp(-age * 0.28));
-        scar_heat = max(scar_heat, core * exp(-age * 0.06));
+        scar_glow = max(scar_glow, core * (0.42 + 0.58 * grain) * exp(-age * 0.28));
+        scar_heat = max(scar_heat, min(core * 1.15 * exp(-age * 0.06), 1.0));
     }
 
     let z = distance_z(i.world);
@@ -235,14 +244,21 @@ fn shade(i: Vary, ground: bool) -> Output {
         ssr_weight = clamp((1.0 - smoothstep(0.05, 0.28, rough)) * fres * 0.55, 0.0, 0.65);
     }
     let emission_map = textureSample(emissive, surf_sampler, uv).rgb;
-    color+=mat.emission.rgb*emission_map;
+    let base_emit = mat.emission.rgb * emission_map;
+    color += base_emit;
     // The accent mask opts a surface into per-instance emission.
     let accent_tint = select(base, mat.emission.rgb, any(mat.emission.rgb>vec3f(0)));
-    color+=accent_tint*emission_map*max(p.m1.w, 0.)*i.accent;
-    color*=mix(0.72, 1., clamp(ao, 0., 1.));
-    color += vec3f(5.2, 0.68, 0.045) * scar_glow;
-    let ambient_base = select(mat.factors.z, max(mat.factors.z, 0.145), mat.factors.z > 0.04);
-    let heat = max(scar_heat, max(ambient_base, p.m0.z) * thermal_emissivity(n, v, rough, metal, ao));
+    let inst_emit = accent_tint * emission_map * max(p.m1.w, 0.) * i.accent;
+    color += inst_emit;
+    color *= mix(0.72, 1., clamp(ao, 0., 1.));
+    let slag_col = mix(vec3f(8.2, 1.05, 0.08), vec3f(14.5, 5.2, 0.85), clamp(scar_glow, 0.0, 1.0));
+    color += slag_col * scar_glow;
+    let ambient_base = select(mat.factors.z, max(mat.factors.z, 0.115), mat.factors.z > 0.04);
+    let panel_mod = mix(0.84, 1.08, clamp(dot(tex.rgb, vec3f(0.30, 0.50, 0.20)), 0.0, 1.0));
+    let emit_luma = dot(base_emit + inst_emit, vec3f(0.2126, 0.7152, 0.0722));
+    let emit_heat = clamp(emit_luma * 0.18, 0.0, 0.42);
+    let surf_heat = max(ambient_base, p.m0.z) * thermal_emissivity(n, v, rough, metal, ao) * panel_mod;
+    let heat = clamp(max(scar_heat, surf_heat + emit_heat), 0.0, 1.0);
     color = apply_atmosphere_fog(i.world, color, z);
     return output_ssr(color, heat, z, ssr_weight, 1.);
 }
