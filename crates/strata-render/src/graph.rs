@@ -941,7 +941,8 @@ impl SpotlightDesc {
         let up = if dir.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
         let (inner, outer) = self.cone_cosines();
         let fov = (2.24 * self.end_radius.atan2(self.length)).clamp(0.001, std::f32::consts::PI - 0.001);
-        let vp = Mat4::perspective_rh(fov, 1., 0.45, self.length * 1.15)
+        let near = (self.length * 0.012).clamp(0.45, 0.75);
+        let vp = Mat4::perspective_rh(fov, 1., near, self.length * 1.12)
             * Mat4::look_to_rh(self.origin, dir, up);
         SpotUniform {
             vp: vp.to_cols_array(),
@@ -1211,7 +1212,7 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
                 s.age,
                 s.rotation,
                 match s.kind {
-                    ParticleKind::Smoke | ParticleKind::ColdMist | ParticleKind::Blast => 0.26 * s.rotation.sin(),
+                    ParticleKind::Smoke | ParticleKind::ColdMist | ParticleKind::Blast => 0.11 * s.rotation.sin(),
                     _ => 0.,
                 },
             ],

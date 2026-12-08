@@ -45,12 +45,24 @@ fn water_surface(i: Vary) -> Output {
     var color = mix(water_body * illumination, reflection * trough_ao * 0.92, fresnel * 0.88)
               + direct_glint * max(mat.water.w, 0.0) * 1.55;
     if celestial_enabled() {
-        // The reflected ray already includes the two animated wave slopes.
+        // Anisotropic wave-stretched glitter path: tight horizontal azimuth column broken into
+        // crisp horizontal fiery wave glints stretching across the dark fjord surface.
         let axis = f.celestial_dir_rad.xyz;
-        let angle = atan2(length(cross(reflection_dir, axis)), dot(reflection_dir, axis));
-        let r = angle / (f.celestial_dir_rad.w + rough * 0.45);
-        let glint = exp(-1.35 * r * r) + 0.18 * exp(-1.5 * r);
-        color += f.celestial_col_str.rgb * f.celestial_col_str.w * glint * fresnel * 2.4;
+        let axis_xz = normalize(axis.xz + vec2f(1e-6));
+        let refl_xz = normalize(reflection_dir.xz + vec2f(1e-6));
+        let az_ang = atan2(axis_xz.x * refl_xz.y - axis_xz.y * refl_xz.x, dot(axis_xz, refl_xz));
+        let elev_ang = reflection_dir.y - axis.y;
+        let rad = max(f.celestial_dir_rad.w, 0.01);
+        let nx_spread = rad * 1.45 + rough * 0.24;
+        let ny_spread = rad * 4.8 + rough * 1.65;
+        let aniso_r2 = (az_ang / nx_spread) * (az_ang / nx_spread)
+            + (elev_ang / ny_spread) * (elev_ang / ny_spread);
+        let streak_wave = 0.45 + 0.55 * smoothstep(-0.04, 0.14, abs(n.z) + 0.4 * abs(n.x));
+        let hot_core = exp(-2.4 * aniso_r2) * streak_wave;
+        let soft_column = exp(-0.45 * (az_ang / (nx_spread * 2.2)) * (az_ang / (nx_spread * 2.2)))
+            * exp(-0.42 * (elev_ang / (ny_spread * 1.5)) * (elev_ang / (ny_spread * 1.5)));
+        let glint = hot_core * 1.55 + soft_column * 0.28;
+        color += f.celestial_col_str.rgb * f.celestial_col_str.w * glint * (0.28 + 0.72 * fresnel) * 2.8;
     }
     let horizon_ray = normalize(vec3f(-v.x, 0.002, -v.z));
     // Sample prefiltered sky cube right at the shoreline veil so distant water dissolves seamlessly into horizon mist.
@@ -156,13 +168,18 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
 
     var ao = i.ao*mix(1., select(textureSample(occlusion, surf_sampler, surf_uv).r, mra.b, mat.maps.z>0.5), mat.maps.y);
 
-    if mat.factors.w < 0.0 && !ground && i.world.y < 2.2 {
+    if mat.factors.w < 0.0 && !ground {
         let wall = 1.0 - smoothstep(0.35, 0.85, abs(ns.y));
-        let damp = wall * (1.0 - smoothstep(0.0, 2.2, i.world.y))
-            * (0.50 + 0.50 * lattice_noise(i.world * vec3f(1.5, 0.65, 1.5)));
-        base *= 1.0 - 0.18 * damp;
-        rough = mix(rough, max(0.05, rough * 0.72), damp);
-        ao *= 1.0 - 0.12 * damp * (1.0 - tex.g);
+        if wall > 0.05 {
+            // Vertical rainwater/soot streaks + damp ground-splash weathering (2 fast lookups vs 6 FBM reads).
+            let streak_n = lattice_noise(i.world * vec3f(0.92, 0.16, 0.92) + vec3f(2.1, 0.0, 5.7));
+            let damp = wall * (1.0 - smoothstep(0.0, 3.6, i.world.y)) * (0.45 + 0.55 * streak_n);
+            let patch_n = lattice_noise(i.world * 0.28 + vec3f(9.4, 1.3, 3.8));
+            let soot_streak = wall * smoothstep(0.42, 0.82, streak_n) * (0.45 + 0.55 * patch_n) * 0.24;
+            base *= (1.0 - 0.30 * damp) * (1.0 - soot_streak);
+            rough = mix(rough, max(0.08, rough * 0.68), damp);
+            ao *= (1.0 - 0.22 * damp * (1.0 - tex.g)) * (1.0 - soot_streak * 0.35);
+        }
     }
 
     var scar_glow = 0.0;

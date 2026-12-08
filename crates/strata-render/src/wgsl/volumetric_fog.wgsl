@@ -51,8 +51,10 @@
 
         let lamp = primary_spot_sample(pos);
         if lamp.w > 0.0 {
+            let spot_cos = dot(r_ws, lamp.xyz);
+            let spot_phase = 0.72 * henyey_greenstein(spot_cos, 0.62) + 0.28 * henyey_greenstein(spot_cos, -0.22);
             inscatter += f.spot_color_int.rgb * lamp.w * spot_shadow_fast(pos)
-                * henyey_greenstein(dot(r_ws, lamp.xyz), 0.62);
+                * (0.045 + spot_phase * 0.85);
         }
 
         // Nearby dynamic explosion & lamp halos scattering through mist.
@@ -66,13 +68,13 @@
             let r2 = l.pr.w * l.pr.w;
             if d2 < r2 {
                 let d = sqrt(max(d2, 0.0001));
-                let falloff = pow(1.0 - (d2 / r2), 2.0) / (2.2 + d2);
+                let falloff = pow(1.0 - (d2 / r2), 2.0) / (2.8 + d2);
                 let spot = select(
                     1.0,
-                    smoothstep(l.dc.w, min(1.0, l.dc.w + 0.12), dot(delta / d, l.dc.xyz)),
+                    smoothstep(l.dc.w, min(1.0, l.dc.w + 0.38), dot(delta / d, l.dc.xyz)),
                     dot(l.dc.xyz, l.dc.xyz) > 0.0,
                 );
-                inscatter += l.ci.rgb * l.ci.w * falloff * spot * 0.35;
+                inscatter += l.ci.rgb * l.ci.w * falloff * spot * 0.19;
             }
         }
 

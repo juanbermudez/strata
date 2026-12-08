@@ -1290,3 +1290,111 @@ fn celestial_limb_corona_and_animated_water_reflection() {
     let water_rows = 288 * 4 * 120;
     assert!(diff_pixels(&on[water_rows..], &later[water_rows..], 8) > 100);
 }
+
+#[test]
+fn night_panorama_preserves_moonlit_sky_without_crushing_to_black() {
+    let mut gpu = WgpuRenderer::open().unwrap();
+    // Pre-scaled nocturnal sky (mean ~0.009, simulating an already night-graded HDRI).
+    let dark_pano = RgbaImage::from_fn(128, 64, |x, y| {
+        let band = 0.6 + 0.4 * ((x as f32 * 0.15).sin() * (y as f32 * 0.12).cos()).abs();
+        Rgba([
+            (band * 2.0).round().max(1.0) as u8,
+            (band * 4.0).round().max(2.0) as u8,
+            (band * 9.0).round().max(4.0) as u8,
+            255,
+        ])
+    });
+    let pano = gpu.register_texture(dark_pano, false).unwrap();
+    let cam = CameraDesc::perspective(
+        Vec3::new(0., 2., 0.),
+        Vec3::new(0., 5., -10.),
+        0.75,
+        1.5,
+        0.1,
+        100.,
+    );
+    let mut f = FramePacket::scene(cam);
+    f.sky.panorama = Some(pano);
+    f.sky.horizon = Vec3::new(0.014, 0.020, 0.044);
+    f.sky.zenith = Vec3::new(0.004, 0.008, 0.022);
+    f.sky.ridge_strength = 0.;
+    f.sky.ambient_scale = 0.14;
+    f.lighting.sun = Vec3::ZERO;
+    f.optics.bloom = 0.;
+    f.optics.anamorphic = 0.;
+    f.optics.gtao_strength = 0.;
+    f.optics.ssr_strength = 0.;
+    let px = gpu
+        .validated(|g| g.render_offscreen_rgba(&f, 192, 128))
+        .unwrap();
+    let rgb = region_rgb(&px, 192, 40, 20, 152, 80);
+    let luma = region_luma(&px, 192, 40, 20, 152, 80);
+    assert!(
+        luma > 8.0 && luma < 72.0 && rgb[2] > rgb[0] + 5.0,
+        "pre-scaled night panorama must stay moonlit blue without crushing to black (rgb={rgb:?}, luma={luma:.2})"
+    );
+}
+
+#[test]
+fn grazing_spotlight_illuminates_flat_floor_without_shadow_acne() {
+    let mut gpu = WgpuRenderer::open().unwrap();
+    let asphalt = gpu
+        .register_material(MaterialDesc {
+            color: [0.32, 0.32, 0.34, 1.],
+            metallic: 0.,
+            roughness: 0.78,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut box_mesh = MeshBuilder::default();
+    box_mesh.add_beveled_box(Vec3::ONE, 0.02);
+    let mesh = gpu.register_mesh(box_mesh, asphalt).unwrap();
+    let poses = [
+        pose(Mat4::from_translation(Vec3::new(20., -0.25, 0.)) * Mat4::from_scale(Vec3::new(60., 0.5, 24.))),
+        pose(Mat4::from_translation(Vec3::new(11., 1.8, 0.)) * Mat4::from_scale(Vec3::new(1.2, 3.6, 4.0))),
+    ];
+    let cam = CameraDesc::perspective(
+        Vec3::new(16., 6.5, 18.),
+        Vec3::new(18., 0.0, 0.),
+        0.7,
+        1.5,
+        0.1,
+        120.,
+    );
+    let mut f = FramePacket::scene(cam);
+    let floor_only = [(mesh, 0, 1)];
+    let with_pillar = [(mesh, 0, 2)];
+    f.poses = &poses;
+    f.mesh_ranges = &floor_only;
+    f.sky.horizon = Vec3::new(0.010, 0.014, 0.028);
+    f.sky.zenith = Vec3::new(0.003, 0.005, 0.014);
+    f.sky.ambient_scale = 0.08;
+    f.lighting.sun = Vec3::ZERO;
+    f.optics.bloom = 0.;
+    f.optics.anamorphic = 0.;
+    f.optics.gtao_strength = 0.;
+    f.optics.ssr_strength = 0.;
+    let mut render = |f: &FramePacket| {
+        gpu.validated(|g| g.render_offscreen_rgba(f, 240, 160))
+            .unwrap()
+    };
+    let dark = region_luma(&render(&f), 240, 110, 74, 165, 96);
+    let spot = [SpotlightDesc {
+        origin: Vec3::new(0.5, 3.4, 0.0),
+        direction: Vec3::new(1.0, -0.06, 0.0).normalize(),
+        length: 76.,
+        end_radius: 15.,
+        inner_cone_ratio: 0.42,
+        color: Vec3::new(0.92, 0.97, 1.12),
+        intensity: 14000.,
+        density: 0.,
+    }];
+    f.spotlights = &spot;
+    let lit = region_luma(&render(&f), 240, 110, 74, 165, 96);
+    f.mesh_ranges = &with_pillar;
+    let shadowed = region_luma(&render(&f), 240, 110, 74, 165, 96);
+    assert!(
+        lit > dark + 35.0 && shadowed < lit * 0.45,
+        "grazing spotlight must illuminate flat floor cleanly and cast pillar shadow (dark={dark:.2}, lit={lit:.2}, shadowed={shadowed:.2})"
+    );
+}

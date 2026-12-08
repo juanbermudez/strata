@@ -3,19 +3,70 @@ fn cone(i: FxVary, e: Effect, scene_z: f32) -> vec4f {
     let view_cos = max(-(f.view * vec4f(rd, 0.0)).z, 1e-4);
     let axis = normalize(e.axis.xyz);
     let reach = e.axis.w;
-    let radius = e.origin.w;
-    // Bound the integration interval by the cone's sphere, far faces and opaque depth.
-    let center = e.origin.xyz + 0.5 * reach * axis - f.eye.xyz;
-    let along = dot(center, rd);
-    let perp = center - rd * along;
-    let chord = sqrt(max(0.25 * reach * reach + radius * radius - dot(perp, perp), 0.0));
-    let start = max(0.0, along - chord);
-    let end = min(min(along + chord, distance(i.w, f.eye.xyz)), scene_z / view_cos);
-    let stride = max(0.0, end - start) / 24.0;
+    let t_max = min(distance(i.w, f.eye.xyz), scene_z / view_cos);
+
+    // Exact analytic ray-cone intersection clipped to axial slab [0, reach] and [0, t_max].
+    // Keeps all 16 march steps packed inside the true beam chord (even narrow 1m near-muzzle chords),
+    // eliminating bounding-sphere undersampling stipple completely.
+    let co = f.eye.xyz - e.origin.xyz;
+    let dv = dot(rd, axis);
+    let cv = dot(co, axis);
+    var slab_lo = 0.0;
+    var slab_hi = t_max;
+    if abs(dv) > 1e-6 {
+        let ts0 = -cv / dv;
+        let ts1 = (reach - cv) / dv;
+        slab_lo = max(0.0, min(ts0, ts1));
+        slab_hi = min(t_max, max(ts0, ts1));
+    } else if cv < 0.0 || cv > reach {
+        return vec4f(0.0);
+    }
+    if slab_lo >= slab_hi {
+        return vec4f(0.0);
+    }
+    let c2 = e.param.z * e.param.z;
+    let qa = dv * dv - c2;
+    let qb = dv * cv - dot(rd, co) * c2;
+    let qc = cv * cv - dot(co, co) * c2;
+    var start = slab_lo;
+    var end = slab_hi;
+    if qa < -1e-6 {
+        let disc = qb * qb - qa * qc;
+        if disc <= 0.0 { return vec4f(0.0); }
+        let sd = sqrt(disc);
+        start = max(slab_lo, (-qb + sd) / qa);
+        end = min(slab_hi, (-qb - sd) / qa);
+    } else if qa > 1e-6 {
+        let disc = qb * qb - qa * qc;
+        if disc > 0.0 {
+            let sd = sqrt(disc);
+            let r_lo = (-qb - sd) / qa;
+            let r_hi = (-qb + sd) / qa;
+            if dv >= 0.0 {
+                start = max(slab_lo, r_hi);
+            } else {
+                end = min(slab_hi, r_lo);
+            }
+        }
+    } else if abs(qb) > 1e-6 {
+        let tr = -0.5 * qc / qb;
+        if qb > 0.0 {
+            start = max(slab_lo, tr);
+        } else {
+            end = min(slab_hi, tr);
+        }
+    } else if qc < 0.0 {
+        return vec4f(0.0);
+    }
+    if end <= start {
+        return vec4f(0.0);
+    }
+
+    let stride = (end - start) / 16.0;
     let jitter = ign(i.pos.xy);
     let wet = max(f.sun_dir.w, step(2.0, f.weather.x));
     var optical = 0.0;
-    for (var j = 0; j < 24; j++) {
+    for (var j = 0; j < 16; j++) {
         let t = start + (f32(j) + jitter) * stride;
         let w = f.eye.xyz + rd * t;
         let rel = w - e.origin.xyz;
@@ -25,18 +76,18 @@ fn cone(i: FxVary, e: Effect, scene_z: f32) -> vec4f {
         if h <= 0.0 || h >= 1.0 || cosine <= e.param.z { continue; }
         var vis = 1.0;
         if e.param.w > 0.5 && f.spot_params.w > 0.5 { vis = spot_shadow_fast(w); }
-        let dust = lattice_noise(w * 3.7 + vec3f(0.0, f.eye.w * 0.24, 0.0));
-        let streak = lattice_noise(vec3f((w.x - w.y * 0.18) * 24.0, w.y * 1.7 + f.eye.w * 13.0, w.z * 18.0));
-        let media = 0.80 + 0.35 * dust + wet * 0.42 * smoothstep(0.64, 0.89, streak);
+        let air = lattice_noise(w * vec3f(2.2, 1.5, 2.2) + vec3f(0.0, f.eye.w * (0.16 + wet * 1.85), 0.0));
+        let media = 0.86 + 0.22 * air + wet * 0.16 * smoothstep(0.62, 0.90, air);
         let profile = eval_spot_ies(cosine, e.param.y, e.param.z);
-        let core = 5.0 * (1.0 - smoothstep(0.0, 0.04, h));
+        let core = 0.85 * (1.0 - smoothstep(0.0, 0.065, h));
         optical += stride * vis * media * profile * (1.0 + core)
             * smoothstep(0.0, 1.2, scene_z - t * view_cos)
-            * (1.0 - smoothstep(0.82, 1.0, h)) / (1.0 + 0.018 * s * s);
+            * (1.0 - smoothstep(0.76, 1.0, h)) / (1.0 + 0.014 * s * s);
     }
-    // Incident photons travel along axis; outgoing photons travel toward the eye.
-    let phase = henyey_greenstein(dot(-rd, axis), 0.62);
-    return vec4f(e.color.rgb * (0.16 + 4.0 * phase), 1.0 - exp(-optical * e.color.a));
+    // Dual-lobe Mie scattering phase (forward halo + back/side water-droplet scatter).
+    let cos_phase = dot(-rd, axis);
+    let phase = 0.72 * henyey_greenstein(cos_phase, 0.65) + 0.28 * henyey_greenstein(cos_phase, -0.25);
+    return vec4f(e.color.rgb * (0.24 + 4.2 * phase), 1.0 - exp(-optical * e.color.a));
 }
 
 fn rain_streak(i: FxVary, e: Effect) -> vec4f {

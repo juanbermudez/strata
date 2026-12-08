@@ -302,10 +302,10 @@ fn direct(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metal: f32, r: f32) -> vec3
 fn eval_spot_ies(cos_theta: f32, cos_inner: f32, cos_outer: f32) -> f32 {
     let t = clamp((cos_theta - cos_outer) / max(1.0 - cos_outer, 1e-7), 0.0, 1.0);
     let inner = clamp((cos_inner - cos_outer) / max(1.0 - cos_outer, 1e-7), 0.005, 0.995);
-    let hot = pow(smoothstep(inner, 1.0, t), 1.4);
-    let spill = 0.38 * pow(smoothstep(0.0, 0.7 * inner, t), 1.65);
-    let ring = 1.0 - smoothstep(0.0, 0.12, abs(t / inner - 0.76));
-    return hot + spill + 0.075 * ring;
+    let hot = pow(smoothstep(inner * 0.82, 1.0, t), 1.35);
+    let spill = 0.42 * pow(smoothstep(0.0, 0.76 * inner, t), 1.45);
+    let ring = 1.0 - smoothstep(0.0, 0.14, abs(t / inner - 0.80));
+    return hot + spill + 0.095 * ring;
 }
 
 // xyz points towards the lamp, w is radiance per unit lamp color.
@@ -318,7 +318,7 @@ fn primary_spot_sample(w: vec3f) -> vec4f {
     let axial = max(-dot(delta, f.spot_dir_cos.xyz), 0.0) / f.spot_origin_range.w;
     if cosine <= f.spot_dir_cos.w || axial >= 1.0 { return vec4f(0.0); }
     let profile = eval_spot_ies(cosine, f.spot_params.x, f.spot_dir_cos.w);
-    return vec4f(l, profile * f.spot_color_int.w * (1.0 - smoothstep(0.82, 1.0, axial)) / (1.0 + d2));
+    return vec4f(l, profile * f.spot_color_int.w * (1.0 - smoothstep(0.78, 1.0, axial)) / (1.0 + d2));
 }
 
 fn spot_shadow_coord(w: vec3f) -> vec3f {
@@ -329,14 +329,20 @@ fn spot_shadow_coord(w: vec3f) -> vec3f {
 
 fn spot_shadow_fast(w: vec3f) -> f32 {
     let p = spot_shadow_coord(w);
-    if p.z < 0.0 { return 1.0; }
-    return textureSampleCompareLevel(spot_shadow, pcf, p.xy, p.z - 0.000025);
+    if any(p.xy < vec2f(0.002)) || any(p.xy > vec2f(0.998)) || p.z <= 0.0001 || p.z >= 0.9999 {
+        return 1.0;
+    }
+    return textureSampleCompareLevel(spot_shadow, pcf, p.xy, p.z - 0.00008);
 }
 
 fn spot_shadow_visibility(w: vec3f, n: vec3f, nl: f32, screen_pos: vec2f) -> f32 {
-    let p = spot_shadow_coord(w + n * mix(0.018, 0.003, clamp(nl, 0.0, 1.0)));
-    if p.z < 0.0 { return 1.0; }
-    let texel = 1.35 / vec2f(textureDimensions(spot_shadow));
+    let nl_c = clamp(nl, 0.0, 1.0);
+    let p = spot_shadow_coord(w + n * mix(0.055, 0.008, nl_c));
+    if any(p.xy < vec2f(0.002)) || any(p.xy > vec2f(0.998)) || p.z <= 0.0001 || p.z >= 0.9999 {
+        return 1.0;
+    }
+    let texel = 1.45 / vec2f(textureDimensions(spot_shadow));
+    let z_bias = mix(0.00028, 0.000045, nl_c);
     let rotation = ign(screen_pos) * 6.2831853;
     let cs = cos(rotation);
     let sn = sin(rotation);
@@ -344,7 +350,7 @@ fn spot_shadow_visibility(w: vec3f, n: vec3f, nl: f32, screen_pos: vec2f) -> f32
     for (var j = 0; j < 5; j++) {
         let d = VOGEL5[j];
         let offset = vec2f(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
-        vis += textureSampleCompareLevel(spot_shadow, pcf, p.xy + offset * texel, p.z - 0.000025);
+        vis += textureSampleCompareLevel(spot_shadow, pcf, p.xy + offset * texel, p.z - z_bias);
     }
     return vis * 0.2;
 }

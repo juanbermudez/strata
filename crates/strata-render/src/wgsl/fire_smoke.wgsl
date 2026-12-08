@@ -169,7 +169,12 @@ fn cloud(i: FxVary, e: Effect) -> vec4f {
     // and linger through the turbulent fiery fireball core (frames 5..15) before billowing into charcoal smoke.
     let last_f = f32(total_frames - 1u);
     var frame_f = age * last_f;
-    if !is_smoke && total_frames >= 32u {
+    if is_smoke && total_frames >= 16u {
+        // Give every smoke puff a birth-stable starting frame and advance calmly across a 12-frame
+        // slice of the looping sheet so plumes billow heavily instead of racing through 64 frames.
+        let start_f = fract(abs(e.param.z) * 7.31 + 0.13) * f32(total_frames);
+        frame_f = start_f + age * 12.0;
+    } else if !is_smoke && total_frames >= 32u {
         let start_f = 5.0;
         if kind == 3 {
             // Flame tongues stay inside the active incandescent turbulent frames (5..14).
@@ -180,8 +185,8 @@ fn cloud(i: FxVary, e: Effect) -> vec4f {
             frame_f = start_f + pow(age, 1.55) * (last_f - start_f - 4.0);
         }
     }
-    let idx0 = min(u32(floor(frame_f)), total_frames - 1u);
-    let idx1 = min(idx0 + 1u, total_frames - 1u);
+    let idx0 = select(min(u32(floor(frame_f)), total_frames - 1u), u32(floor(frame_f)) % total_frames, is_smoke);
+    let idx1 = select(min(idx0 + 1u, total_frames - 1u), (idx0 + 1u) % total_frames, is_smoke);
     let blend = fract(frame_f);
 
     let dimensions = select(min(min(textureDimensions(explo_rlt), textureDimensions(explo_bbf)), textureDimensions(explo_fire)),
@@ -190,12 +195,19 @@ fn cloud(i: FxVary, e: Effect) -> vec4f {
     var uv0 = flipbook_uv(idx0, local_uv, cols, rows, inset);
     var uv1 = flipbook_uv(idx1, local_uv, cols, rows, inset);
 
-    // Sample RLT first and early-out transparent cell margins BEFORE fetching BBF, Fire, or evaluating lights!
+    let border = select(1.0 - smoothstep(0.76, 1.0, r), 1.0 - smoothstep(0.56, 0.98, r), is_smoke);
+    // Sample RLT first and early-out transparent cell margins BEFORE optical-flow resampling, BBF, Fire, or lights!
     var rlt: vec4f;
     if is_smoke {
-        let guide = textureSampleLevel(smoke_rlt, pyro_sampler, uv0, 0.0).rgb;
-        let bottom = textureSampleLevel(smoke_bbf, pyro_sampler, uv0, 0.0).r;
-        let flow = vec2f(guide.r - guide.g, bottom - guide.b) * 0.035;
+        let s0 = textureSampleLevel(smoke_rlt, pyro_sampler, uv0, 0.0);
+        let s1 = textureSampleLevel(smoke_rlt, pyro_sampler, uv1, 0.0);
+        if max(s0.a, s1.a) * e.color.a * border < 0.004 {
+            return vec4f(0.0);
+        }
+        // Symmetric dual-frame tangent advection eliminates integer-frame stepping pops without pre-early-out BBF reads.
+        let f0 = vec2f(s0.r - s0.g, 0.5 - s0.b);
+        let f1 = vec2f(s1.r - s1.g, 0.5 - s1.b);
+        let flow = 0.5 * (f0 + f1) * 0.016;
         uv0 = flipbook_uv(idx0, local_uv + blend * flow, cols, rows, inset);
         uv1 = flipbook_uv(idx1, local_uv + (blend - 1.0) * flow, cols, rows, inset);
         rlt = mix(
@@ -211,7 +223,6 @@ fn cloud(i: FxVary, e: Effect) -> vec4f {
         );
     }
 
-    let border = 1.0 - smoothstep(0.76, 1.0, r);
     let alpha = clamp(rlt.a * e.color.a * border, 0.0, 1.0);
     if alpha < 0.005 {
         return vec4f(0.0);
@@ -316,8 +327,10 @@ fn cloud(i: FxVary, e: Effect) -> vec4f {
     let lamp = primary_spot_sample(i.w);
     if lamp.w > 0.0 {
         let l_ts = vec3f(dot(lamp.xyz, t_right), dot(lamp.xyz, t_up), dot(lamp.xyz, cam_fwd));
-        radiance += soot_albedo * eval_six_way(l_ts, rlt.rgb, bbf.rgb)
-            * f.spot_color_int.rgb * lamp.w * spot_shadow_fast(i.w);
+        let spot_scatter = eval_six_way(l_ts, rlt.rgb, bbf.rgb) + bbf.g * 0.22;
+        let bounded_spot = lamp.w * (0.18 / (1.0 + 0.042 * lamp.w));
+        radiance += soot_albedo * spot_scatter
+            * f.spot_color_int.rgb * bounded_spot * spot_shadow_fast(i.w);
     }
 
     if !is_smoke {

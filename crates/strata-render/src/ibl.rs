@@ -383,7 +383,10 @@ pub(crate) fn diffuse(
         let mut color = if panorama.is_some() && daylight < 1. {
             let target = sky.horizon.lerp(sky.zenith, smooth(y.abs() / 0.72));
             let luminance = color.dot(Vec3::new(0.2126, 0.7152, 0.0722));
-            (target * color / (1. + luminance)).lerp(color, daylight)
+            let norm_chroma = (color / luminance.max(0.004)).clamp(Vec3::splat(0.30), Vec3::splat(1.75));
+            let cloud_mod = Vec3::splat(0.60).lerp(norm_chroma, smooth((luminance - 0.0005) / 0.0055));
+            let cloud_detail = 0.48 + 0.88 * (luminance / (0.015 + luminance));
+            (target * cloud_mod * cloud_detail).lerp(color, daylight)
         } else {
             color
         };

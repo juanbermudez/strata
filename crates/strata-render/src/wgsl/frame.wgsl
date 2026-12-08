@@ -176,33 +176,66 @@ fn sky_daylight() -> f32 {
 fn panorama_exposure(pano: vec3f, y: f32) -> vec3f {
     let tint = mix(f.horizon.rgb, f.zenith.rgb, smoothstep(0.0, 0.72, abs(y)));
     let luminance = dot(pano, vec3f(0.2126, 0.7152, 0.0722));
-    let night = tint * (pano / (1.0 + luminance));
+    // Preserve cloud contrast for both raw and pre-scaled nocturnal panoramas without crushing to black.
+    let norm_chroma = clamp(pano / max(luminance, 0.004), vec3f(0.30), vec3f(1.75));
+    let cloud_mod = mix(vec3f(0.60), norm_chroma, smoothstep(0.0005, 0.006, luminance));
+    let cloud_detail = 0.48 + 0.88 * (luminance / (0.015 + luminance));
+    let night = tint * cloud_mod * cloud_detail;
     return mix(night, pano, sky_daylight());
 }
 
 fn celestial_disc(d: vec3f, background: vec3f, time: f32) -> vec3f {
     let axis = f.celestial_dir_rad.xyz;
     let rad = f.celestial_dir_rad.w;
+    let light = f.celestial_col_str.rgb * f.celestial_col_str.w;
+    var sky = background;
+
+    // Wide twilight horizon bloom centered directly beneath the eclipsed disc.
+    let az_cos = dot(normalize(d.xz + vec2f(1e-6)), normalize(axis.xz + vec2f(1e-6)));
+    let az_spread = exp(-max(0.0, 1.0 - az_cos) * 5.8);
+    let low_band = exp(-pow(max(d.y + 0.015, 0.0) / 0.14, 1.55));
+    let upper_veil = exp(-max(0.0, 1.0 - az_cos) * 1.9) * exp(-pow(max(d.y - 0.05, 0.0) / 0.34, 1.3));
+    let dusk_tint = mix(vec3f(0.36, 0.10, 0.42), light, 0.55);
+    sky += light * az_spread * low_band * 0.26 + dusk_tint * upper_veil * 0.055;
+
+    // Fast single-hash wispy dusk cloud bands catching subtle eclipse scatter.
+    if d.y > 0.025 && d.y < 0.64 {
+        let inv_h = 1.0 / (d.y + 0.24);
+        let cp = vec2f(d.x * inv_h * 1.4 + time * 0.004, d.z * inv_h * 1.4);
+        let c0 = noise2d_grad_xy(cp * vec2f(1.9, 0.90)).x;
+        let c1 = 0.5 + 0.5 * sin(cp.x * 5.2 + cp.y * 2.4 + c0 * 3.1);
+        let wisp = smoothstep(0.48, 0.84, c0 * 0.72 + c1 * 0.28) * smoothstep(0.025, 0.16, d.y) * (1.0 - smoothstep(0.34, 0.64, d.y));
+        let cloud_edge = wisp * (0.35 + 0.65 * az_spread);
+        sky = mix(sky, sky * 0.72 + dusk_tint * (0.040 + 0.070 * az_spread), cloud_edge * 0.42);
+    }
+
     let angle = atan2(length(cross(d, axis)), dot(d, axis));
     let r = angle / rad;
-    if r > 10.0 { return background; }
-    let light = f.celestial_col_str.rgb * f.celestial_col_str.w;
+    if r > 10.0 { return sky; }
     let up = select(vec3f(0, 1, 0), vec3f(0, 0, 1), abs(axis.y) > 0.99);
     let right = normalize(cross(axis, up));
     let xy = vec2f(dot(d, right), dot(d, cross(right, axis))) / sin(rad);
-    let limb = smoothstep(-0.85, 0.95, dot(xy, vec2f(0.72, -0.69)));
-    let corona = exp(-max(0.0, r - 1.0) * 1.35);
-    var sky = background + light * corona * (0.13 + 0.25 * limb);
-    let edge = smoothstep(0.92, 0.96, r);
-    if r < 0.96 {
+    let limb = smoothstep(-0.78, 0.92, dot(xy, vec2f(0.68, -0.73)));
+    let opposite_limb = smoothstep(-0.20, 0.96, dot(xy, vec2f(-0.72, 0.69)));
+    let corona = exp(-max(0.0, r - 1.0) * 1.85) + 0.22 * exp(-max(0.0, r - 1.0) * 0.58);
+    sky += light * corona * (0.10 + 0.24 * limb);
+    let edge = smoothstep(0.93, 0.975, r);
+    if r < 0.975 {
         let normal = vec3f(xy, sqrt(max(0.0, 1.0 - dot(xy, xy))));
-        let maria = fbm(normal * 6.0) + 0.2 * noise(normal * 29.0);
-        sky = mix((f.zenith.rgb + light * 0.008) * (0.10 + 0.22 * maria), sky, edge);
+        let maria = fbm(normal * 6.5) + 0.22 * noise(normal * 31.0);
+        let core_glow = (f.zenith.rgb * 0.45 + light * 0.012) * (0.14 + 0.30 * maria)
+            + light * 0.045 * smoothstep(0.45, 0.95, r) * limb;
+        sky = mix(core_glow, sky, edge);
     }
-    let rim = exp(-pow((r - 0.98) / mix(0.035, 0.11, limb), 2.0));
-    let tint = mix(light * vec3f(0.48, 0.25, 1.0) + light.r * vec3f(0.0, 0.0, 0.16),
-                   light + light.r * vec3f(0.28, 0.16, 0.012), limb);
-    return sky + tint * rim * mix(0.25, 3.2, limb) * (1.0 + 0.025 * sin(time * 1.4));
+    // Crisp incandescent lower-right solar crescent + delicate violet-magenta opposite limb.
+    let rim_w = mix(0.026, 0.072, limb);
+    let rim = exp(-pow((r - 0.985) / rim_w, 2.0));
+    let inner_crescent = exp(-pow((r - 0.96) / 0.042, 2.0)) * pow(limb, 1.6);
+    let cool_rim = vec3f(0.72, 0.28, 0.95) * (0.35 + 0.65 * opposite_limb) * max(light.r, max(light.g, light.b));
+    let warm_rim = light * vec3f(1.25, 0.85, 0.42) + vec3f(0.35, 0.14, 0.02) * light.r;
+    let tint = mix(cool_rim, warm_rim, limb);
+    let shimmer = 1.0 + 0.02 * sin(time * 1.4);
+    return sky + (tint * rim * mix(0.36, 3.6, limb) + warm_rim * inner_crescent * 1.45) * shimmer;
 }
 
 fn sky_background(d: vec3f) -> vec3f {
@@ -233,14 +266,16 @@ fn sky_background(d: vec3f) -> vec3f {
     return sky + f.sun.rgb * pow(max(dot(d, f.sun_dir.xyz), 0.), 700.);
 }
 
-// Height and azimuth slope from the same four lattice samples per octave.
+// Height and azimuth slope from 5 multifractal ridged octaves for sharp craggy alpine silhouettes.
 // The circle and its tangent are continuous through the azimuth wrap.
 fn ridge_profile(circle: vec2f, tangent: vec2f, layer: f32) -> vec2f {
-    var frequency = 2.6 + layer * 1.15;
+    var frequency = 2.8 + layer * 1.3;
     var p = circle * frequency + vec2f(5.3, 1.9) * layer;
     var profile = vec2f(0.0);
-    var amp = 0.54;
-    for (var j = 0; j < 4; j++) {
+    var amp = 0.51;
+    var weight = 1.0;
+    let octaves = select(4, 5, layer < 0.5);
+    for (var j = 0; j < octaves; j++) {
         let cell = bitcast<vec2u>(vec2i(floor(p)));
         let seed = cell.x * 1597334677u + cell.y * 3812015801u;
         var h = seed + vec4u(0u, 1597334677u, 3812015801u, 1114383182u);
@@ -253,9 +288,11 @@ fn ridge_profile(circle: vec2f, tangent: vec2f, layer: f32) -> vec2f {
         let diff = vec2f(mix(corners.y - corners.x, corners.w - corners.z, u.y), rows.y - rows.x);
         let slope = dot(diff * 6.0 * t * (1.0 - t), tangent) * frequency;
         let ridge = 1.0 - abs(value);
-        profile += amp * vec2f(ridge*ridge, -4.0 * ridge * sign(value) * slope);
-        p = 2.19 * p + vec2f(8.3, 2.9);
-        frequency *= 2.19;
+        let sharp = ridge * ridge * weight;
+        profile += amp * vec2f(sharp, -4.0 * ridge * weight * sign(value) * slope);
+        weight = clamp(0.40 + 0.78 * ridge, 0.30, 1.0);
+        p = 2.14 * p + vec2f(8.3, 2.9);
+        frequency *= 2.14;
         amp *= 0.49;
     }
     return profile;
@@ -352,19 +389,34 @@ fn sky_color(d: vec3f, screen_filter: bool) -> vec4f {
     }
     let circle = d.xz / max(length(d.xz), 0.0001);
     let tangent = vec2f(-circle.y, circle.x);
-    let heights = array<vec2f, 3>(vec2f(0.020, 0.146), vec2f(0.005, 0.088), vec2f(-0.006, 0.046));
+    let heights = array<vec2f, 3>(vec2f(0.014, 0.165), vec2f(0.003, 0.102), vec2f(-0.006, 0.052));
     let original = sky;
     let az_coord = atan2(circle.x, -circle.y);
     let sun_dir = normalize(f.sun_dir.xyz);
-    let sun_lit_color = f.sun.rgb * 0.24;
-    let shadow_amb = mix(f.horizon.rgb, max(f.zenith.rgb, f.horizon.rgb * vec3f(0.42, 0.60, 0.92)), 0.52);
+    let day = sky_daylight();
+    let sun_lit_color = f.sun.rgb * mix(0.11, 0.28, day);
+    let shadow_amb = mix(f.horizon.rgb, max(f.zenith.rgb, f.horizon.rgb * vec3f(0.45, 0.56, 0.88)), 0.58);
+    // Carve an iconic V-shaped fjord valley directly beneath the celestial disc so peaks soar on both flanks.
+    var valley_scale = 1.0;
+    var valley_side = 0.0;
+    var celestial_dir = sun_dir;
+    if celestial_enabled() {
+        let cel_xz = normalize(f.celestial_dir_rad.xz + vec2f(1e-6));
+        let cel_cos = dot(circle, cel_xz);
+        let notch = exp(-max(0.0, 1.0 - cel_cos) * 14.0);
+        let flanks = exp(-pow(max(0.0, 1.0 - cel_cos) - 0.16, 2.0) / 0.045);
+        valley_scale = mix(1.0 + 0.38 * flanks, 0.26, notch);
+        valley_side = clamp(dot(tangent, cel_xz), -1.0, 1.0);
+        celestial_dir = normalize(f.celestial_dir_rad.xyz);
+    }
     for (var j = 0; j < 3; j++) {
         let range = heights[j];
         let layer = f32(j);
-        if d.y > range.x + range.y * 1.14 + 0.01 {
+        let layer_valley = mix(valley_scale, 1.0, layer * 0.22);
+        if d.y > range.x + range.y * layer_valley * 1.25 + 0.015 {
             continue;
         }
-        let profile = range.y * ridge_profile(circle, tangent, layer);
+        let profile = range.y * layer_valley * ridge_profile(circle, tangent, layer);
         let h = range.x + profile.x;
         let offset = d.y - h;
         var width = 0.004;
@@ -374,37 +426,49 @@ fn sky_color(d: vec3f, screen_filter: bool) -> vec4f {
         let mask = 1.0 - smoothstep(-width, width, offset);
         if mask > 0.0 {
             let depth_below_crest = max(h - d.y, 0.0);
-            // Steep downslope-oriented coordinates create realistic vertical/diagonal alpine rock ribs & gullies.
-            let slope_flow = az_coord * (22.0 + layer * 10.0) + depth_below_crest * sign(profile.y) * 14.0 + layer * 4.1;
-            let cp = vec2f(slope_flow, depth_below_crest * (15.0 + layer * 6.0) + layer * 2.7);
+            // Smooth diagonal downslope coordinates produce organic jagged granite ribs & snow gullies (never vertical stripes).
+            let smooth_dir = clamp(profile.y * 1.4, -1.1, 1.1);
+            let slope_flow = az_coord * (14.0 + layer * 5.0) + depth_below_crest * smooth_dir * 20.0 + layer * 4.1;
+            let cp = vec2f(slope_flow, depth_below_crest * (44.0 + layer * 14.0) + layer * 2.7);
             let crag_g = alpine_crag_relief(cp);
             let crag = crag_g.x;
-            // Macro peak ridgeline drives primary sunlit vs shadowed mountain faces; fine crags add rocky facets.
             let ridge_slope = clamp(profile.y * 2.2, -2.4, 2.4);
-            let eff_sx = ridge_slope * 0.78 + clamp(crag_g.y, -1.6, 1.6) * 0.34;
-            let eff_sy = clamp(crag_g.z, -1.2, 1.2) * 0.12;
+            let eff_sx = ridge_slope * 0.72 + clamp(crag_g.y, -1.5, 1.5) * 0.32;
+            let eff_sy = clamp(crag_g.z, -1.2, 1.2) * 0.16;
             let face = normalize(vec3f(-circle.x - eff_sx * tangent.x, 0.48 + eff_sy, -circle.y - eff_sx * tangent.y));
             let ndl = max(dot(face, sun_dir), 0.0);
-            let wrap_ndl = clamp((dot(face, sun_dir) + 0.18) / 1.18, 0.0, 1.0);
+            let wrap_ndl = clamp((dot(face, sun_dir) + 0.16) / 1.16, 0.0, 1.0);
 
-            // Exposed dark alpine granite/basalt cliffs with subtle rock strata & crevice shading.
-            let rock_tone = mix(vec3f(0.052, 0.064, 0.084), vec3f(0.155, 0.170, 0.192), smoothstep(0.22, 0.84, crag));
-            let direct_rock = rock_tone * (shadow_amb * (0.50 + 0.45 * wrap_ndl) + sun_lit_color * ndl * 1.45);
+            // Stark dark volcanic/granite cliff shadow vs angular faceted faces.
+            let rock_tone = mix(vec3f(0.024, 0.026, 0.038), vec3f(0.112, 0.118, 0.138), smoothstep(0.26, 0.84, crag));
+            let direct_rock = rock_tone * (shadow_amb * (0.44 + 0.44 * wrap_ndl) + sun_lit_color * ndl * 1.55);
 
-            // Crisp wind-blown snowpacks clinging to upper peaks, sunlit ridges, and erosion gullies.
-            let snow_line = 0.064 - 0.014 * layer;
-            let gully_snow = smoothstep(0.45, 0.85, crag) * 0.024;
-            let snow_elev = smoothstep(snow_line, snow_line + 0.045, d.y + gully_snow - depth_below_crest * 0.25);
-            let snow_mask = snow_elev * (0.28 + 0.72 * smoothstep(0.05, 0.65, ndl + 0.22 * crag)) * select(0.45, 1.0, j <= 1);
-            let snow_col = mix(shadow_amb * vec3f(0.74, 0.84, 1.06), sun_lit_color * vec3f(1.08, 1.05, 1.00) + shadow_amb * 0.48, clamp(ndl * 1.20, 0.0, 1.0));
-            let rock = mix(direct_rock, snow_col, clamp(snow_mask, 0.0, 0.86))
-                + ridge_light * exp(-160.0 * depth_below_crest) * (0.018 + 0.08 * snow_mask);
+            // Diagonal snow couloirs clinging to steep gullies & high upper crests (restrained at night).
+            let snow_line = (0.058 - 0.012 * layer) * layer_valley;
+            let gully_snow = smoothstep(0.48, 0.86, crag) * 0.032;
+            let snow_elev = smoothstep(snow_line, snow_line + 0.048, d.y + gully_snow - depth_below_crest * 0.30);
+            let couloir = smoothstep(0.38, 0.82, crag) * (0.36 + 0.64 * smoothstep(0.05, 0.60, ndl + 0.22 * crag));
+            let snow_mask = snow_elev * couloir * select(0.50, 1.0, j <= 1) * mix(0.42, 0.86, day);
+            let snow_col = mix(
+                shadow_amb * vec3f(0.68, 0.72, 0.94),
+                sun_lit_color * vec3f(1.06, 1.03, 0.98) + shadow_amb * 0.42,
+                clamp(ndl * 1.25, 0.0, 1.0),
+            );
+            var rock = mix(direct_rock, snow_col, clamp(snow_mask, 0.0, 0.82));
+            if celestial_enabled() {
+                // Dramatic warm-crimson/amber rim grazing the valley-facing inner alpine walls.
+                let cel_ndl = max(dot(face, celestial_dir), 0.0);
+                let crest_rim = exp(-115.0 * depth_below_crest);
+                let flank_rim = smoothstep(-0.1, 0.75, eff_sx * valley_side) * exp(-28.0 * depth_below_crest);
+                let rim_energy = f.celestial_col_str.rgb * f.celestial_col_str.w;
+                rock += rim_energy * (crest_rim * (0.035 + 0.10 * snow_mask) + flank_rim * 0.042 + cel_ndl * 0.018 * (0.35 + 0.65 * snow_mask));
+                rock += ridge_light * crest_rim * (0.045 + 0.11 * snow_mask);
+            }
 
-            // Realistic atmospheric aerial perspective: clear jagged peaks, misty fjord foothills near water.
-            let base_mist = 1.0 - smoothstep(-0.004, 0.042 + 0.020 * (2.0 - layer), d.y);
-            let mist = clamp((0.46 - 0.15 * layer) + base_mist * (0.38 + 0.10 * (2.0 - layer)), 0.0, 0.88);
+            // Keep upper jagged granite peaks crisp; concentrate misty fjord haze near the waterline.
+            let base_mist = 1.0 - smoothstep(-0.004, 0.036 + 0.016 * (2.0 - layer), d.y);
+            let mist = clamp((0.18 - 0.06 * layer) * mix(0.55, 1.0, day) + base_mist * (0.34 + 0.10 * (2.0 - layer)), 0.0, 0.78);
 
-            // Crisp, restrained alpine thermal signature (cool granite ridges + cold snow crests, never bubbly).
             let crag_th = (crag - 0.5) * 0.018 + clamp(-ridge_slope * 0.35, -0.5, 0.5) * 0.014 - snow_mask * 0.022;
             let thermal_band = clamp(0.088 + 0.014 * layer + crag_th, 0.050, 0.145);
             sky = mix(sky, vec4f(mix(rock, haze, mist), thermal_band), mask);
