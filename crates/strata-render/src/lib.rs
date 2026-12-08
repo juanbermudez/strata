@@ -176,6 +176,8 @@ pub struct MaterialDesc {
     pub subsurface: f32,
     /// Alpha-test discard threshold (`0.0` = opaque backface-culled; `> 0.0` = double-sided alpha cutout).
     pub alpha_cutoff: f32,
+    /// Opt out of directional and spotlight shadow-map passes (e.g. distant backdrop silhouettes, flat decals, or emissive panes).
+    pub no_shadow: bool,
 }
 impl Default for MaterialDesc {
     fn default() -> Self {
@@ -202,6 +204,7 @@ impl Default for MaterialDesc {
             detail_strength: 0.,
             subsurface: 0.,
             alpha_cutoff: 0.,
+            no_shadow: false,
         }
     }
 }

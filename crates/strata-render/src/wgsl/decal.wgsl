@@ -114,7 +114,12 @@ struct DecalVary {
     let l = f.sun_dir.xyz;
 
     let ss_ao_contact = sample_ao_contact(i.pos.xy);
-    let sun_vis = visibility(world, n, max(dot(n, l), 0.0), scene_z, i.pos.xy) * ss_ao_contact.y;
+    let nl_sun = max(dot(n, l), 0.0);
+    var csm_vis = 0.0;
+    if nl_sun > 0.0 {
+        csm_vis = visibility(world, n, nl_sun, scene_z, i.pos.xy);
+    }
+    let sun_vis = csm_vis * ss_ao_contact.y;
     var color = direct(n, v, l, base, metal, rough) * f.sun.rgb * sun_vis;
 
     color += local_lighting(world, n, v, base, metal, rough, i.pos.xy);

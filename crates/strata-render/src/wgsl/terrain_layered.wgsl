@@ -38,10 +38,6 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
 }
 
 @fragment fn terrain_layered(i: Vary) -> Output {
-    if f.misc.x == 1.0 && i.world.y < f.horizon.w {
-        discard;
-    }
-
     let ns = normalize(i.n);
     let t = normalize(i.t.xyz);
     let bt = cross(ns, t) * i.t.w;
@@ -188,8 +184,13 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
 
     let nv = max(dot(n, v), 0.001);
     let l = f.sun_dir.xyz;
+    let nl_sun = max(dot(n, l), 0.0);
     let ss_ao_contact = sample_ao_contact(i.pos.xy);
-    let sun_vis = visibility(i.world, n, max(dot(n, l), 0.0), z, i.pos.xy) * ss_ao_contact.y;
+    var csm_vis = 0.0;
+    if nl_sun > 0.0 {
+        csm_vis = visibility(i.world, n, nl_sun, z, i.pos.xy);
+    }
+    let sun_vis = csm_vis * ss_ao_contact.y;
     var color = direct(n, v, l, base, metal, rough) * f.sun.rgb * sun_vis;
     color += local_lighting(i.world, n, v, base, metal, rough, i.pos.xy);
 

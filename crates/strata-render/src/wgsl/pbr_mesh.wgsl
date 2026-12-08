@@ -32,7 +32,7 @@ fn water_surface(i: Vary) -> Output {
     // A pure specular GGX lobe with the air/water normal-incidence reflectance.
     let f0 = vec3f(0.0204);
     var direct_glint = direct(n, v, sun, f0, 1.0, rough) * f.sun.rgb * shadow;
-    if dist < 260.0 || f.spot_params.w > 0.5 {
+    if dist < 160.0 {
         direct_glint += local_lighting(i.world, n, v, f0, 1.0, rough, i.pos.xy);
     }
     let wash = 0.5 + 0.5 * sin(depth * 93.0 - f.eye.w * 1.7 + n.x * 3.0);
@@ -67,10 +67,7 @@ fn water_surface(i: Vary) -> Output {
     return output_ssr(color, heat, z, clamp(fresnel * (1.0 - horizon_fade) * 0.92, 0., 1.), 1.);
 }
 
-fn shade(i: Vary, ground: bool) -> Output {
-    if f.misc.x==1. && i.world.y<f.horizon.w {
-        discard;
-    }
+fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
     let p = poses[i.index];
     let world_tri = mat.factors.w < 0. || ground;
     let space = select(i.local, i.world, world_tri);
@@ -78,10 +75,7 @@ fn shade(i: Vary, ground: bool) -> Output {
     let ns = normalize(i.n);
     let t = normalize(i.t.xyz);
     let bt = cross(ns, t)*i.t.w;
-    var tex = textureSample(albedo, surf_sampler, uv);
-    if !ground && mat.maps.w > 0.0 && tex.a < mat.maps.w {
-        discard;
-    }
+    var tex = tex_in;
     if mat.emission.w > 0.5 {
         return water_surface(i);
     }
@@ -222,13 +216,17 @@ fn shade(i: Vary, ground: bool) -> Output {
     }
     let nv = max(dot(n, v), 0.001);
     let l = f.sun_dir.xyz;
+    let nl_sun = max(dot(n, l), 0.0);
+    let sss = clamp(mat.detail.z, 0.0, 2.0);
     let ss_ao_contact = sample_ao_contact(i.pos.xy);
-    let csm_vis = visibility(i.world, n, max(dot(n, l), 0.), z, i.pos.xy);
+    var csm_vis = 0.0;
+    if nl_sun > 0.0 || sss > 0.001 {
+        csm_vis = visibility(i.world, n, nl_sun, z, i.pos.xy);
+    }
     let sun_vis = csm_vis * ss_ao_contact.y;
-    var color = direct(n, v, l, base, metal, rough)*f.sun.rgb*sun_vis;
+    var color = direct(n, v, l, base, metal, rough) * f.sun.rgb * sun_vis;
 
     // Foliage / Thin-Surface Subsurface Scattering (Wrap Diffuse + View-Dependent Backlit Transmission).
-    let sss = clamp(mat.detail.z, 0.0, 2.0);
     if sss > 0.001 {
         let wrap = 0.45 * sss;
         let nl_raw = dot(n, l);
@@ -280,8 +278,28 @@ fn shade(i: Vary, ground: bool) -> Output {
     return output_ssr(color, heat, z, ssr_weight, 1.);
 }
 
-@fragment fn pbr(i: Vary) -> Output {
-    return shade(i, false);
+@fragment fn pbr_opaque(i: Vary) -> Output {
+    let tex = textureSample(albedo, surf_sampler, i.uv);
+    return shade_core(i, false, tex);
+}
+
+@fragment fn pbr_cutout(i: Vary) -> Output {
+    let tex = textureSample(albedo, surf_sampler, i.uv);
+    if mat.maps.w > 0.0 && tex.a < mat.maps.w {
+        discard;
+    }
+    return shade_core(i, false, tex);
+}
+
+@fragment fn pbr_mirror(i: Vary) -> Output {
+    if i.world.y < f.horizon.w {
+        discard;
+    }
+    let tex = textureSample(albedo, surf_sampler, i.uv);
+    if mat.maps.w > 0.0 && tex.a < mat.maps.w {
+        discard;
+    }
+    return shade_core(i, false, tex);
 }
 
 @fragment fn depth_alpha_fs(i: Vary) {

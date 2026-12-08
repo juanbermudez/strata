@@ -1,3 +1,4 @@
 @fragment fn terrain(i: Vary) -> Output {
-    return shade(i, true);
+    let tex = textureSample(albedo, surf_sampler, i.uv);
+    return shade_core(i, true, tex);
 }

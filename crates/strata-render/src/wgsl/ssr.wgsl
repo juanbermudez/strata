@@ -50,7 +50,7 @@
     }
     let uv = i.uv;
     let aux = textureSampleLevel(aux_full, lin_sampler, uv, 0.0);
-    let ssr_weight = aux.b * ssr_gain;
+    let ssr_weight = aux.g * ssr_gain;
     let g = textureSampleLevel(half_gbuf, lin_sampler, uv, 0.0);
     let scene_z = g.r;
     if ssr_weight <= 0.015 || scene_z >= f.viewport.w * 0.985 || scene_z <= 0.02 {
@@ -149,7 +149,7 @@
 
 // Fast 1-tap composite of half-res SSR onto full-res HDR, masked by full-res puddle/gloss weight.
 @fragment fn ssr_composite(i: Screen) -> @location(0) vec4f {
-    let ssr_w = textureSampleLevel(aux_full, lin_sampler, i.uv, 0.0).b;
+    let ssr_w = textureSampleLevel(aux_full, lin_sampler, i.uv, 0.0).g;
     if ssr_w <= 0.015 {
         discard;
     }

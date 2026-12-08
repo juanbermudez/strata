@@ -127,11 +127,11 @@ fn distance_z(world: vec3f) -> f32 {
 }
 
 fn output(c: vec3f, heat: f32, z: f32, a: f32) -> Output {
-    return Output(vec4f(c, a), vec4f(heat, z, 0.0, a));
+    return Output(vec4f(c, a), vec4f(heat, 0.0, z * 0.0, a));
 }
 
 fn output_ssr(c: vec3f, heat: f32, z: f32, ssr: f32, a: f32) -> Output {
-    return Output(vec4f(c, a), vec4f(heat, z, ssr, a));
+    return Output(vec4f(c, a), vec4f(heat, ssr, z * 0.0, a));
 }
 
 fn lattice_noise(p: vec3f) -> f32 {
@@ -154,7 +154,16 @@ fn shadow_cascade_matrix(layer: i32) -> mat4x4f {
     return f.shadow0;
 }
 
-// Single-cascade 9-tap rotated Vogel-disk PCF. Returns vec2(visibility, inside_bounds).
+// Precomputed 5-tap Vogel disk (radius * (cos, sin)) rotated per-pixel via a single (cos, sin) pair.
+const VOGEL5: array<vec2f, 5> = array<vec2f, 5>(
+    vec2f( 0.3162278,  0.0000000),
+    vec2f(-0.4041566,  0.3700033),
+    vec2f( 0.0618744, -0.7043945),
+    vec2f( 0.5620046,  0.6200410),
+    vec2f(-0.9277640, -0.1977456),
+);
+
+// Single-cascade 5-tap rotated Vogel-disk PCF. Returns vec2(visibility, inside_bounds).
 fn sample_cascade_pcf(w: vec3f, n: vec3f, nl: f32, layer: i32, screen_pos: vec2f) -> vec2f {
     let layer_scale = select(select(1.0, 2.0, layer == 1), 4.2, layer == 2);
     let n_bias = mix(0.022, 0.004, clamp(nl, 0.0, 1.0)) * layer_scale;
@@ -168,14 +177,16 @@ fn sample_cascade_pcf(w: vec3f, n: vec3f, nl: f32, layer: i32, screen_pos: vec2f
     let filter_radius = select(select(1.65, 1.45, layer == 1), 1.25, layer == 2);
     let z_bias = max(0.00015, 0.00065 * (1.0 - nl)) * select(select(1.0, 1.45, layer == 1), 2.1, layer == 2);
     let rot = ign(screen_pos) * 6.2831853;
+    let cs = cos(rot);
+    let sn = sin(rot);
+    let scale = filter_radius * inv_dim;
     var acc = 0.0;
-    for (var j = 0; j < 9; j++) {
-        let a = f32(j) * 2.3999632 + rot;
-        let r = sqrt((f32(j) + 0.5) / 9.0) * filter_radius;
-        let off = vec2f(cos(a), sin(a)) * r * inv_dim;
+    for (var j = 0; j < 5; j++) {
+        let d = VOGEL5[j];
+        let off = vec2f(d.x * cs - d.y * sn, d.x * sn + d.y * cs) * scale;
         acc += textureSampleCompareLevel(shadow_map, pcf, uv + off, layer, p.z - z_bias);
     }
-    return vec2f(acc / 9.0, 1.0);
+    return vec2f(acc * 0.2, 1.0);
 }
 
 // Fast 1-tap CSM lookup for volumetric raymarching.
@@ -267,17 +278,25 @@ fn sample_ao_contact(screen_pos: vec2f) -> vec2f {
 }
 
 fn direct(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metal: f32, r: f32) -> vec3f {
-    let h = normalize(v+l);
-    let nl = max(dot(n, l), 0.);
+    let nl = max(dot(n, l), 0.0);
+    if nl <= 0.0 {
+        return vec3f(0.0);
+    }
+    let h = normalize(v + l);
     let nv = max(dot(n, v), 0.001);
-    let nh = max(dot(n, h), 0.);
-    let a2 = pow(r, 4.);
-    let d = a2/(3.14159*pow(nh*nh*(a2-1.)+1., 2.));
-    let k = pow(r+1., 2.)/8.;
-    let g = 0.25/((nl*(1.-k)+k)*(nv*(1.-k)+k));
+    let nh = max(dot(n, h), 0.0);
+    let r2 = r * r;
+    let a2 = r2 * r2;
+    let d_den = nh * nh * (a2 - 1.0) + 1.0;
+    let d = a2 / (3.14159265 * d_den * d_den);
+    let rp1 = r + 1.0;
+    let k = rp1 * rp1 * 0.125;
+    let g = 0.25 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
     let f0 = mix(vec3f(0.04), base, metal);
-    let fres = f0+(1.-f0)*pow(1.-max(dot(h, v), 0.), 5.);
-    return ((1.-fres)*(1.-metal)*base/3.14159+d*g*fres)*nl;
+    let om = 1.0 - max(dot(h, v), 0.0);
+    let om2 = om * om;
+    let fres = f0 + (1.0 - f0) * (om2 * om2 * om);
+    return ((1.0 - fres) * (1.0 - metal) * base / 3.14159265 + d * g * fres) * nl;
 }
 
 fn eval_spot_ies(cos_theta: f32, cos_inner: f32, cos_outer: f32) -> f32 {
@@ -317,13 +336,15 @@ fn spot_shadow_fast(w: vec3f) -> f32 {
 fn spot_shadow_visibility(w: vec3f, n: vec3f, nl: f32, screen_pos: vec2f) -> f32 {
     let p = spot_shadow_coord(w + n * mix(0.018, 0.003, clamp(nl, 0.0, 1.0)));
     if p.z < 0.0 { return 1.0; }
-    let texel = 1.0 / vec2f(textureDimensions(spot_shadow));
+    let texel = 1.35 / vec2f(textureDimensions(spot_shadow));
     let rotation = ign(screen_pos) * 6.2831853;
+    let cs = cos(rotation);
+    let sn = sin(rotation);
     var vis = 0.0;
     for (var j = 0; j < 5; j++) {
-        let angle = rotation + f32(j) * 2.3999632;
-        let offset = sqrt((f32(j) + 0.5) / 5.0) * vec2f(cos(angle), sin(angle));
-        vis += textureSampleCompareLevel(spot_shadow, pcf, p.xy + offset * texel * 1.35, p.z - 0.000025);
+        let d = VOGEL5[j];
+        let offset = vec2f(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+        vis += textureSampleCompareLevel(spot_shadow, pcf, p.xy + offset * texel, p.z - 0.000025);
     }
     return vis * 0.2;
 }
@@ -336,14 +357,20 @@ fn local_lighting(world: vec3f, n: vec3f, v: vec3f, base: vec3f, metal: f32, rou
         color += direct(n, v, lamp.xyz, base, metal, rough) * f.spot_color_int.rgb
             * lamp.w * spot_shadow_visibility(world, n, nl, screen_pos);
     }
-    for (var j = 0u;j<arrayLength(&lights);j++) {
+    for (var j = 0u; j < arrayLength(&lights); j++) {
         let light = lights[j];
-        let d = light.pr.xyz-world;
-        let len = length(d);
-        if len<light.pr.w && len>0.0001 {
-            let dir = d/len;
-            let spot = select(1., smoothstep(light.dc.w, min(1., light.dc.w+0.08), dot(-dir, light.dc.xyz)), dot(light.dc.xyz, light.dc.xyz)>0.);
-            color+=direct(n, v, dir, base, metal, rough)*light.ci.rgb*light.ci.w*pow(1.-pow(len/light.pr.w, 4.), 2.)/(1.+len*len)*spot;
+        let d = light.pr.xyz - world;
+        let r = light.pr.w;
+        let d2 = dot(d, d);
+        let r2 = r * r;
+        if d2 < r2 && d2 > 1e-8 {
+            let dir = d * inverseSqrt(d2);
+            if dot(n, dir) > 0.0 {
+                let ratio2 = d2 / r2;
+                let atten = max(1.0 - ratio2 * ratio2, 0.0);
+                let spot = select(1.0, smoothstep(light.dc.w, min(1.0, light.dc.w + 0.08), dot(-dir, light.dc.xyz)), dot(light.dc.xyz, light.dc.xyz) > 0.0);
+                color += direct(n, v, dir, base, metal, rough) * light.ci.rgb * light.ci.w * (atten * atten) / (1.0 + d2) * spot;
+            }
         }
     }
     return color;

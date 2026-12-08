@@ -693,25 +693,39 @@ impl Graph {
         let ground = self.scene(d, q, 1, &[], f.lights, &[], &[])?;
         self.environment(d, q, e, &mut env, f, uniform, pano, is_hdr, &mut counts);
 
-        // Pass 1: 3-Cascade Stabilized Directional Shadow Maps (3 x 1536x1536).
+        // Pass 1: 3-Cascade Stabilized Directional Shadow Maps (3 x 1024x1024) + Spotlight Shadow Map (512x512).
         let shadow_bind = self.world(d, &self.dummy_depth, &self.dummy_spot_depth, dummy, dummy, &self.white_ao);
         let is_water = |mesh: MeshHandle| {
             self.materials[self.meshes[mesh.0].material.0].desc.surface_kind == SurfaceKind::Water
+        };
+        let casts_shadow = |mesh: MeshHandle| {
+            let desc = &self.materials[self.meshes[mesh.0].material.0].desc;
+            desc.surface_kind != SurfaceKind::Water && !desc.no_shadow
         };
         let world_ranges = |omit_water: bool| {
             f.mesh_ranges
                 .iter()
                 .filter(move |&&(mesh, _, _)| !omit_water || !is_water(mesh))
         };
+        let shadow_ranges = || {
+            f.mesh_ranges
+                .iter()
+                .filter(|&&(mesh, _, _)| casts_shadow(mesh))
+        };
         let spot_frame = (uniform.spot.params[3] > 0.).then(|| {
             let mut spot = uniform;
             spot.shadow_splits[3] = 3.;
             self.frame_binding(d, q, 5, sky_texture, is_hdr, bytemuck::bytes_of(&spot))
         });
-        let directional = [&main, &shadow_c1, &shadow_c2].into_iter()
-            .zip(&targets.shadow_layers).map(|(camera, target)| (camera, target, "directional shadow csm"));
-        let spotlight = spot_frame.as_ref().map(|camera| (camera, &targets.spot_shadow, "spotlight shadow"));
-        for (shadow_cam, target, label) in spotlight.into_iter().chain(directional) {
+        let directional = [&main, &shadow_c1, &shadow_c2]
+            .into_iter()
+            .enumerate()
+            .zip(&targets.shadow_layers)
+            .map(|((ci, camera), target)| (camera, target, "directional shadow csm", ci < 2));
+        let spotlight = spot_frame
+            .as_ref()
+            .map(|camera| (camera, &targets.spot_shadow, "spotlight shadow", false));
+        for (shadow_cam, target, label, draw_cutout) in spotlight.into_iter().chain(directional) {
             let mut p = begin(
                 e,
                 label,
@@ -727,7 +741,20 @@ impl Graph {
                     world: &shadow_bind,
                 },
             );
-            self.ranges_depth_only(&mut p, &self.p.shadow_cutout, world_ranges(true), &mut counts);
+            if draw_cutout {
+                self.ranges_depth_only(&mut p, &self.p.shadow_cutout, shadow_ranges(), &mut counts);
+            } else {
+                for &(mesh, first, count) in shadow_ranges() {
+                    if count == 0 {
+                        continue;
+                    }
+                    let m = &self.meshes[mesh.0];
+                    if self.materials[m.material.0].desc.alpha_cutoff > 0.0 {
+                        continue;
+                    }
+                    counts.draw(&mut p, m, first, count);
+                }
+            }
             if let Some(t) = f.terrain.filter(|t| !is_water(t.mesh)) {
                 p.set_pipeline(&self.p.shadow);
                 p.set_bind_group(2, &ground, &[]);
@@ -823,7 +850,12 @@ impl Graph {
                 )
             };
 
-            // Stage 3: Main Depth Prepass -> Half-Res Depth+Normal -> GTAO + Contact Shadows -> Bilateral Blur.
+            let pass_has_decals = !mirrored && has_decals;
+            let pass_has_vol = !mirrored && has_volumetrics;
+            let pass_has_ssr = !mirrored && has_ssr;
+            let need_frozen_depth = !mirrored && (pass_has_decals || pass_has_vol || needs_soft_depth);
+
+            // Stage 3: Main Depth Prepass -> Half-Res Depth+Normal + Full-Res Linear Depth -> GTAO -> Volumetric Fog Raymarch.
             let ao_view: &g::TextureView = if !mirrored {
                 let prepass_world = self.world(
                     d,
@@ -861,20 +893,32 @@ impl Graph {
                         counts.draw(&mut p, &self.meshes[t.mesh.0], 0, 1);
                     }
                 }
-                if gtao_active || has_volumetrics || has_ssr {
+                if gtao_active || has_volumetrics || has_ssr || need_frozen_depth {
                     let depth_layout = if self.samples > 1 {
                         &self.layouts.depth_msaa
                     } else {
                         &self.layouts.depth_1x
                     };
-                    let depth_grp = bind(d, depth_layout, &[view(&layer.depth)]);
-                    draw_screen(
-                        e,
-                        &self.p.depth_downsample,
-                        &targets.half_gbuf,
-                        depth_grp,
-                        &mut counts,
-                    );
+                    if gtao_active || has_volumetrics || has_ssr {
+                        let depth_grp = bind(d, depth_layout, &[view(&layer.depth)]);
+                        draw_screen(
+                            e,
+                            &self.p.depth_downsample,
+                            &targets.half_gbuf,
+                            depth_grp,
+                            &mut counts,
+                        );
+                    }
+                    if need_frozen_depth {
+                        let depth_grp = bind(d, depth_layout, &[view(&layer.depth)]);
+                        draw_screen(
+                            e,
+                            &self.p.nearest,
+                            &layer.frozen,
+                            depth_grp,
+                            &mut counts,
+                        );
+                    }
                 }
                 if gtao_active {
                     draw_screen(
@@ -906,13 +950,65 @@ impl Graph {
                 &self.white_ao
             };
 
-            let pass_has_decals = !mirrored && has_decals;
-            let pass_has_vol = !mirrored && has_volumetrics;
-            let pass_has_ssr = !mirrored && has_ssr;
-            let any_msaa_after_opaque = pass_has_decals || pass_has_vol || needs_soft_depth;
-            let needs_freeze = any_msaa_after_opaque || pass_has_ssr;
+            // Stage 3: Half-Res Volumetric Light-Shafts & Battle-Mist Raymarch (only reads half_gbuf + shadows, so runs before opaque HDR!).
+            if pass_has_vol {
+                let vol_world = self.world(
+                    d,
+                    &targets.shadow_array,
+                    spot_depth,
+                    dummy,
+                    &targets.half_gbuf,
+                    &self.white_ao,
+                );
+                let mut p = begin(
+                    e,
+                    "volumetric fog raymarch",
+                    &color(&targets.volumetric, CLEAR),
+                    None,
+                );
+                p.set_pipeline(&self.p.volumetric_raymarch);
+                p.set_bind_group(0, camera, &[]);
+                p.set_bind_group(1, &self.empty, &[]);
+                p.set_bind_group(2, &scene, &[]);
+                p.set_bind_group(3, &vol_world, &[]);
+                counts.simple(&mut p, 3);
+            }
 
-            // Main Opaque HDR pass (Early-Z LessEqual against Depth Prepass when !mirrored).
+            // Prepare post-opaque bind groups up front so opaque HDR + decals + volumetric upsample + FX
+            // execute inside ONE single on-chip MSAA render pass (zero 4x MSAA DRAM load/store round-trips!).
+            let decal_state = if pass_has_decals {
+                Some((
+                    self.decal_group(d, q, &env, f.decals)?,
+                    self.world(
+                        d,
+                        &targets.shadow_array,
+                        spot_depth,
+                        dummy,
+                        &layer.frozen,
+                        ao_view,
+                    ),
+                ))
+            } else {
+                None
+            };
+            let vol_up_grp = pass_has_vol.then(|| {
+                post_bind(
+                    &targets.volumetric,
+                    &layer.frozen,
+                    &targets.half_gbuf,
+                    dummy,
+                    dummy,
+                )
+            });
+            // Only split FX into a second pass when mirrored reflection needs a post-opaque aux freeze
+            // or when a heat-haze shockwave needs a frozen copy of opaque HDR.
+            let split_fx = needs_soft_depth && (mirrored || has_shockwave);
+            let fx_inline = !split_fx && !fx.is_empty();
+            let fx_inline_world = (fx_inline && needs_soft_depth).then(|| {
+                self.world(d, &targets.shadow_array, spot_depth, refl, &layer.frozen, ao_view)
+            });
+
+            // Main Unified Opaque + Decals + Volumetric Upsample + FX HDR pass (Early-Z LessEqual against Depth Prepass when !mirrored).
             let world = self.world(d, &targets.shadow_array, spot_depth, refl, dummy, ao_view);
             {
                 let depth_load = if mirrored {
@@ -923,7 +1019,7 @@ impl Graph {
                 let mut p = begin(
                     e,
                     "opaque HDR",
-                    &layer.colors(CLEAR, true, !(any_msaa_after_opaque || (needs_freeze && self.samples > 1))),
+                    &layer.colors(CLEAR, true, !split_fx),
                     Some((&layer.depth, depth_load)),
                 );
                 p.set_pipeline(&pipes.sky);
@@ -958,104 +1054,65 @@ impl Graph {
                         counts.draw(&mut p, mesh, 0, 1);
                     }
                 }
-                if !needs_soft_depth && !fx.is_empty() {
-                    p.set_pipeline(&pipes.fx);
-                    p.set_bind_group(1, &self.pyro_binding, &[]);
+                if let Some((decal_grp, decal_world)) = &decal_state {
+                    p.set_pipeline(&pipes.decal);
+                    p.set_bind_group(0, camera, &[]);
+                    p.set_bind_group(1, decal_grp, &[]);
                     p.set_bind_group(2, &scene, &[]);
-                    counts.draw(&mut p, &self.quad, 0, fx.len() as u32);
+                    p.set_bind_group(3, decal_world, &[]);
+                    counts.draw(&mut p, &self.cube, 0, f.decals.len() as u32);
                 }
-            }
-
-            if needs_freeze {
-                if let (Some(msaa), Some(nearest)) = (&layer.msaa, &self.p.nearest) {
-                    let group = bind(d, &nearest.get_bind_group_layout(0), &[view(&msaa[1])]);
-                    let mut p = begin(
-                        e,
-                        "nearest linear depth",
-                        &color(&layer.frozen, CLEAR),
-                        None,
-                    );
-                    p.set_pipeline(nearest);
-                    p.set_bind_group(0, &group, &[]);
-                    counts.simple(&mut p, 3);
-                } else {
-                    layer.freeze(e);
-                }
-            }
-
-            // Stage 3: Projected World-Space 4x2 Atlas Decals.
-            if pass_has_decals {
-                let decal_grp = self.decal_group(d, q, &env, f.decals)?;
-                let decal_world = self.world(
-                    d,
-                    &targets.shadow_array,
-                    spot_depth,
-                    dummy,
-                    &layer.frozen,
-                    ao_view,
-                );
-                let any_after_decals = pass_has_vol || needs_soft_depth;
-                let mut p = begin(
-                    e,
-                    "projected decals",
-                    &layer.hdr_only(g::LoadOp::Load, true, !any_after_decals),
-                    Some((&layer.depth, g::LoadOp::Load)),
-                );
-                p.set_pipeline(&pipes.decal);
-                p.set_bind_group(0, camera, &[]);
-                p.set_bind_group(1, &decal_grp, &[]);
-                p.set_bind_group(2, &scene, &[]);
-                p.set_bind_group(3, &decal_world, &[]);
-                counts.draw(&mut p, &self.cube, 0, f.decals.len() as u32);
-            }
-
-            // Stage 3: Half-Res Volumetric Light-Shafts & Battle-Mist Raymarch + Depth-Aware Bilateral Upsample.
-            if pass_has_vol {
-                let vol_world = self.world(
-                    d,
-                    &targets.shadow_array,
-                    spot_depth,
-                    dummy,
-                    &targets.half_gbuf,
-                    &self.white_ao,
-                );
-                {
-                    let mut p = begin(
-                        e,
-                        "volumetric fog raymarch",
-                        &color(&targets.volumetric, CLEAR),
-                        None,
-                    );
-                    p.set_pipeline(&self.p.volumetric_raymarch);
+                if let Some(up_grp) = &vol_up_grp {
+                    p.set_pipeline(&pipes.volumetric_upsample);
                     p.set_bind_group(0, camera, &[]);
                     p.set_bind_group(1, &self.empty, &[]);
-                    p.set_bind_group(2, &scene, &[]);
-                    p.set_bind_group(3, &vol_world, &[]);
+                    p.set_bind_group(2, &self.empty, &[]);
+                    p.set_bind_group(3, up_grp, &[]);
                     counts.simple(&mut p, 3);
                 }
-                let up_grp = post_bind(
-                    &targets.volumetric,
-                    &layer.frozen,
-                    &targets.half_gbuf,
-                    dummy,
-                    dummy,
-                );
-                let mut p = begin(
-                    e,
-                    "volumetric fog upsample",
-                    &layer.hdr_only(g::LoadOp::Load, true, !needs_soft_depth),
-                    None,
-                );
-                p.set_pipeline(&pipes.volumetric_upsample);
-                p.set_bind_group(0, camera, &[]);
-                p.set_bind_group(1, &self.empty, &[]);
-                p.set_bind_group(2, &self.empty, &[]);
-                p.set_bind_group(3, &up_grp, &[]);
-                counts.simple(&mut p, 3);
+                if fx_inline {
+                    p.set_bind_group(0, camera, &[]);
+                    p.set_bind_group(1, &self.pyro_binding, &[]);
+                    p.set_bind_group(2, &scene, &[]);
+                    p.set_bind_group(3, fx_inline_world.as_ref().unwrap_or(&world), &[]);
+                    if !needs_soft_depth {
+                        p.set_pipeline(&pipes.fx);
+                        counts.draw(&mut p, &self.quad, 0, fx.len() as u32);
+                    } else {
+                        let mut first = 0usize;
+                        while first < fx.len() {
+                            let idx = first as u32;
+                            let kind = fx[first][3][0] as u32;
+                            first += 1;
+                            match kind {
+                                0 => {
+                                    for pipe in [&pipes.back, &pipes.front] {
+                                        p.set_pipeline(pipe);
+                                        counts.draw(&mut p, &self.sphere, idx, 1);
+                                    }
+                                }
+                                1 => {
+                                    p.set_pipeline(&pipes.cone);
+                                    counts.draw(&mut p, &self.cone, idx, 1);
+                                }
+                                _ => {
+                                    p.set_pipeline(&pipes.fx);
+                                    while first < fx.len() && fx[first][3][0] >= 2. {
+                                        first += 1;
+                                    }
+                                    counts.draw(&mut p, &self.quad, idx, first as u32 - idx);
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
-            // Stage 4: Transmissive & Emissive FX (6-Point Pyro Flipbooks + Heat-Haze Shockwaves + Sparks).
-            if needs_soft_depth {
+            if split_fx {
+                if mirrored {
+                    let depth_grp = bind(d, &self.layouts.depth_1x, &[view(&layer.depth)]);
+                    draw_screen(e, &self.p.nearest_1x, &layer.frozen, depth_grp, &mut counts);
+                }
                 let fx_bg = if !mirrored && has_shockwave {
                     layer.freeze_hdr(e);
                     &layer.hdr_copy_view
@@ -1104,13 +1161,13 @@ impl Graph {
             if pass_has_ssr {
                 let ssr_grp = post_bind(
                     &layer.hdr,
-                    &layer.frozen,
+                    &layer.aux,
                     &targets.half_gbuf,
                     dummy,
                     dummy,
                 );
                 draw_screen(e, &self.p.ssr, &targets.ssr, ssr_grp, &mut counts);
-                let comp_grp = post_bind(&targets.ssr, &layer.frozen, dummy, dummy, dummy);
+                let comp_grp = post_bind(&targets.ssr, &layer.aux, dummy, dummy, dummy);
                 let mut p = begin(
                     e,
                     "ssr composite",

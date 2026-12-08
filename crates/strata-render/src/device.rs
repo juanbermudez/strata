@@ -117,10 +117,15 @@ fn resolve_sample_count(a: &gpu::Adapter, requested: u32) -> u32 {
         return 1;
     }
     let hdr = a.get_texture_format_features(shading::HDR);
+    let aux = a.get_texture_format_features(shading::AUX);
     let depth = a.get_texture_format_features(shading::DEPTH);
     if hdr.flags.sample_count_supported(4)
+        && aux.flags.sample_count_supported(4)
         && depth.flags.sample_count_supported(4)
         && hdr
+            .flags
+            .contains(gpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
+        && aux
             .flags
             .contains(gpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
     {
@@ -149,8 +154,15 @@ impl WgpuRenderer {
             .request_adapter(&gpu::RequestAdapterOptions::default())
             .await
             .ok_or("no graphics adapter")?;
+        let required_features = physical.features() & gpu::Features::RG11B10UFLOAT_RENDERABLE;
         let (device, queue) = physical
-            .request_device(&Default::default(), None)
+            .request_device(
+                &gpu::DeviceDescriptor {
+                    required_features,
+                    ..Default::default()
+                },
+                None,
+            )
             .await
             .map_err(|e| e.to_string())?;
         let lost = on_loss(&device);
@@ -222,7 +234,14 @@ impl WgpuRenderer {
             _ => {}
         }
         self.attempts += 1;
-        let (d, q) = pollster::block_on(self.physical.request_device(&Default::default(), None))
+        let required_features = self.physical.features() & gpu::Features::RG11B10UFLOAT_RENDERABLE;
+        let (d, q) = pollster::block_on(self.physical.request_device(
+            &gpu::DeviceDescriptor {
+                required_features,
+                ..Default::default()
+            },
+            None,
+        ))
             .map_err(|e| e.to_string())?;
         let samples = resolve_sample_count(&self.physical, self.scale_config.msaa_samples);
         let graph = self.graph.restore(&d, &q, samples)?;

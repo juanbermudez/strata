@@ -256,7 +256,6 @@ struct Modules {
     post: g::ShaderModule,
     ibl: g::ShaderModule,
     ui: g::ShaderModule,
-    resolve_depth: g::ShaderModule,
 }
 
 impl Modules {
@@ -274,7 +273,6 @@ impl Modules {
             post: module(d, POST),
             ibl: module(d, IBL),
             ui: module(d, UI),
-            resolve_depth: module(d, include_str!("wgsl/resolve_depth.wgsl")),
         }
     }
 }
@@ -282,7 +280,8 @@ impl Modules {
 struct Pipes {
     main: WorldPipes,
     mirror: WorldPipes,
-    nearest: Option<g::RenderPipeline>,
+    nearest: g::RenderPipeline,
+    nearest_1x: g::RenderPipeline,
     depth_downsample: g::RenderPipeline,
     gtao_contact: g::RenderPipeline,
     gtao_blur_h: g::RenderPipeline,
@@ -311,7 +310,8 @@ impl Pipes {
         let fl = pipeline_layout(d, &[&l.frame, &l.pyro, &l.scene, &l.world]);
         let vl = pipeline_layout(d, &[&l.frame, &l.empty, &l.scene, &l.world]);
         let pl = pipeline_layout(d, &[&l.frame, &l.empty, &l.empty, &l.post]);
-        let pair = [HDR, HDR];
+        let scene_hdr = crate::shading::scene_hdr(d);
+        let pair = [scene_hdr, AUX];
         let build = |vs, fs, targets: &[g::TextureFormat], samples, depth, cull, blend| {
             Pipeline {
                 vertex: vs,
@@ -370,19 +370,22 @@ impl Pipes {
                     Some(g::BlendState::ALPHA_BLENDING),
                 )
             };
+            let opaque_fs = if mirror { "pbr_mirror" } else { "pbr_opaque" };
+            let cutout_fs = if mirror { "pbr_mirror" } else { "pbr_cutout" };
+            let write_depth = mirror;
             WorldPipes {
                 depth_prepass: build("mesh", None, &[], s, Some(true), Some(b), None),
                 depth_prepass_cutout: build("mesh", Some("depth_alpha_fs"), &[], s, Some(true), None, None),
                 sky: build("screen", Some("sky"), &pair, s, Some(false), None, None),
-                mesh: build("mesh", Some("pbr"), &pair, s, Some(true), Some(b), None),
-                mesh_cutout: build("mesh", Some("pbr"), &pair, s, Some(true), None, None),
-                terrain: build("mesh", Some("terrain"), &pair, s, Some(true), Some(b), None),
+                mesh: build("mesh", Some(opaque_fs), &pair, s, Some(write_depth), Some(b), None),
+                mesh_cutout: build("mesh", Some(cutout_fs), &pair, s, Some(write_depth), None, None),
+                terrain: build("mesh", Some("terrain"), &pair, s, Some(write_depth), Some(b), None),
                 terrain_layered: Pipeline {
                     vertex: "mesh",
                     fragment: Some("terrain_layered"),
                     targets: &pair,
                     samples: s,
-                    depth: Some(true),
+                    depth: Some(write_depth),
                     cull: Some(b),
                     blend: None,
                 }
@@ -390,7 +393,7 @@ impl Pipes {
                 decal: Pipeline {
                     vertex: "decal_vs",
                     fragment: Some("decal_fs"),
-                    targets: &[HDR],
+                    targets: &pair,
                     samples: s,
                     depth: Some(false),
                     cull: Some(f),
@@ -400,9 +403,9 @@ impl Pipes {
                 volumetric_upsample: Pipeline {
                     vertex: "screen",
                     fragment: Some("volumetric_upsample"),
-                    targets: &[HDR],
+                    targets: &pair,
                     samples: s,
-                    depth: None,
+                    depth: Some(false),
                     cull: None,
                     blend: Some(vol_blend),
                 }
@@ -445,9 +448,20 @@ impl Pipes {
             }
             .build(d, &pl, &m.gtao)
         };
-        let depth_downsample = if samples > 1 {
+        let dl_1x = pipeline_layout(d, &[&l.frame, &l.empty, &l.empty, &l.depth_1x]);
+        let nearest_1x = Pipeline {
+            vertex: "screen",
+            fragment: Some("nearest_depth"),
+            targets: &[AUX],
+            samples: 1,
+            depth: None,
+            cull: None,
+            blend: None,
+        }
+        .build(d, &dl_1x, &m.depth_downsample_1x);
+        let (depth_downsample, nearest) = if samples > 1 {
             let dl_msaa = pipeline_layout(d, &[&l.frame, &l.empty, &l.empty, &l.depth_msaa]);
-            Pipeline {
+            let ds = Pipeline {
                 vertex: "screen",
                 fragment: Some("depth_downsample"),
                 targets: &[HDR],
@@ -456,10 +470,20 @@ impl Pipes {
                 cull: None,
                 blend: None,
             }
-            .build(d, &dl_msaa, &m.depth_downsample_msaa)
+            .build(d, &dl_msaa, &m.depth_downsample_msaa);
+            let nd = Pipeline {
+                vertex: "screen",
+                fragment: Some("nearest_depth"),
+                targets: &[AUX],
+                samples: 1,
+                depth: None,
+                cull: None,
+                blend: None,
+            }
+            .build(d, &dl_msaa, &m.depth_downsample_msaa);
+            (ds, nd)
         } else {
-            let dl_1x = pipeline_layout(d, &[&l.frame, &l.empty, &l.empty, &l.depth_1x]);
-            Pipeline {
+            let ds = Pipeline {
                 vertex: "screen",
                 fragment: Some("depth_downsample"),
                 targets: &[HDR],
@@ -468,7 +492,18 @@ impl Pipes {
                 cull: None,
                 blend: None,
             }
-            .build(d, &dl_1x, &m.depth_downsample_1x)
+            .build(d, &dl_1x, &m.depth_downsample_1x);
+            let nd = Pipeline {
+                vertex: "screen",
+                fragment: Some("nearest_depth"),
+                targets: &[AUX],
+                samples: 1,
+                depth: None,
+                cull: None,
+                blend: None,
+            }
+            .build(d, &dl_1x, &m.depth_downsample_1x);
+            (ds, nd)
         };
         let single = pipeline_layout(d, &[&l.frame]);
         let bake = |fs| {
@@ -484,26 +519,8 @@ impl Pipes {
             .build(d, &single, &m.ibl)
         };
         Self {
-            nearest: (samples > 1).then(|| {
-                let msaa = layout(
-                    d,
-                    &[g::BindingType::Texture {
-                        sample_type: g::TextureSampleType::Float { filterable: false },
-                        view_dimension: g::TextureViewDimension::D2,
-                        multisampled: true,
-                    }],
-                );
-                Pipeline {
-                    vertex: "screen",
-                    fragment: Some("nearest"),
-                    targets: &[HDR],
-                    samples: 1,
-                    depth: None,
-                    cull: None,
-                    blend: None,
-                }
-                .build(d, &pipeline_layout(d, &[&msaa]), &m.resolve_depth)
-            }),
+            nearest,
+            nearest_1x,
             depth_downsample,
             gtao_contact: fullscreen_gtao("gtao_contact"),
             gtao_blur_h: fullscreen_gtao("gtao_blur_h"),
@@ -531,7 +548,7 @@ impl Pipes {
             ssr_composite: Pipeline {
                 vertex: "screen",
                 fragment: Some("ssr_composite"),
-                targets: &[HDR],
+                targets: &[scene_hdr],
                 samples: 1,
                 depth: None,
                 cull: None,
@@ -558,7 +575,7 @@ impl Pipes {
                 None,
                 None,
             ),
-            cabin_hdr: build("mesh", Some("cabin_hdr"), &[HDR], 1, Some(true), None, None),
+            cabin_hdr: build("mesh", Some("cabin_hdr"), &[scene_hdr], 1, Some(true), None, None),
             glare: fullscreen_hdr("glare_filter"),
             extract: fullscreen_hdr("extract"),
             down: fullscreen_hdr("down"),

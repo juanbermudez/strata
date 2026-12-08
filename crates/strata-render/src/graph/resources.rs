@@ -97,7 +97,7 @@ pub(super) struct Material {
     pub desc: MaterialDesc,
 }
 
-pub(super) const SHADOW_MAP_SIZE: u32 = 1536;
+pub(super) const SHADOW_MAP_SIZE: u32 = 1024;
 pub(super) const SHADOW_CASCADES: u32 = 3;
 
 pub(super) struct Layouts {
@@ -252,7 +252,7 @@ pub(super) fn image_target(
     layers: u32,
 ) -> g::Texture {
     let mut usage = g::TextureUsages::RENDER_ATTACHMENT;
-    if format == HDR || format == DEPTH {
+    if format == DEPTH {
         usage |= g::TextureUsages::TEXTURE_BINDING;
     }
     if samples == 1 {
@@ -295,19 +295,18 @@ pub(super) struct Layer {
     pub aux: g::TextureView,
     pub depth: g::TextureView,
     pub msaa: Option<[g::TextureView; 2]>,
-    pub aux_copy: g::Texture,
     pub frozen: g::TextureView,
-    pub aux_tex: g::Texture,
 }
 
 impl Layer {
     pub fn new(d: &g::Device, size: [u32; 2], samples: u32) -> Self {
+        let scene_hdr = crate::shading::scene_hdr(d);
         let make = |label, format, s| image_target(d, label, size, format, s, 1, 1);
         let view = |label, format, s| make(label, format, s).create_view(&Default::default());
-        let hdr_tex = make("radiance", HDR, 1);
-        let hdr_copy = make("radiance snapshot", HDR, 1);
-        let aux_tex = make("heat and view depth", HDR, 1);
-        let aux_copy = make("opaque depth snapshot", HDR, 1);
+        let hdr_tex = make("radiance", scene_hdr, 1);
+        let hdr_copy = make("radiance snapshot", scene_hdr, 1);
+        let aux_tex = make("heat and ssr", AUX, 1);
+        let aux_copy = make("opaque depth snapshot", AUX, 1);
         Self {
             hdr: hdr_tex.create_view(&Default::default()),
             hdr_copy_view: hdr_copy.create_view(&Default::default()),
@@ -315,13 +314,11 @@ impl Layer {
             hdr_copy,
             aux: aux_tex.create_view(&Default::default()),
             frozen: aux_copy.create_view(&Default::default()),
-            aux_copy,
-            aux_tex,
             depth: view("depth", DEPTH, samples),
             msaa: (samples > 1).then(|| {
                 [
-                    view("radiance MSAA", HDR, samples),
-                    view("thermal MSAA", HDR, samples),
+                    view("radiance MSAA", scene_hdr, samples),
+                    view("thermal MSAA", AUX, samples),
                 ]
             }),
         }
@@ -348,34 +345,6 @@ impl Layer {
                 },
             })
         })
-    }
-
-    pub fn hdr_only(
-        &self,
-        load: g::LoadOp<g::Color>,
-        resolve: bool,
-        discard_msaa: bool,
-    ) -> [Option<g::RenderPassColorAttachment<'_>>; 1] {
-        [Some(g::RenderPassColorAttachment {
-            view: self.msaa.as_ref().map_or(&self.hdr, |m| &m[0]),
-            resolve_target: self.msaa.as_ref().filter(|_| resolve).map(|_| &self.hdr),
-            ops: g::Operations {
-                load,
-                store: if self.msaa.is_some() && discard_msaa {
-                    g::StoreOp::Discard
-                } else {
-                    g::StoreOp::Store
-                },
-            },
-        })]
-    }
-
-    pub fn freeze(&self, e: &mut g::CommandEncoder) {
-        e.copy_texture_to_texture(
-            self.aux_tex.as_image_copy(),
-            self.aux_copy.as_image_copy(),
-            self.aux_tex.size(),
-        );
     }
 
     pub fn freeze_hdr(&self, e: &mut g::CommandEncoder) {
@@ -451,7 +420,7 @@ impl Targets {
             bloom_up: image_target(d, "bloom upsample pyramid", half, HDR, 1, levels, 1),
             exterior: view("frozen exterior", size, FORMAT),
             scene_composed: None,
-            spot_shadow: view("spotlight shadow", [768, 768], DEPTH),
+            spot_shadow: view("spotlight shadow", [512, 512], DEPTH),
             shadow_array,
             shadow_layers,
         }

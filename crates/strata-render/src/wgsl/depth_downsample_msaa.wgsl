@@ -65,3 +65,16 @@ fn view_pos_at(xy: vec2i, max_xy: vec2i, inv_dim: vec2f, d: f32) -> vec3f {
     }
     return vec4f(max(-pc.z, f.viewport.z), n);
 }
+
+@fragment fn nearest_depth(i: Screen) -> @location(0) vec4f {
+    let dim = vec2i(textureDimensions(hw_depth));
+    let max_xy = max(dim - vec2i(1), vec2i(0));
+    let d = load_hw_depth(vec2i(i.pos.xy), max_xy);
+    if d >= 0.99999 {
+        return vec4f(0.0, f.viewport.w, 0.0, 1.0);
+    }
+    let near = f.viewport.z;
+    let far = f.viewport.w;
+    let z = (near * far) / max(far - d * (far - near), 1e-6);
+    return vec4f(0.0, clamp(z, near, far), 0.0, 1.0);
+}

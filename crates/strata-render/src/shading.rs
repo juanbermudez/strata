@@ -1,6 +1,10 @@
 use wgpu as g;
 pub const HDR: g::TextureFormat = g::TextureFormat::Rgba16Float;
+pub const AUX: g::TextureFormat = g::TextureFormat::Rg16Float;
 pub const DEPTH: g::TextureFormat = g::TextureFormat::Depth32Float;
+pub fn scene_hdr(_d: &g::Device) -> g::TextureFormat {
+    HDR
+}
 pub const FRAME: &str = include_str!("wgsl/frame.wgsl");
 pub const WORLD: &str = concat!(
     include_str!("wgsl/frame.wgsl"),
@@ -163,14 +167,28 @@ impl Pipeline<'_> {
             step_mode: g::VertexStepMode::Vertex,
             attributes: &attrs,
         }];
+        let single_color_in_mrt = matches!(self.fragment, Some("decal_fs" | "volumetric_upsample"));
+        let thermal_red_only = matches!(self.fragment, Some("fx" | "cone_volume"));
         let targets: Vec<_> = self
             .targets
             .iter()
-            .map(|&format| {
+            .enumerate()
+            .map(|(idx, &format)| {
+                if idx == 1 && single_color_in_mrt {
+                    return Some(g::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: g::ColorWrites::empty(),
+                    });
+                }
                 Some(g::ColorTargetState {
                     format,
                     blend: self.blend,
-                    write_mask: g::ColorWrites::ALL,
+                    write_mask: if idx == 1 && thermal_red_only {
+                        g::ColorWrites::RED
+                    } else {
+                        g::ColorWrites::ALL
+                    },
                 })
             })
             .collect();
@@ -200,7 +218,7 @@ impl Pipeline<'_> {
             depth_stencil: self.depth.map(|write| g::DepthStencilState {
                 format: DEPTH,
                 depth_write_enabled: write,
-                depth_compare: if self.fragment == Some("cone_volume") {
+                depth_compare: if matches!(self.fragment, Some("cone_volume" | "volumetric_upsample")) {
                     g::CompareFunction::Always
                 } else if self.fragment == Some("decal_fs") {
                     g::CompareFunction::GreaterEqual

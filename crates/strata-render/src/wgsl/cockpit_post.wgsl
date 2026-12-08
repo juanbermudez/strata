@@ -1,9 +1,9 @@
 @fragment fn cabin(i: Vary) -> @location(0) vec4f {
-    return vec4f(tonemap_filmic(shade(i, false).color.rgb), 1);
+    return vec4f(tonemap_filmic(shade_core(i, false, textureSample(albedo, surf_sampler, i.uv)).color.rgb), 1);
 }
 
 @fragment fn cabin_hdr(i: Vary) -> @location(0) vec4f {
-    return shade(i, false).color;
+    return shade_core(i, false, textureSample(albedo, surf_sampler, i.uv)).color;
 }
 
 fn droplet_gradient(uv: vec2f, scale: vec2f, speed: f32) -> vec2f {
