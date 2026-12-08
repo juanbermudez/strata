@@ -36,6 +36,8 @@ pub fn write_wgpu_rgba_bytes(surface: &impl SingleUiSurface, upload: &mut Vec<u8
 
 pub(crate) fn svg_options() -> usvg::Options<'static> {
     usvg::Options {
+        font_family: "Chakra Petch".to_owned(),
+        fontdb: schematic::embedded_svg_fontdb(),
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
             resolve_string: Box::new(|_, _| None),
@@ -45,8 +47,7 @@ pub(crate) fn svg_options() -> usvg::Options<'static> {
 }
 
 pub fn rasterize_svg(bytes: &[u8], width: u32, height: u32) -> Result<tiny_skia::Pixmap, String> {
-    let tree =
-        usvg::Tree::from_data(bytes, &usvg::Options::default()).map_err(|e| e.to_string())?;
+    let tree = usvg::Tree::from_data(bytes, &svg_options()).map_err(|e| e.to_string())?;
     rasterize_tree(&tree, width, height)
 }
 

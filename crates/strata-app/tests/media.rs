@@ -503,3 +503,192 @@ fn mp3_decodes_and_plays_offline() {
     assert!(tone_power(&block, 440.0) > 1_000.0);
     assert!(tone_power(&block, 440.0) > tone_power(&block, 880.0) * 100.0);
 }
+
+#[test]
+fn truetype_typography_renders_antialiased_glyphs_glow_and_custom_fonts() {
+    let mut canvas = VectorCanvas::new(320, 180).unwrap();
+    canvas.clear([0, 0, 0, 0]);
+
+    let faces = [
+        FontFace::Monospace,
+        FontFace::Sans,
+        FontFace::Display,
+        FontFace::DisplayBold,
+        FontFace::MonospaceBold,
+    ];
+    for (idx, face) in faces.iter().enumerate() {
+        let y = 8.0 + idx as f32 * 26.0;
+        let metrics = VectorCanvas::text_metrics("STRATA 0123", *face, 16.0);
+        let [mw, mh] = canvas.measure_text("STRATA 0123", *face, 16.0);
+        assert!(metrics.width > 40.0 && (metrics.width - mw).abs() < 0.01);
+        assert!((metrics.height - mh).abs() < 0.01);
+        canvas.text([10.0, y], "STRATA 0123", *face, 16.0, [220, 245, 240, 255]);
+    }
+
+    // Verify genuine anti-aliased coverage (semi-transparent edge pixels exist, not 1-bit blocks).
+    let partial_alpha_pixels = canvas
+        .pixels()
+        .chunks_exact(4)
+        .filter(|px| px[3] > 8 && px[3] < 245)
+        .count();
+    assert!(
+        partial_alpha_pixels > 200,
+        "expected smooth anti-aliased TrueType edges, got {partial_alpha_pixels} partial-alpha pixels"
+    );
+
+    // Multi-line metrics expand height cleanly.
+    let single = VectorCanvas::text_metrics("LINE A", FontFace::Display, 14.0);
+    let multi = VectorCanvas::text_metrics("LINE A\nLINE B", FontFace::Display, 14.0);
+    assert_eq!(multi.line_count, 2);
+    assert!(multi.height > single.height * 1.8);
+
+    // Glow text expands halo coverage beyond plain text.
+    let mut plain = VectorCanvas::new(200, 60).unwrap();
+    let mut glowing = VectorCanvas::new(200, 60).unwrap();
+    plain.text([24.0, 20.0], "REACTOR", FontFace::DisplayBold, 18.0, [240, 250, 255, 255]);
+    glowing.glow_text(
+        [24.0, 20.0],
+        "REACTOR",
+        FontFace::DisplayBold,
+        18.0,
+        [240, 250, 255, 255],
+        [48, 224, 210, 200],
+        5.0,
+    );
+    let plain_lit = plain.pixels().chunks_exact(4).filter(|p| p[3] > 0).count();
+    let glow_lit = glowing.pixels().chunks_exact(4).filter(|p| p[3] > 0).count();
+    assert!(
+        glow_lit > plain_lit * 2,
+        "glow_text should paint a wider halo ({glow_lit}) than plain text ({plain_lit})"
+    );
+
+    // Runtime custom TTF registration accepts valid TTF and rejects invalid bytes.
+    assert!(canvas.register_ttf(b"not a valid font".to_vec()).is_err());
+    let sample_ttf = FontRegistry::embedded_ttf_bytes(FontFace::DisplayBold)
+        .unwrap()
+        .to_vec();
+    let before_count = FontRegistry::global().custom_count();
+    let custom_face = canvas.register_ttf(sample_ttf).unwrap();
+    assert!(matches!(custom_face, FontFace::Custom(_)));
+    assert!(FontRegistry::global().custom_count() > before_count);
+    let mut custom_canvas = VectorCanvas::new(160, 48).unwrap();
+    custom_canvas.text([8.0, 12.0], "CUSTOM", custom_face, 16.0, [255, 220, 80, 255]);
+    assert!(custom_canvas.pixels().chunks_exact(4).filter(|p| p[3] > 20).count() > 80);
+}
+
+#[test]
+fn svg_engine_and_rasterizer_render_embedded_truetype_text() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="220" height="64">
+        <text x="8" y="26" font-family="Chakra Petch" font-weight="700" font-size="18" fill="white">CHASSIS OK</text>
+        <text x="8" y="52" font-family="IBM Plex Mono" font-weight="500" font-size="14" fill="cyan">48.2V NOMINAL</text>
+    </svg>"#;
+    let direct = rasterize_svg(svg.as_bytes(), 220, 64).unwrap();
+    let direct_lit = direct.data().chunks_exact(4).filter(|p| p[3] > 40).count();
+    assert!(
+        direct_lit > 300,
+        "expected embedded TTF SVG text pixels from rasterize_svg, got {direct_lit}"
+    );
+
+    let mut engine = SvgSchematicEngine::default();
+    engine.insert("hud_text", svg).unwrap();
+    let cached = engine
+        .rasterize("hud_text", &SchematicState::default(), 220, 64)
+        .unwrap();
+    let cached_lit = cached.data().chunks_exact(4).filter(|p| p[3] > 40).count();
+    assert_eq!(cached_lit, direct_lit);
+}
+
+#[test]
+fn aaa_vector_primitives_render_cleanly_without_panicking() {
+    let mut canvas = VectorCanvas::new(640, 360).unwrap();
+    canvas.clear([8, 12, 16, 255]);
+
+    canvas.fill_rect_linear_gradient(
+        Rect::from_xywh(8.0, 8.0, 120.0, 40.0).unwrap(),
+        [60, 80, 100, 255],
+        [20, 28, 36, 255],
+    );
+    canvas.fill_rect_horizontal_gradient(
+        Rect::from_xywh(136.0, 8.0, 120.0, 40.0).unwrap(),
+        [40, 220, 200, 255],
+        [240, 120, 40, 255],
+    );
+    canvas.beveled_panel_styled(
+        Rect::from_xywh(8.0, 56.0, 200.0, 110.0).unwrap(),
+        10.0,
+        [42, 52, 62, 255],
+        [16, 22, 28, 255],
+        [92, 112, 130, 255],
+        [170, 200, 220, 180],
+        [52, 226, 212, 255],
+    );
+    let crt_rect = Rect::from_xywh(220.0, 56.0, 180.0, 110.0).unwrap();
+    canvas.crt_frame(crt_rect, [46, 58, 70, 255], [52, 226, 212, 255]);
+    assert!(VectorCanvas::crt_inner_rect(crt_rect).is_some());
+
+    canvas.keycap_badge([16.0, 178.0], "C", true, [52, 226, 212, 255]);
+    canvas.keycap_badge([56.0, 178.0], "TAB", false, [246, 174, 48, 255]);
+
+    canvas.pushbutton_backlit(
+        Rect::from_xywh(16.0, 212.0, 84.0, 52.0).unwrap(),
+        "ENGAGE",
+        [246, 174, 48, 255],
+        true,
+    );
+    canvas.pushbutton_backlit(
+        Rect::from_xywh(108.0, 212.0, 84.0, 52.0).unwrap(),
+        "WINCH",
+        [64, 224, 136, 255],
+        false,
+    );
+
+    canvas.analog_gauge(
+        [280.0, 240.0],
+        52.0,
+        0.86,
+        "THERMAL",
+        "86%",
+        [52, 226, 212, 255],
+        0.80,
+    );
+    let stops = [
+        (0.0, [44, 218, 204, 255]),
+        (0.6, [246, 174, 48, 255]),
+        (1.0, [240, 62, 54, 255]),
+    ];
+    canvas.gradient_bar(Rect::from_xywh(16.0, 280.0, 180.0, 14.0).unwrap(), 0.72, 0, &stops);
+    canvas.gradient_bar(Rect::from_xywh(16.0, 302.0, 180.0, 14.0).unwrap(), 0.72, 16, &stops);
+
+    canvas.reticle_dynamic(
+        [490.0, 130.0],
+        20.0,
+        52.0,
+        0.8,
+        0.65,
+        true,
+        [52, 226, 212, 255],
+        [248, 174, 46, 255],
+    );
+    canvas.graph_connector([380.0, 220.0], [560.0, 265.0], [52, 226, 212, 255], 2.0, true);
+    canvas.graph_connector([380.0, 290.0], [560.0, 275.0], [248, 174, 46, 255], 1.5, false);
+    canvas.glow_line([410.0, 320.0], [590.0, 320.0], [64, 224, 136, 255], 2.0, 4.0);
+    canvas.glow_arc(
+        ArcGeometry {
+            center: [500.0, 320.0],
+            radius: 26.0,
+            start: -1.2,
+            sweep: 2.4,
+        },
+        [248, 174, 46, 255],
+        2.0,
+        3.5,
+    );
+
+    // Confirm substantial rich color variation across the rendered canvas.
+    let vibrant = canvas
+        .pixels()
+        .chunks_exact(4)
+        .filter(|px| px[0] > 140 || px[1] > 140 || px[2] > 140)
+        .count();
+    assert!(vibrant > 5_000, "expected rich AAA primitive pixels, got {vibrant}");
+}

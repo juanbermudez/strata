@@ -344,7 +344,8 @@ impl Graph {
     ) -> Result<Self, String> {
         let mut g = Self::new(d, q, samples);
         for t in &self.textures[2..] {
-            g.register_mips(d, q, t.levels.clone(), t.srgb)?;
+            let h = g.register_mips(d, q, t.levels.clone(), t.srgb)?;
+            g.textures[h.0].ui_style = t.ui_style;
         }
         for m in &self.materials[1..] {
             g.register_material(d, m.desc)?;

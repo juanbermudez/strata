@@ -29,6 +29,7 @@ rodio = { version = "=0.20.1", default-features = false, features = ["mp3", "sym
 resvg = "=0.45.1"
 usvg = "=0.45.1"
 tiny-skia = "=0.11.4"
+ab_glyph = "=0.2.32"
 pollster = "=0.4.0"
 
 [patch.crates-io]

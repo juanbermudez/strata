@@ -13,6 +13,9 @@ rodio.workspace = true
 resvg.workspace = true
 usvg.workspace = true
 tiny-skia.workspace = true
+ab_glyph.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 glam.workspace = true

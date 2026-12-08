@@ -13,6 +13,7 @@ pub(super) struct Texture {
     pub view: g::TextureView,
     pub levels: Vec<image::RgbaImage>,
     pub srgb: bool,
+    pub ui_style: UiSurfaceParams,
 }
 pub(super) struct Material {
     pub binding: g::BindGroup,
@@ -374,6 +375,7 @@ impl Graph {
             texture,
             levels,
             srgb,
+            ui_style: UiSurfaceParams::default(),
         })
     }
     fn replace_texture(
@@ -383,7 +385,10 @@ impl Graph {
         id: TextureHandle,
         image: image::RgbaImage,
     ) -> Result<(), String> {
-        self.textures[id.0] = Self::make_texture(d, q, vec![image], true)?;
+        let style = self.textures[id.0].ui_style;
+        let mut replacement = Self::make_texture(d, q, vec![image], true)?;
+        replacement.ui_style = style;
+        self.textures[id.0] = replacement;
         // Material bind groups capture a view of the previous allocation.
         for i in 0..self.materials.len() {
             let m = self.materials[i].desc;
@@ -438,6 +443,31 @@ impl Graph {
         }
         self.invalidate_panorama(handle);
         Ok(())
+    }
+
+    pub(crate) fn set_ui_texture_style(
+        &mut self,
+        handle: TextureHandle,
+        style: UiSurfaceStyle,
+    ) -> Result<(), String> {
+        self.set_ui_texture_style_params(handle, style.default_params())
+    }
+
+    pub(crate) fn set_ui_texture_style_params(
+        &mut self,
+        handle: TextureHandle,
+        params: UiSurfaceParams,
+    ) -> Result<(), String> {
+        let t = self.textures.get_mut(handle.0).ok_or("unknown texture")?;
+        t.ui_style = params;
+        Ok(())
+    }
+
+    pub(crate) fn ui_texture_style(&self, handle: TextureHandle) -> Result<UiSurfaceStyle, String> {
+        self.textures
+            .get(handle.0)
+            .map(|t| t.ui_style.style)
+            .ok_or_else(|| "unknown texture".into())
     }
 
     pub(crate) fn update_texture(

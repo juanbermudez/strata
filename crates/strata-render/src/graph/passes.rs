@@ -580,6 +580,7 @@ impl Graph {
                     cabin.camera.proj * cabin.camera.view * display.transform,
                     [1.; 4],
                     display.texture,
+                    f.sky.time,
                 );
                 p.set_bind_group(0, &group, &[]);
                 counts.simple(&mut p, 6);
@@ -592,13 +593,14 @@ impl Graph {
                 let [x, y, w, h] = ui.rect;
                 let m = Mat4::from_translation(Vec3::new(2. * x + w - 1., 1. - 2. * y - h, 0.))
                     * Mat4::from_scale(Vec3::new(w, h, 1.));
-                let group = self.quad_group(d, q, 7 + i, m, ui.tint, ui.texture);
+                let group = self.quad_group(d, q, 7 + i, m, ui.tint, ui.texture, f.sky.time);
                 p.set_bind_group(0, &group, &[]);
                 counts.simple(&mut p, 6);
             }
         }
         Ok(counts)
     }
+    #[allow(clippy::too_many_arguments)]
     fn quad_group(
         &self,
         d: &g::Device,
@@ -607,10 +609,18 @@ impl Graph {
         transform: Mat4,
         tint: [f32; 4],
         id: TextureHandle,
+        time: f32,
     ) -> g::BindGroup {
-        let mut data = [0.; 20];
+        let tex = &self.textures[id.0];
+        let (tw, th) = tex
+            .levels
+            .first()
+            .map_or((1, 1), image::RgbaImage::dimensions);
+        let mut data = [0.0f32; 28];
         data[..16].copy_from_slice(&transform.to_cols_array());
-        data[16..].copy_from_slice(&tint);
+        data[16..20].copy_from_slice(&tint);
+        data[20..24].copy_from_slice(&tex.ui_style.to_uniform_vec4());
+        data[24..28].copy_from_slice(&[tw as f32, th as f32, time, 0.0]);
         self.frame_binding(d, q, slot, id, bytemuck::cast_slice(&data))
     }
 }

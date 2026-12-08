@@ -189,6 +189,30 @@ impl WgpuRenderer {
         )
     }
 
+    /// Configure the GPU surface shading style (`Standard`, `CrtPhosphor`,
+    /// `HolographicGlass`, `MetallicBezel`) for a registered UI or display texture.
+    pub fn set_ui_texture_style(
+        &mut self,
+        handle: TextureHandle,
+        style: UiSurfaceStyle,
+    ) -> Result<(), String> {
+        self.graph.set_ui_texture_style(handle, style)
+    }
+
+    /// Configure custom GPU UI surface style parameters for a registered texture.
+    pub fn set_ui_texture_style_params(
+        &mut self,
+        handle: TextureHandle,
+        params: UiSurfaceParams,
+    ) -> Result<(), String> {
+        self.graph.set_ui_texture_style_params(handle, params)
+    }
+
+    /// Query the active [`UiSurfaceStyle`] assigned to a registered texture.
+    pub fn ui_texture_style(&self, handle: TextureHandle) -> Result<UiSurfaceStyle, String> {
+        self.graph.ui_texture_style(handle)
+    }
+
     pub fn register_atlas(
         &mut self,
         atlas: geometry::HeroAtlas,
@@ -600,8 +624,10 @@ impl Presentation {
             &shading::pipeline_layout(d, &[&l]),
             &shading::module(d, shading::UI),
         );
-        let mut data = glam::Mat4::IDENTITY.to_cols_array().to_vec();
-        data.extend([1.; 4]);
+        let mut data = [0.0f32; 28];
+        data[..16].copy_from_slice(&glam::Mat4::IDENTITY.to_cols_array());
+        data[16..20].copy_from_slice(&[1.0; 4]);
+        data[24..28].copy_from_slice(&[c.width as f32, c.height as f32, 0.0, 0.0]);
         let u = d.create_buffer_init(&gpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::cast_slice(&data),

@@ -1,3 +1,5 @@
+mod ui_lab;
+
 use std::{
     env, fs,
     io::Write,
@@ -13,7 +15,7 @@ use strata_server::{ServerConfig, ShardDrainState};
 const FIXTURE_TICKS: u32 = 120;
 const FIXTURE_HASH: u64 = 0xce55_a5f5_6b9e_bc2f;
 const USAGE: &str =
-    "usage: strata verify | sim [--ticks N] | pack [--lint] PATH | init DIR | dev [--port PORT] [--headless [--ticks N]]";
+    "usage: strata verify | sim [--ticks N] | pack [--lint] PATH | init DIR | dev [--port PORT] [--headless [--ticks N]] | ui-lab --out PATH [--width W] [--height H]";
 use strata_render::FramePacket;
 fn fixture(ticks: u32) -> u64 {
     let mut rng = Pcg32::from_seed(1);
@@ -202,6 +204,7 @@ fn main() -> Result<(), String> {
         ["pack", p] | ["pack", "--lint", p] => pack(Path::new(p)),
         ["init", p] => init(Path::new(p)),
         ["dev", rest @ ..] => dev(rest),
+        ["ui-lab", rest @ ..] => ui_lab::run_ui_lab(rest),
         ["--help" | "-h" | "help"] => {
             println!("{USAGE}");
             Ok(())

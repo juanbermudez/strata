@@ -108,3 +108,22 @@ fn dev_validates_port_before_launch_and_can_run_headlessly() {
     assert!(headless.status.success(), "{}", stderr(&headless));
     assert_eq!(stdout(&headless), "previewed 4 ticks\n");
 }
+
+#[test]
+fn ui_lab_renders_metal_showcase_png() {
+    let fixture = FixtureDir::new();
+    let out_png = fixture.0.join("ui_lab_test.png");
+    let out_str = out_png.to_str().unwrap();
+    let output = run(&["ui-lab", "--out", out_str, "--width", "640", "--height", "360"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("ui-lab wrote"));
+    assert!(out_png.is_file());
+
+    let bytes = fs::read(&out_png).unwrap();
+    // PNG signature check + IHDR width/height bytes (big-endian u32 at offsets 16..24).
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    assert_eq!((w, h), (640, 360));
+    assert!(bytes.len() > 20_000, "unexpectedly tiny PNG ({} bytes)", bytes.len());
+}

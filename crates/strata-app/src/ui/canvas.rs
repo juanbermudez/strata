@@ -1,8 +1,12 @@
 mod font;
 
-pub use font::FontFace;
+pub(crate) use font::EMBEDDED_FONT_BYTES;
+pub use font::{FontFace, FontRegistry, TextMetrics};
+
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use tiny_skia::{
-    Color, FillRule, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform,
+    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
+    Pixmap, PixmapPaint, Point, RadialGradient, Rect, SpreadMode, Stroke, Transform,
 };
 
 use super::SingleUiSurface;
@@ -108,6 +112,38 @@ impl VectorCanvas {
             .fill_rect(rect, &paint(color), Transform::identity(), None);
     }
 
+    /// Fill `rect` with a vertical linear gradient from `top_color` to `bottom_color`.
+    pub fn fill_rect_linear_gradient(
+        &mut self,
+        rect: Rect,
+        top_color: Rgba,
+        bottom_color: Rgba,
+    ) {
+        let path = PathBuilder::from_rect(rect);
+        self.fill_path_linear_gradient(
+            &path,
+            [rect.left(), rect.top()],
+            [rect.left(), rect.bottom()],
+            &[(0.0, top_color), (1.0, bottom_color)],
+        );
+    }
+
+    /// Fill `rect` with a horizontal linear gradient from `left_color` to `right_color`.
+    pub fn fill_rect_horizontal_gradient(
+        &mut self,
+        rect: Rect,
+        left_color: Rgba,
+        right_color: Rgba,
+    ) {
+        let path = PathBuilder::from_rect(rect);
+        self.fill_path_linear_gradient(
+            &path,
+            [rect.left(), rect.top()],
+            [rect.right(), rect.top()],
+            &[(0.0, left_color), (1.0, right_color)],
+        );
+    }
+
     pub fn fill_path(&mut self, path: &Path, color: Rgba) {
         self.pixmap.fill_path(
             path,
@@ -118,12 +154,94 @@ impl VectorCanvas {
         );
     }
 
+    fn fill_path_linear_gradient(
+        &mut self,
+        path: &Path,
+        start: [f32; 2],
+        end: [f32; 2],
+        stops: &[(f32, Rgba)],
+    ) {
+        if stops.is_empty() {
+            return;
+        }
+        let grad_stops: Vec<GradientStop> = stops
+            .iter()
+            .map(|&(pos, rgba)| GradientStop::new(pos.clamp(0.0, 1.0), rgba_to_color(rgba)))
+            .collect();
+        if let Some(shader) = LinearGradient::new(
+            Point::from_xy(start[0], start[1]),
+            Point::from_xy(end[0], end[1]),
+            grad_stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Default::default()
+            };
+            self.pixmap
+                .fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
+        } else {
+            self.fill_path(path, stops[0].1);
+        }
+    }
+
+    fn fill_path_radial_gradient(
+        &mut self,
+        path: &Path,
+        center: [f32; 2],
+        radius: f32,
+        stops: &[(f32, Rgba)],
+    ) {
+        if stops.is_empty() || !radius.is_finite() || radius <= 0.0 {
+            return;
+        }
+        let grad_stops: Vec<GradientStop> = stops
+            .iter()
+            .map(|&(pos, rgba)| GradientStop::new(pos.clamp(0.0, 1.0), rgba_to_color(rgba)))
+            .collect();
+        let pt = Point::from_xy(center[0], center[1]);
+        if let Some(shader) =
+            RadialGradient::new(pt, pt, radius, grad_stops, SpreadMode::Pad, Transform::identity())
+        {
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Default::default()
+            };
+            self.pixmap
+                .fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
+        } else {
+            self.fill_path(path, stops[0].1);
+        }
+    }
+
     pub fn stroke_path(&mut self, path: &Path, style: LineStyle) {
         if !style.width_px.is_finite() || style.width_px <= 0.0 {
             return;
         }
         let stroke = Stroke {
             width: style.width_px,
+            ..Default::default()
+        };
+        self.pixmap.stroke_path(
+            path,
+            &paint(style.color),
+            &stroke,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    fn stroke_path_rounded(&mut self, path: &Path, style: LineStyle) {
+        if !style.width_px.is_finite() || style.width_px <= 0.0 || style.color[3] == 0 {
+            return;
+        }
+        let stroke = Stroke {
+            width: style.width_px,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
             ..Default::default()
         };
         self.pixmap.stroke_path(
@@ -144,6 +262,84 @@ impl VectorCanvas {
         }
     }
 
+    /// Draw a glowing luminous line segment with smooth multi-pass radial halo falloff.
+    pub fn glow_line(
+        &mut self,
+        a: [f32; 2],
+        b: [f32; 2],
+        color: Rgba,
+        width: f32,
+        glow_radius: f32,
+    ) {
+        if ![a[0], a[1], b[0], b[1], width]
+            .into_iter()
+            .all(f32::is_finite)
+            || width <= 0.0
+            || color[3] == 0
+        {
+            return;
+        }
+        let mut builder = PathBuilder::new();
+        builder.move_to(a[0], a[1]);
+        builder.line_to(b[0], b[1]);
+        let Some(path) = builder.finish() else {
+            return;
+        };
+        self.stroke_path_glow(&path, color, width, glow_radius);
+    }
+
+    /// Draw a glowing luminous arc with smooth multi-pass halo falloff.
+    pub fn glow_arc(
+        &mut self,
+        arc: ArcGeometry,
+        color: Rgba,
+        width: f32,
+        glow_radius: f32,
+    ) {
+        if !width.is_finite() || width <= 0.0 || color[3] == 0 {
+            return;
+        }
+        let Some(path) = build_arc_path(arc) else {
+            return;
+        };
+        self.stroke_path_glow(&path, color, width, glow_radius);
+    }
+
+    fn stroke_path_glow(&mut self, path: &Path, color: Rgba, width: f32, glow_radius: f32) {
+        if glow_radius.is_finite() && glow_radius > 0.25 {
+            for (r_mul, a_mul) in [
+                (2.2, 0.09f32),
+                (1.45, 0.17),
+                (0.85, 0.28),
+                (0.40, 0.42),
+            ] {
+                self.stroke_path_rounded(
+                    path,
+                    LineStyle {
+                        color: scale_alpha(color, a_mul),
+                        width_px: width + glow_radius * r_mul,
+                    },
+                );
+            }
+        }
+        self.stroke_path_rounded(
+            path,
+            LineStyle {
+                color,
+                width_px: width,
+            },
+        );
+        if glow_radius.is_finite() && glow_radius >= 1.5 && width >= 1.4 {
+            self.stroke_path_rounded(
+                path,
+                LineStyle {
+                    color: brighten(color, 0.55),
+                    width_px: (width * 0.42).max(0.75),
+                },
+            );
+        }
+    }
+
     /// Place a whole-pixel border inside the rectangle's snapped bounds.
     pub fn technical_border(&mut self, rect: Rect, style: LineStyle) {
         if let Some(inset) = inset_rect(rect, style.width_px * 0.5) {
@@ -155,25 +351,1193 @@ impl VectorCanvas {
         if !bevel_px.is_finite() {
             return;
         }
-        let cut = bevel_px.clamp(0.0, rect.width().min(rect.height()) * 0.5);
-        let (l, r, t, b) = (rect.left(), rect.right(), rect.top(), rect.bottom());
-        let mut builder = PathBuilder::new();
-        builder.move_to(l + cut, t);
-        for (x, y) in [
-            (r - cut, t),
-            (r, t + cut),
-            (r, b - cut),
-            (r - cut, b),
-            (l + cut, b),
-            (l, b - cut),
-            (l, t + cut),
-        ] {
-            builder.line_to(x, y);
-        }
-        builder.close();
-        if let Some(path) = builder.finish() {
+        if let Some(path) = chamfered_path(rect, bevel_px) {
             self.fill_path(&path, fill);
             self.stroke_path(&path, border);
+        }
+    }
+
+    /// Brushed gunmetal/armored panel with 45° chamfers, vertical metallic gradient,
+    /// top-edge specular bevel highlight, recessed inner shadow, and crisp corner L-brackets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn beveled_panel_styled(
+        &mut self,
+        rect: Rect,
+        chamfer: f32,
+        top_fill: Rgba,
+        bottom_fill: Rgba,
+        border: Rgba,
+        highlight: Rgba,
+        corner_accent: Rgba,
+    ) {
+        if !chamfer.is_finite() || rect.width() <= 2.0 || rect.height() <= 2.0 {
+            return;
+        }
+        let cut = chamfer.clamp(0.0, rect.width().min(rect.height()) * 0.45);
+        let (l, r, t, b) = (rect.left(), rect.right(), rect.top(), rect.bottom());
+
+        // Subtle outer drop-recess shadow for physical separation.
+        if let Some(outer_rect) = Rect::from_ltrb(l - 1.0, t - 0.5, r + 1.0, b + 1.5) {
+            if let Some(shadow_path) = chamfered_path(outer_rect, cut + 0.5) {
+                self.fill_path(&shadow_path, [3, 5, 8, 120]);
+            }
+        }
+
+        // Main chamfered panel body with vertical metallic gradient.
+        let Some(body) = chamfered_path(rect, cut) else {
+            return;
+        };
+        let mid_fill = lerp_rgba(top_fill, bottom_fill, 0.45);
+        self.fill_path_linear_gradient(
+            &body,
+            [l, t],
+            [l, b],
+            &[(0.0, top_fill), (0.38, mid_fill), (1.0, bottom_fill)],
+        );
+
+        // Subtle upper brushed sheen band.
+        if let Some(sheen_rect) = Rect::from_xywh(
+            l + cut * 0.5 + 1.0,
+            t + 1.0,
+            (rect.width() - cut - 2.0).max(0.0),
+            (rect.height() * 0.28).min(36.0),
+        ) {
+            self.fill_rect_linear_gradient(
+                sheen_rect,
+                scale_alpha(highlight, 0.16),
+                [highlight[0], highlight[1], highlight[2], 0],
+            );
+        }
+
+        // Inner recessed shadow frame for armored thickness.
+        if let Some(inner) = Rect::from_ltrb(l + 3.0, t + 3.0, r - 3.0, b - 3.0) {
+            if let Some(inner_path) = chamfered_path(inner, (cut - 2.0).max(0.0)) {
+                self.stroke_path(
+                    &inner_path,
+                    LineStyle {
+                        color: [4, 7, 10, 115],
+                        width_px: 1.0,
+                    },
+                );
+            }
+        }
+
+        // Outer border contour.
+        self.stroke_path(
+            &body,
+            LineStyle {
+                color: border,
+                width_px: 1.25,
+            },
+        );
+
+        // Specular top-edge and upper-left bevel highlight.
+        let hl = LineStyle {
+            color: highlight,
+            width_px: 1.25,
+        };
+        self.line([l + cut + 0.5, t + 1.0], [r - cut - 0.5, t + 1.0], hl);
+        if cut >= 2.0 {
+            self.line([l + 1.0, t + cut], [l + cut, t + 1.0], scale_line(hl, 0.78));
+            self.line([r - cut, t + 1.0], [r - 1.0, t + cut], scale_line(hl, 0.55));
+        }
+
+        // Recessed bottom & right inner shadow lip.
+        let sh = LineStyle {
+            color: [0, 0, 0, 145],
+            width_px: 1.4,
+        };
+        self.line([l + cut, b - 1.0], [r - cut, b - 1.0], sh);
+        self.line([r - 1.0, t + cut], [r - 1.0, b - cut], scale_line(sh, 0.7));
+
+        // Crisp corner L-brackets / chamfer accents.
+        if corner_accent[3] > 0 {
+            let arm = (rect.width().min(rect.height()) * 0.15).clamp(6.0, 18.0);
+            let accent_style = LineStyle {
+                color: corner_accent,
+                width_px: 1.8,
+            };
+            let draw_corner = |canvas: &mut Self, pts: &[[f32; 2]]| {
+                let mut pb = PathBuilder::new();
+                pb.move_to(pts[0][0], pts[0][1]);
+                for p in &pts[1..] {
+                    pb.line_to(p[0], p[1]);
+                }
+                if let Some(p) = pb.finish() {
+                    canvas.stroke_path(&p, accent_style);
+                }
+            };
+            let c_arm = (arm - cut * 0.5).max(4.0);
+            // Top-left
+            draw_corner(
+                self,
+                &[
+                    [l + 0.5, t + cut + c_arm],
+                    [l + 0.5, t + cut],
+                    [l + cut, t + 0.5],
+                    [l + cut + c_arm, t + 0.5],
+                ],
+            );
+            // Top-right
+            draw_corner(
+                self,
+                &[
+                    [r - cut - c_arm, t + 0.5],
+                    [r - cut, t + 0.5],
+                    [r - 0.5, t + cut],
+                    [r - 0.5, t + cut + c_arm],
+                ],
+            );
+            // Bottom-left
+            draw_corner(
+                self,
+                &[
+                    [l + 0.5, b - cut - c_arm],
+                    [l + 0.5, b - cut],
+                    [l + cut, b - 0.5],
+                    [l + cut + c_arm, b - 0.5],
+                ],
+            );
+            // Bottom-right
+            draw_corner(
+                self,
+                &[
+                    [r - cut - c_arm, b - 0.5],
+                    [r - cut, b - 0.5],
+                    [r - 0.5, b - cut],
+                    [r - 0.5, b - cut - c_arm],
+                ],
+            );
+        }
+
+        // Subtle recessed corner fasteners on larger hardware panels.
+        if rect.width() >= 96.0 && rect.height() >= 56.0 {
+            let off_x = (cut + 6.5).min(rect.width() * 0.15);
+            let off_y = (cut + 6.5).min(rect.height() * 0.22);
+            for [rx, ry] in [
+                [l + off_x, t + off_y],
+                [r - off_x, t + off_y],
+                [l + off_x, b - off_y],
+                [r - off_x, b - off_y],
+            ] {
+                self.fill_circle([rx, ry], 2.0, [8, 12, 16, 200]);
+                self.fill_circle([rx - 0.4, ry - 0.4], 1.0, scale_alpha(highlight, 0.45));
+            }
+        }
+    }
+
+    /// Compute the inset display glass rectangle inside a [`Self::crt_frame`] housing.
+    pub fn crt_inner_rect(rect: Rect) -> Option<Rect> {
+        let bezel = (rect.width().min(rect.height()) * 0.055).clamp(4.0, 9.0);
+        Rect::from_ltrb(
+            rect.left() + bezel,
+            rect.top() + bezel,
+            rect.right() - bezel,
+            rect.bottom() - bezel,
+        )
+    }
+
+    /// Deeply recessed physical CRT housing with outer metallic bevel, dark inset glass well,
+    /// inner phosphor glow edge, corner alignment ticks, and subtle baked micro-scanlines.
+    pub fn crt_frame(&mut self, rect: Rect, bezel_color: Rgba, accent_color: Rgba) {
+        if rect.width() <= 8.0 || rect.height() <= 8.0 {
+            return;
+        }
+        let bezel = (rect.width().min(rect.height()) * 0.055).clamp(4.0, 9.0);
+        let chamfer = (bezel * 0.85).clamp(3.0, 8.0);
+
+        // Outer metallic housing bezel.
+        if let Some(outer) = chamfered_path(rect, chamfer) {
+            self.fill_path_linear_gradient(
+                &outer,
+                [rect.left(), rect.top()],
+                [rect.left(), rect.bottom()],
+                &[
+                    (0.0, brighten(bezel_color, 0.22)),
+                    (0.5, bezel_color),
+                    (1.0, darken(bezel_color, 0.58)),
+                ],
+            );
+            self.stroke_path(
+                &outer,
+                LineStyle {
+                    color: darken(bezel_color, 0.35),
+                    width_px: 1.25,
+                },
+            );
+        }
+        // Top outer highlight & bottom catch light.
+        self.line(
+            [rect.left() + chamfer, rect.top() + 0.75],
+            [rect.right() - chamfer, rect.top() + 0.75],
+            LineStyle {
+                color: brighten(bezel_color, 0.42),
+                width_px: 1.0,
+            },
+        );
+
+        // Mid recessed sloped wall for physical CRT depth.
+        let mid_inset = bezel * 0.48;
+        if let Some(mid_rect) = Rect::from_ltrb(
+            rect.left() + mid_inset,
+            rect.top() + mid_inset,
+            rect.right() - mid_inset,
+            rect.bottom() - mid_inset,
+        ) {
+            if let Some(mid_path) = chamfered_path(mid_rect, (chamfer * 0.55).max(2.0)) {
+                self.fill_path_linear_gradient(
+                    &mid_path,
+                    [mid_rect.left(), mid_rect.top()],
+                    [mid_rect.left(), mid_rect.bottom()],
+                    &[
+                        (0.0, darken(bezel_color, 0.22)),
+                        (1.0, darken(bezel_color, 0.45)),
+                    ],
+                );
+            }
+        }
+
+        // Deep inset phosphor glass well.
+        let Some(well) = Self::crt_inner_rect(rect) else {
+            return;
+        };
+        let well_path = chamfered_path(well, (chamfer * 0.35).max(1.5))
+            .unwrap_or_else(|| PathBuilder::from_rect(well));
+        let cx = (well.left() + well.right()) * 0.5;
+        let cy = (well.top() + well.bottom()) * 0.5;
+        let grad_r = (well.width().hypot(well.height()) * 0.58).max(1.0);
+        let glass_center = lerp_rgba([7, 13, 18, 255], accent_color, 0.09);
+        let glass_mid = lerp_rgba([4, 8, 12, 255], accent_color, 0.04);
+        let glass_edge = [2, 4, 7, 255];
+        self.fill_path_radial_gradient(
+            &well_path,
+            [cx, cy],
+            grad_r,
+            &[(0.0, glass_center), (0.65, glass_mid), (1.0, glass_edge)],
+        );
+
+        // Subtle baked micro-scanlines inside the CRT glass well.
+        let mut y = well.top() + 1.5;
+        let scan_style = LineStyle {
+            color: [0, 0, 0, 38],
+            width_px: 1.0,
+        };
+        while y < well.bottom() - 1.0 {
+            self.line([well.left() + 1.0, y], [well.right() - 1.0, y], scan_style);
+            y += 3.0;
+        }
+
+        // Faint diagonal upper-left glass reflection sweep.
+        let mut glint = PathBuilder::new();
+        glint.move_to(well.left() + 2.0, well.top() + 2.0);
+        glint.line_to(well.left() + well.width() * 0.46, well.top() + 2.0);
+        glint.line_to(well.left() + 2.0, well.top() + well.height() * 0.38);
+        glint.close();
+        if let Some(glint_path) = glint.finish() {
+            self.fill_path_linear_gradient(
+                &glint_path,
+                [well.left(), well.top()],
+                [
+                    well.left() + well.width() * 0.32,
+                    well.top() + well.height() * 0.28,
+                ],
+                &[(0.0, [215, 240, 255, 22]), (1.0, [215, 240, 255, 0])],
+            );
+        }
+
+        // Inner phosphor glow edge + crisp accent border.
+        self.stroke_path(
+            &well_path,
+            LineStyle {
+                color: scale_alpha(accent_color, 0.18),
+                width_px: 3.5,
+            },
+        );
+        self.stroke_path(
+            &well_path,
+            LineStyle {
+                color: scale_alpha(accent_color, 0.62),
+                width_px: 1.0,
+            },
+        );
+
+        // 4 subtle inner corner alignment ticks.
+        let tick = (well.width().min(well.height()) * 0.08).clamp(4.0, 10.0);
+        let tick_style = LineStyle {
+            color: scale_alpha(accent_color, 0.85),
+            width_px: 1.25,
+        };
+        let (wl, wr, wt, wb) = (
+            well.left() + 3.0,
+            well.right() - 3.0,
+            well.top() + 3.0,
+            well.bottom() - 3.0,
+        );
+        for (x0, y0, dx, dy) in [
+            (wl, wt, 1.0, 1.0),
+            (wr, wt, -1.0, 1.0),
+            (wl, wb, 1.0, -1.0),
+            (wr, wb, -1.0, -1.0),
+        ] {
+            self.line([x0, y0], [x0 + dx * tick, y0], tick_style);
+            self.line([x0, y0], [x0, y0 + dy * tick], tick_style);
+        }
+    }
+
+    /// Crisp military keycap pill (`[C]`, `[G]`, `[E]`, `[TAB]`) with chamfered bezel
+    /// and centered bold TrueType label.
+    pub fn keycap_badge(&mut self, origin: [f32; 2], key_label: &str, active: bool, color: Rgba) {
+        if !origin[0].is_finite() || !origin[1].is_finite() {
+            return;
+        }
+        let font = FontFace::MonospaceBold;
+        let font_h = 11.5;
+        let text_w = Self::text_width(key_label, font, font_h);
+        let height = 22.0;
+        let width = (text_w + 14.0).max(24.0);
+        let Some(rect) = Rect::from_xywh(origin[0], origin[1], width, height) else {
+            return;
+        };
+        let chamfer = 3.5;
+
+        // 3D physical keycap skirt / bottom lip.
+        if let Some(skirt) = Rect::from_xywh(origin[0], origin[1] + 2.0, width, height) {
+            if let Some(skirt_path) = chamfered_path(skirt, chamfer) {
+                self.fill_path(&skirt_path, [4, 7, 10, 225]);
+            }
+        }
+
+        let Some(cap) = chamfered_path(rect, chamfer) else {
+            return;
+        };
+        if active {
+            self.stroke_path(
+                &cap,
+                LineStyle {
+                    color: scale_alpha(color, 0.34),
+                    width_px: 4.5,
+                },
+            );
+            self.fill_path_linear_gradient(
+                &cap,
+                [rect.left(), rect.top()],
+                [rect.left(), rect.bottom()],
+                &[
+                    (0.0, brighten(color, 0.32)),
+                    (0.55, color),
+                    (1.0, darken(color, 0.72)),
+                ],
+            );
+            self.stroke_path(
+                &cap,
+                LineStyle {
+                    color: brighten(color, 0.55),
+                    width_px: 1.25,
+                },
+            );
+        } else {
+            self.fill_path_linear_gradient(
+                &cap,
+                [rect.left(), rect.top()],
+                [rect.left(), rect.bottom()],
+                &[(0.0, [42, 51, 60, 248]), (1.0, [19, 24, 30, 248])],
+            );
+            self.stroke_path(
+                &cap,
+                LineStyle {
+                    color: scale_alpha(color, 0.68),
+                    width_px: 1.15,
+                },
+            );
+        }
+
+        // Specular top bevel edge.
+        self.line(
+            [rect.left() + chamfer, rect.top() + 1.0],
+            [rect.right() - chamfer, rect.top() + 1.0],
+            LineStyle {
+                color: if active {
+                    [255, 255, 255, 165]
+                } else {
+                    [175, 200, 218, 95]
+                },
+                width_px: 1.0,
+            },
+        );
+
+        let ink = if active {
+            if luminance(color) >= 0.30 {
+                [10, 14, 18, 250]
+            } else {
+                [245, 250, 255, 255]
+            }
+        } else {
+            brighten(color, 0.18)
+        };
+        self.text(
+            [
+                rect.left() + (rect.width() - text_w) * 0.5,
+                rect.top() + (rect.height() - font_h) * 0.5 - 0.5,
+            ],
+            key_label,
+            font,
+            font_h,
+            ink,
+        );
+    }
+
+    /// Industrial backlit cockpit pushbutton with dark metallic collar, translucent acrylic lens,
+    /// luminous halo when lit, and crisp bold TrueType legend.
+    pub fn pushbutton_backlit(&mut self, rect: Rect, label: &str, color: Rgba, lit: bool) {
+        if rect.width() <= 8.0 || rect.height() <= 8.0 {
+            return;
+        }
+        let outer_chamfer = (rect.width().min(rect.height()) * 0.12).clamp(3.0, 6.0);
+
+        // Recessed outer mounting collar.
+        if let Some(collar) = chamfered_path(rect, outer_chamfer) {
+            self.fill_path_linear_gradient(
+                &collar,
+                [rect.left(), rect.top()],
+                [rect.left(), rect.bottom()],
+                &[(0.0, [28, 34, 42, 255]), (1.0, [10, 13, 18, 255])],
+            );
+            self.stroke_path(
+                &collar,
+                LineStyle {
+                    color: [66, 78, 90, 220],
+                    width_px: 1.2,
+                },
+            );
+        }
+        self.line(
+            [rect.left() + outer_chamfer, rect.top() + 0.8],
+            [rect.right() - outer_chamfer, rect.top() + 0.8],
+            LineStyle {
+                color: [120, 142, 160, 120],
+                width_px: 1.0,
+            },
+        );
+
+        let inset = (rect.width().min(rect.height()) * 0.09).clamp(3.0, 5.0);
+        let Some(lens_rect) = Rect::from_ltrb(
+            rect.left() + inset,
+            rect.top() + inset,
+            rect.right() - inset,
+            rect.bottom() - inset,
+        ) else {
+            return;
+        };
+        let lens_chamfer = (outer_chamfer * 0.6).max(2.0);
+        let Some(lens) = chamfered_path(lens_rect, lens_chamfer) else {
+            return;
+        };
+
+        let cx = (lens_rect.left() + lens_rect.right()) * 0.5;
+        let cy = (lens_rect.top() + lens_rect.bottom()) * 0.5;
+
+        if lit {
+            // Backlit bloom halo spilling onto the dark metallic collar.
+            self.stroke_path(
+                &lens,
+                LineStyle {
+                    color: scale_alpha(color, 0.20),
+                    width_px: 8.5,
+                },
+            );
+            self.stroke_path(
+                &lens,
+                LineStyle {
+                    color: scale_alpha(color, 0.42),
+                    width_px: 4.0,
+                },
+            );
+            // Hot internal backlit radial lens gradient.
+            let grad_r = (lens_rect.width().max(lens_rect.height()) * 0.72).max(1.0);
+            self.fill_path_radial_gradient(
+                &lens,
+                [cx, cy - lens_rect.height() * 0.08],
+                grad_r,
+                &[
+                    (0.0, brighten(color, 0.52)),
+                    (0.55, color),
+                    (1.0, darken(color, 0.62)),
+                ],
+            );
+            self.stroke_path(
+                &lens,
+                LineStyle {
+                    color: brighten(color, 0.65),
+                    width_px: 1.25,
+                },
+            );
+        } else {
+            // Deep unlit tinted acrylic cap.
+            let top = lerp_rgba([24, 30, 37, 255], color, 0.16);
+            let bot = lerp_rgba([12, 15, 20, 255], color, 0.08);
+            self.fill_path_linear_gradient(
+                &lens,
+                [lens_rect.left(), lens_rect.top()],
+                [lens_rect.left(), lens_rect.bottom()],
+                &[(0.0, top), (1.0, bot)],
+            );
+            self.stroke_path(
+                &lens,
+                LineStyle {
+                    color: scale_alpha(color, 0.34),
+                    width_px: 1.0,
+                },
+            );
+        }
+
+        // Glossy top acrylic lens highlight strip.
+        if let Some(gloss) = Rect::from_xywh(
+            lens_rect.left() + lens_chamfer,
+            lens_rect.top() + 1.5,
+            (lens_rect.width() - lens_chamfer * 2.0).max(0.0),
+            (lens_rect.height() * 0.24).clamp(2.5, 9.0),
+        ) {
+            self.fill_rect_linear_gradient(
+                gloss,
+                [255, 255, 255, if lit { 88 } else { 26 }],
+                [255, 255, 255, 0],
+            );
+        }
+
+        // Bottom status indicator slit.
+        let bar_w = (lens_rect.width() * 0.48).max(8.0);
+        if let Some(slit) = Rect::from_xywh(
+            cx - bar_w * 0.5,
+            lens_rect.bottom() - 4.5,
+            bar_w,
+            2.2,
+        ) {
+            self.fill_rect(
+                slit,
+                if lit {
+                    brighten(color, 0.80)
+                } else {
+                    scale_alpha(color, 0.28)
+                },
+            );
+        }
+
+        // Centered bold stenciled legend auto-fitted to the lens width.
+        let face = FontFace::DisplayBold;
+        let max_h = (lens_rect.height() * 0.34).clamp(8.0, 17.0);
+        let avail_w = (lens_rect.width() - 10.0).max(4.0);
+        let unit_w = (Self::text_width(label, face, 10.0) / 10.0).max(0.1);
+        let font_h = max_h.min(avail_w / unit_w);
+        if font_h >= 6.5 {
+            let tw = Self::text_width(label, face, font_h);
+            let tx = cx - tw * 0.5;
+            let ty = cy - font_h * 0.5 - 1.5;
+            if lit {
+                let ink = if luminance(color) >= 0.30 {
+                    [10, 14, 18, 245]
+                } else {
+                    [246, 251, 255, 255]
+                };
+                self.text([tx, ty], label, face, font_h, ink);
+            } else {
+                self.text(
+                    [tx, ty],
+                    label,
+                    face,
+                    font_h,
+                    scale_alpha(brighten(color, 0.25), 0.65),
+                );
+            }
+        }
+    }
+
+    /// Realistic circular backlit instrument gauge with metallic rim, major/minor ticks,
+    /// redline warning arc, glowing tapered needle + hub cap, and crisp TrueType readouts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analog_gauge(
+        &mut self,
+        center: [f32; 2],
+        radius: f32,
+        value_01: f32,
+        label: &str,
+        value_text: &str,
+        accent: Rgba,
+        warn_threshold: f32,
+    ) {
+        if ![center[0], center[1], radius, value_01, warn_threshold]
+            .into_iter()
+            .all(f32::is_finite)
+            || radius < 12.0
+        {
+            return;
+        }
+        let val = value_01.clamp(0.0, 1.0);
+        let warn = warn_threshold.clamp(0.0, 1.0);
+        let alert: Rgba = [242, 66, 54, 255];
+        let active_col = if val >= warn { alert } else { accent };
+
+        // 240-degree sweep from bottom-left (150°) clockwise through top to bottom-right (390°).
+        let start_ang = 5.0 * PI / 6.0;
+        let sweep_ang = 4.0 * PI / 3.0;
+
+        // Outer machined drop shadow + metallic bezel ring.
+        self.fill_circle([center[0], center[1] + 1.5], radius + 1.5, [3, 5, 8, 165]);
+        if let Some(bezel_path) = circle_path(center, radius) {
+            self.fill_path_linear_gradient(
+                &bezel_path,
+                [center[0], center[1] - radius],
+                [center[0], center[1] + radius],
+                &[
+                    (0.0, [92, 106, 120, 255]),
+                    (0.45, [44, 53, 62, 255]),
+                    (1.0, [20, 25, 31, 255]),
+                ],
+            );
+            self.stroke_path(
+                &bezel_path,
+                LineStyle {
+                    color: [12, 16, 22, 230],
+                    width_px: 1.25,
+                },
+            );
+        }
+
+        // Recessed dark backlit dial face.
+        let face_r = radius * 0.88;
+        if let Some(face_path) = circle_path(center, face_r) {
+            self.fill_path_radial_gradient(
+                &face_path,
+                [center[0], center[1] - face_r * 0.15],
+                face_r * 1.08,
+                &[
+                    (0.0, lerp_rgba([20, 29, 36, 255], active_col, 0.08)),
+                    (0.75, [10, 15, 20, 255]),
+                    (1.0, [5, 8, 12, 255]),
+                ],
+            );
+            self.stroke_path(
+                &face_path,
+                LineStyle {
+                    color: [110, 130, 148, 95],
+                    width_px: 1.0,
+                },
+            );
+        }
+
+        // Scale arc track + redline danger band + glowing active arc.
+        let arc_r = radius * 0.72;
+        let arc_w = (radius * 0.095).clamp(2.5, 7.0);
+        let full_arc = ArcGeometry {
+            center,
+            radius: arc_r,
+            start: start_ang,
+            sweep: sweep_ang,
+        };
+        self.arc(
+            full_arc,
+            LineStyle {
+                color: [32, 46, 56, 175],
+                width_px: arc_w,
+            },
+        );
+        if warn < 0.999 {
+            let redline = ArcGeometry {
+                center,
+                radius: arc_r,
+                start: start_ang + sweep_ang * warn,
+                sweep: sweep_ang * (1.0 - warn),
+            };
+            self.arc(
+                redline,
+                LineStyle {
+                    color: [220, 48, 42, 145],
+                    width_px: arc_w,
+                },
+            );
+        }
+        if val > 0.004 {
+            let active_arc = ArcGeometry {
+                center,
+                radius: arc_r,
+                start: start_ang,
+                sweep: sweep_ang * val,
+            };
+            self.glow_arc(active_arc, active_col, arc_w * 0.78, arc_w * 0.85);
+        }
+
+        // Major & minor calibration tick marks.
+        let total_ticks = 32u32;
+        for i in 0..=total_ticks {
+            let frac = i as f32 / total_ticks as f32;
+            let ang = start_ang + sweep_ang * frac;
+            let major = i % 4 == 0;
+            let r_outer = radius * 0.84;
+            let r_inner = radius * if major { 0.65 } else { 0.76 };
+            let col = if frac >= warn {
+                [245, 78, 66, if major { 235 } else { 155 }]
+            } else if frac <= val {
+                scale_alpha(brighten(accent, 0.3), if major { 0.92 } else { 0.55 })
+            } else {
+                [145, 168, 184, if major { 170 } else { 85 }]
+            };
+            self.line(
+                radial(center, r_inner, ang),
+                radial(center, r_outer, ang),
+                LineStyle {
+                    color: col,
+                    width_px: if major { 1.6 } else { 0.95 },
+                },
+            );
+        }
+
+        // Top instrument label.
+        if !label.is_empty() {
+            let label_h = (radius * 0.155).clamp(7.0, 11.5);
+            let lw = Self::text_width(label, FontFace::Display, label_h);
+            self.text(
+                [center[0] - lw * 0.5, center[1] - radius * 0.44],
+                label,
+                FontFace::Display,
+                label_h,
+                [172, 196, 212, 225],
+            );
+        }
+
+        // Glowing tapered needle.
+        let needle_ang = start_ang + sweep_ang * val;
+        let tip = radial(center, radius * 0.76, needle_ang);
+        let tail = radial(center, -radius * 0.17, needle_ang);
+        self.glow_line(
+            center,
+            tip,
+            scale_alpha(active_col, 0.85),
+            (radius * 0.045).clamp(1.4, 3.0),
+            (radius * 0.09).clamp(2.5, 6.0),
+        );
+        let perp_a = needle_ang + FRAC_PI_2;
+        let half_base = (radius * 0.048).clamp(1.5, 3.5);
+        let b1 = radial(tail, half_base, perp_a);
+        let b2 = radial(tail, -half_base, perp_a);
+        let mut needle = PathBuilder::new();
+        needle.move_to(tip[0], tip[1]);
+        needle.line_to(b1[0], b1[1]);
+        needle.line_to(b2[0], b2[1]);
+        needle.close();
+        if let Some(needle_path) = needle.finish() {
+            self.fill_path(&needle_path, [242, 248, 255, 255]);
+        }
+
+        // Layered metallic center hub cap.
+        self.fill_circle(center, radius * 0.145, [12, 16, 22, 255]);
+        self.fill_circle(center, radius * 0.105, [76, 90, 104, 255]);
+        self.fill_circle(
+            [center[0] - radius * 0.025, center[1] - radius * 0.025],
+            radius * 0.042,
+            brighten(active_col, 0.45),
+        );
+
+        // Crisp glowing tabular value readout in the bottom dial cutout.
+        if !value_text.is_empty() {
+            let val_h = (radius * 0.25).clamp(8.5, 17.0);
+            let vw = Self::text_width(value_text, FontFace::MonospaceBold, val_h);
+            self.glow_text(
+                [center[0] - vw * 0.5, center[1] + radius * 0.34],
+                value_text,
+                FontFace::MonospaceBold,
+                val_h,
+                brighten(active_col, 0.35),
+                scale_alpha(active_col, 0.72),
+                3.5,
+            );
+        }
+    }
+
+    /// Smooth or segmented multi-stop telemetry / thermal gradient bar
+    /// (e.g., teal -> amber -> crimson). Pass `segments <= 1` for a smooth bar,
+    /// or `segments > 1` for crisp segmented cells.
+    pub fn gradient_bar(
+        &mut self,
+        rect: Rect,
+        fill_01: f32,
+        segments: u16,
+        colors: &[(f32, Rgba)],
+    ) {
+        if !fill_01.is_finite() || rect.width() <= 2.0 || rect.height() <= 2.0 {
+            return;
+        }
+        let fill = fill_01.clamp(0.0, 1.0);
+        let default_stops: [(f32, Rgba); 3] = [
+            (0.0, [48, 214, 198, 255]),
+            (0.6, [242, 176, 48, 255]),
+            (1.0, [238, 62, 52, 255]),
+        ];
+        let stops = if colors.is_empty() {
+            &default_stops[..]
+        } else {
+            colors
+        };
+
+        // Recessed trough housing.
+        self.fill_rect(rect, [8, 12, 16, 235]);
+        self.technical_border(
+            rect,
+            LineStyle {
+                color: [56, 72, 86, 190],
+                width_px: 1.0,
+            },
+        );
+
+        let Some(inner) = Rect::from_ltrb(
+            rect.left() + 2.0,
+            rect.top() + 2.0,
+            rect.right() - 2.0,
+            rect.bottom() - 2.0,
+        ) else {
+            return;
+        };
+
+        if segments <= 1 {
+            let active_w = inner.width() * fill;
+            if let Some(active_rect) =
+                Rect::from_xywh(inner.left(), inner.top(), active_w, inner.height())
+            {
+                let path = PathBuilder::from_rect(active_rect);
+                self.fill_path_linear_gradient(
+                    &path,
+                    [inner.left(), inner.top()],
+                    [inner.right(), inner.top()],
+                    stops,
+                );
+                // Top specular gloss strip.
+                if let Some(gloss) = Rect::from_xywh(
+                    active_rect.left(),
+                    active_rect.top(),
+                    active_rect.width(),
+                    (active_rect.height() * 0.34).max(1.0),
+                ) {
+                    self.fill_rect(gloss, [255, 255, 255, 42]);
+                }
+                // Luminous leading edge tip.
+                let tip_col = brighten(sample_gradient_stops(stops, fill), 0.65);
+                self.glow_line(
+                    [active_rect.right(), active_rect.top()],
+                    [active_rect.right(), active_rect.bottom()],
+                    tip_col,
+                    1.5,
+                    3.0,
+                );
+            }
+            return;
+        }
+
+        let segs = f32::from(segments);
+        let pitch = inner.width() / segs;
+        let gap = (pitch * 0.18).clamp(1.25, 3.5).min(pitch * 0.45);
+        let cell_w = (pitch - gap).max(1.0);
+        for i in 0..segments {
+            let x = inner.left() + f32::from(i) * pitch;
+            let pos = (f32::from(i) + 0.5) / segs;
+            let col = sample_gradient_stops(stops, pos);
+            let Some(cell) = Rect::from_xywh(x, inner.top(), cell_w, inner.height()) else {
+                continue;
+            };
+            // Inactive dim background cell.
+            self.fill_rect(cell, lerp_rgba([16, 22, 28, 220], col, 0.10));
+
+            let level = (fill * segs - f32::from(i)).clamp(0.0, 1.0);
+            if level > 0.005 {
+                if let Some(lit_rect) =
+                    Rect::from_xywh(x, inner.top(), cell.width() * level, inner.height())
+                {
+                    self.fill_rect(lit_rect, col);
+                    if let Some(gloss) = Rect::from_xywh(
+                        lit_rect.left(),
+                        lit_rect.top(),
+                        lit_rect.width(),
+                        (lit_rect.height() * 0.32).max(1.0),
+                    ) {
+                        self.fill_rect(gloss, [255, 255, 255, 48]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tactical aiming reticle with precision crosshair, segmented curved charge/heat arcs,
+    /// and dynamic target-lock corner brackets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reticle_dynamic(
+        &mut self,
+        center: [f32; 2],
+        inner_r: f32,
+        outer_r: f32,
+        charge_01: f32,
+        heat_01: f32,
+        locked: bool,
+        primary_color: Rgba,
+        alert_color: Rgba,
+    ) {
+        if ![center[0], center[1], inner_r, outer_r, charge_01, heat_01]
+            .into_iter()
+            .all(f32::is_finite)
+            || inner_r <= 2.0
+            || outer_r <= inner_r
+        {
+            return;
+        }
+        let charge = charge_01.clamp(0.0, 1.0);
+        let heat = heat_01.clamp(0.0, 1.0);
+
+        // Dark contrast backing for crosshair visibility against bright skies.
+        let gap = inner_r * 0.42;
+        let shadow = LineStyle {
+            color: [5, 8, 12, 165],
+            width_px: 3.4,
+        };
+        for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let p0 = [center[0] + dx * gap, center[1] + dy * gap];
+            let p1 = [center[0] + dx * inner_r, center[1] + dy * inner_r];
+            self.line(p0, p1, shadow);
+            self.glow_line(p0, p1, primary_color, 1.5, 2.5);
+        }
+
+        // Center precision pip.
+        self.fill_circle(center, 3.0, [4, 7, 10, 160]);
+        self.fill_circle(center, 2.0, if locked { alert_color } else { primary_color });
+        self.fill_circle(center, 1.0, [255, 255, 255, 240]);
+
+        // Left segmented curved CHARGE arc (centered at PI, spanning 96°).
+        let segments = 8usize;
+        let span = 96.0f32.to_radians();
+        let seg_gap = 3.0f32.to_radians();
+        let seg_sweep = (span - seg_gap * (segments - 1) as f32) / segments as f32;
+        let left_bottom = PI - span * 0.5;
+        for i in 0..segments {
+            // Fill bottom-to-top on the left side (PI - span/2 -> PI + span/2 goes clockwise = upward on left).
+            let frac = (i as f32 + 0.5) / segments as f32;
+            let a0 = left_bottom + i as f32 * (seg_sweep + seg_gap);
+            let arc = ArcGeometry {
+                center,
+                radius: outer_r,
+                start: a0,
+                sweep: seg_sweep,
+            };
+            self.arc(
+                arc,
+                LineStyle {
+                    color: scale_alpha(primary_color, 0.22),
+                    width_px: 3.6,
+                },
+            );
+            if frac <= charge + 0.02 {
+                self.glow_arc(arc, primary_color, 3.4, 3.8);
+            }
+        }
+
+        // Right segmented curved HEAT arc (centered at 0, spanning 96°, filling bottom-to-top).
+        let right_bottom = span * 0.5;
+        for i in 0..segments {
+            let frac = (i as f32 + 0.5) / segments as f32;
+            // Start at +span/2 (bottom-right) and step counter-clockwise (upward).
+            let a0 = right_bottom - i as f32 * (seg_sweep + seg_gap);
+            let arc = ArcGeometry {
+                center,
+                radius: outer_r,
+                start: a0,
+                sweep: -seg_sweep,
+            };
+            let seg_col = lerp_rgba(primary_color, alert_color, (frac * 1.15).clamp(0.0, 1.0));
+            self.arc(
+                arc,
+                LineStyle {
+                    color: scale_alpha(seg_col, 0.20),
+                    width_px: 3.6,
+                },
+            );
+            if frac <= heat + 0.02 {
+                self.glow_arc(arc, seg_col, 3.4, 4.0);
+            }
+        }
+
+        // Subtle outer stadia ticks at cardinal angles.
+        for ang in [-FRAC_PI_2, FRAC_PI_2] {
+            self.line(
+                radial(center, outer_r - 4.0, ang),
+                radial(center, outer_r + 4.0, ang),
+                LineStyle {
+                    color: scale_alpha(primary_color, 0.65),
+                    width_px: 1.25,
+                },
+            );
+        }
+
+        // Dynamic target-lock corner brackets.
+        let br_r = outer_r * if locked { 1.15 } else { 1.32 };
+        let br_len = outer_r * if locked { 0.28 } else { 0.22 };
+        let br_col = if locked {
+            alert_color
+        } else {
+            scale_alpha(primary_color, 0.58)
+        };
+        let br_glow = if locked { 4.2 } else { 0.0 };
+        let br_w = if locked { 2.0 } else { 1.35 };
+        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let corner = [center[0] + sx * br_r * 0.86, center[1] + sy * br_r * 0.86];
+            self.glow_line(
+                corner,
+                [corner[0] - sx * br_len, corner[1]],
+                br_col,
+                br_w,
+                br_glow,
+            );
+            self.glow_line(
+                corner,
+                [corner[0], corner[1] - sy * br_len],
+                br_col,
+                br_w,
+                br_glow,
+            );
+            if locked {
+                // Inner diamond lock pip pointing toward target.
+                let pip = [
+                    center[0] + sx * (inner_r * 1.18),
+                    center[1] + sy * (inner_r * 1.18),
+                ];
+                self.fill_circle(pip, 2.0, alert_color);
+            }
+        }
+    }
+
+    /// Clean chamfered orthogonal node-graph connector trace with directional tick
+    /// and terminal sockets for tech / skill trees.
+    pub fn graph_connector(
+        &mut self,
+        from: [f32; 2],
+        to: [f32; 2],
+        color: Rgba,
+        width: f32,
+        active: bool,
+    ) {
+        if ![from[0], from[1], to[0], to[1], width]
+            .into_iter()
+            .all(f32::is_finite)
+            || width <= 0.0
+        {
+            return;
+        }
+        let dx = to[0] - from[0];
+        let dy = to[1] - from[1];
+        let mut pb = PathBuilder::new();
+        pb.move_to(from[0], from[1]);
+
+        let (mid_pt, dir): ([f32; 2], [f32; 2]) = if dx.abs() < 2.0 || dy.abs() < 2.0 {
+            pb.line_to(to[0], to[1]);
+            let mid = [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5];
+            let len = dx.hypot(dy).max(1.0);
+            (mid, [dx / len, dy / len])
+        } else if dx.abs() >= dy.abs() {
+            // Horizontal exit -> 45° chamfered bridge -> horizontal entry.
+            let mid_x = (from[0] + to[0]) * 0.5;
+            let diag = (dy.abs() * 0.5).min(dx.abs() * 0.38);
+            let sdx = dx.signum();
+            let p1 = [mid_x - sdx * diag, from[1]];
+            let p2 = [mid_x + sdx * diag, to[1]];
+            pb.line_to(p1[0], p1[1]);
+            pb.line_to(p2[0], p2[1]);
+            pb.line_to(to[0], to[1]);
+            let mid = [(p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5];
+            let seg_dx = p2[0] - p1[0];
+            let seg_dy = p2[1] - p1[1];
+            let len = seg_dx.hypot(seg_dy).max(1.0);
+            (mid, [seg_dx / len, seg_dy / len])
+        } else {
+            // Vertical exit -> 45° chamfered bridge -> vertical entry.
+            let mid_y = (from[1] + to[1]) * 0.5;
+            let diag = (dx.abs() * 0.5).min(dy.abs() * 0.38);
+            let sdy = dy.signum();
+            let p1 = [from[0], mid_y - sdy * diag];
+            let p2 = [to[0], mid_y + sdy * diag];
+            pb.line_to(p1[0], p1[1]);
+            pb.line_to(p2[0], p2[1]);
+            pb.line_to(to[0], to[1]);
+            let mid = [(p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5];
+            let seg_dx = p2[0] - p1[0];
+            let seg_dy = p2[1] - p1[1];
+            let len = seg_dx.hypot(seg_dy).max(1.0);
+            (mid, [seg_dx / len, seg_dy / len])
+        };
+
+        let Some(path) = pb.finish() else {
+            return;
+        };
+        if active {
+            self.stroke_path_glow(&path, color, width, width * 2.4);
+        } else {
+            self.stroke_path_rounded(
+                &path,
+                LineStyle {
+                    color: scale_alpha(color, 0.35),
+                    width_px: (width * 0.85).max(1.0),
+                },
+            );
+        }
+
+        // Directional chevron tick at midpoint.
+        let chev_len = (width * 2.8).clamp(4.5, 9.0);
+        let perp = [-dir[1], dir[0]];
+        let tip = [mid_pt[0] + dir[0] * chev_len * 0.5, mid_pt[1] + dir[1] * chev_len * 0.5];
+        let wing1 = [
+            mid_pt[0] - dir[0] * chev_len * 0.5 + perp[0] * chev_len * 0.55,
+            mid_pt[1] - dir[1] * chev_len * 0.5 + perp[1] * chev_len * 0.55,
+        ];
+        let wing2 = [
+            mid_pt[0] - dir[0] * chev_len * 0.5 - perp[0] * chev_len * 0.55,
+            mid_pt[1] - dir[1] * chev_len * 0.5 - perp[1] * chev_len * 0.55,
+        ];
+        let mut chev = PathBuilder::new();
+        chev.move_to(wing1[0], wing1[1]);
+        chev.line_to(tip[0], tip[1]);
+        chev.line_to(wing2[0], wing2[1]);
+        if let Some(chev_path) = chev.finish() {
+            let c = if active {
+                brighten(color, 0.45)
+            } else {
+                scale_alpha(color, 0.45)
+            };
+            self.stroke_path_rounded(
+                &chev_path,
+                LineStyle {
+                    color: c,
+                    width_px: (width * 0.9).max(1.2),
+                },
+            );
+        }
+
+        // Terminal sockets.
+        let sock_r = (width * 1.45).clamp(2.5, 5.0);
+        for pt in [from, to] {
+            if active {
+                self.fill_circle(pt, sock_r + 1.5, scale_alpha(color, 0.30));
+                self.fill_circle(pt, sock_r, color);
+                self.fill_circle(pt, sock_r * 0.45, [245, 252, 255, 255]);
+            } else {
+                self.fill_circle(pt, sock_r, [16, 22, 28, 235]);
+                if let Some(ring) = circle_path(pt, sock_r) {
+                    self.stroke_path(
+                        &ring,
+                        LineStyle {
+                            color: scale_alpha(color, 0.45),
+                            width_px: 1.0,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn fill_circle(&mut self, center: [f32; 2], radius: f32, color: Rgba) {
+        if let Some(path) = circle_path(center, radius) {
+            self.fill_path(&path, color);
         }
     }
 
@@ -206,34 +1570,7 @@ impl VectorCanvas {
     }
 
     pub fn arc(&mut self, geometry: ArcGeometry, style: LineStyle) {
-        let ArcGeometry {
-            center,
-            radius,
-            start,
-            sweep,
-        } = geometry;
-        if ![center[0], center[1], radius, start, sweep]
-            .into_iter()
-            .all(f32::is_finite)
-            || radius <= 0.0
-            || sweep == 0.0
-        {
-            return;
-        }
-        let sweep = sweep.clamp(-std::f32::consts::TAU, std::f32::consts::TAU);
-        let count = (radius * sweep.abs() / 3.0).ceil().clamp(8.0, 720.0) as u16;
-        let mut builder = PathBuilder::new();
-        let [x, y] = radial(center, radius, start);
-        builder.move_to(x, y);
-        for i in 1..=count {
-            let [x, y] = radial(
-                center,
-                radius,
-                start + sweep * f32::from(i) / f32::from(count),
-            );
-            builder.line_to(x, y);
-        }
-        if let Some(path) = builder.finish() {
+        if let Some(path) = build_arc_path(geometry) {
             self.stroke_path(&path, style);
         }
     }
@@ -262,7 +1599,7 @@ impl VectorCanvas {
         grid: LineStyle,
         contacts: &[RadarContact],
     ) {
-        let sweep = std::f32::consts::TAU;
+        let sweep = TAU;
         for ring in [radius * 0.5, radius] {
             self.arc(
                 ArcGeometry {
@@ -274,7 +1611,7 @@ impl VectorCanvas {
                 grid,
             );
         }
-        for axis in [0.0, std::f32::consts::FRAC_PI_2] {
+        for axis in [0.0, FRAC_PI_2] {
             self.line(
                 radial(center, radius, axis),
                 radial(center, -radius, axis),
@@ -459,6 +1796,10 @@ impl VectorCanvas {
     }
 }
 
+fn rgba_to_color([r, g, b, a]: Rgba) -> Color {
+    Color::from_rgba8(r, g, b, a)
+}
+
 fn paint([r, g, b, a]: Rgba) -> Paint<'static> {
     let mut paint = Paint {
         anti_alias: true,
@@ -466,6 +1807,128 @@ fn paint([r, g, b, a]: Rgba) -> Paint<'static> {
     };
     paint.set_color_rgba8(r, g, b, a);
     paint
+}
+
+fn scale_alpha([r, g, b, a]: Rgba, factor: f32) -> Rgba {
+    [r, g, b, (f32::from(a) * factor.clamp(0.0, 1.0)).round() as u8]
+}
+
+fn scale_line(style: LineStyle, alpha_factor: f32) -> LineStyle {
+    LineStyle {
+        color: scale_alpha(style.color, alpha_factor),
+        width_px: style.width_px,
+    }
+}
+
+fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    [
+        mix(a[0], b[0]),
+        mix(a[1], b[1]),
+        mix(a[2], b[2]),
+        mix(a[3], b[3]),
+    ]
+}
+
+fn brighten(c: Rgba, amount: f32) -> Rgba {
+    lerp_rgba(c, [255, 255, 255, c[3]], amount)
+}
+
+fn darken(c: Rgba, factor: f32) -> Rgba {
+    let f = factor.clamp(0.0, 1.0);
+    [
+        (f32::from(c[0]) * f).round() as u8,
+        (f32::from(c[1]) * f).round() as u8,
+        (f32::from(c[2]) * f).round() as u8,
+        c[3],
+    ]
+}
+
+fn luminance([r, g, b, _]: Rgba) -> f32 {
+    (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0
+}
+
+fn sample_gradient_stops(stops: &[(f32, Rgba)], t: f32) -> Rgba {
+    if stops.is_empty() {
+        return [255, 255, 255, 255];
+    }
+    if stops.len() == 1 {
+        return stops[0].1;
+    }
+    let t = t.clamp(0.0, 1.0);
+    if t <= stops[0].0 {
+        return stops[0].1;
+    }
+    for pair in stops.windows(2) {
+        let (p0, c0) = pair[0];
+        let (p1, c1) = pair[1];
+        if t <= p1 {
+            let span = (p1 - p0).max(1e-5);
+            return lerp_rgba(c0, c1, (t - p0) / span);
+        }
+    }
+    stops[stops.len() - 1].1
+}
+
+fn chamfered_path(rect: Rect, bevel_px: f32) -> Option<Path> {
+    let cut = bevel_px.clamp(0.0, rect.width().min(rect.height()) * 0.5);
+    let (l, r, t, b) = (rect.left(), rect.right(), rect.top(), rect.bottom());
+    let mut builder = PathBuilder::new();
+    builder.move_to(l + cut, t);
+    for (x, y) in [
+        (r - cut, t),
+        (r, t + cut),
+        (r, b - cut),
+        (r - cut, b),
+        (l + cut, b),
+        (l, b - cut),
+        (l, t + cut),
+    ] {
+        builder.line_to(x, y);
+    }
+    builder.close();
+    builder.finish()
+}
+
+fn circle_path(center: [f32; 2], radius: f32) -> Option<Path> {
+    if ![center[0], center[1], radius].into_iter().all(f32::is_finite) || radius <= 0.0 {
+        return None;
+    }
+    let mut builder = PathBuilder::new();
+    builder.push_circle(center[0], center[1], radius);
+    builder.finish()
+}
+
+fn build_arc_path(geometry: ArcGeometry) -> Option<Path> {
+    let ArcGeometry {
+        center,
+        radius,
+        start,
+        sweep,
+    } = geometry;
+    if ![center[0], center[1], radius, start, sweep]
+        .into_iter()
+        .all(f32::is_finite)
+        || radius <= 0.0
+        || sweep == 0.0
+    {
+        return None;
+    }
+    let sweep = sweep.clamp(-TAU, TAU);
+    let count = (radius * sweep.abs() / 2.5).ceil().clamp(8.0, 720.0) as u16;
+    let mut builder = PathBuilder::new();
+    let [x, y] = radial(center, radius, start);
+    builder.move_to(x, y);
+    for i in 1..=count {
+        let [x, y] = radial(
+            center,
+            radius,
+            start + sweep * f32::from(i) / f32::from(count),
+        );
+        builder.line_to(x, y);
+    }
+    builder.finish()
 }
 
 fn inset_rect(rect: Rect, half_stroke: f32) -> Option<Rect> {

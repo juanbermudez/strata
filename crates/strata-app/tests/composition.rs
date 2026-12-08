@@ -105,3 +105,61 @@ fn svg_displays_and_canvas_blend_over_a_pbr_frame() {
     let refreshed = gpu.render_offscreen_rgba(&frame, W, H).unwrap();
     assert_eq!(pixel(&refreshed, 16, 31), &pixels);
 }
+
+#[test]
+fn gpu_ui_surface_styles_shade_crt_holographic_and_metallic_overlays() {
+    use strata_app::FontFace;
+    use strata_render::UiSurfaceStyle;
+
+    let mut gpu = WgpuRenderer::open().unwrap();
+    let camera = CameraDesc::perspective(Vec3::Z * 4., Vec3::ZERO, 1., 2., 0.1, 30.);
+    let mut frame = FramePacket::scene(camera);
+    let base_sky = gpu.render_offscreen_rgba(&frame, W, H).unwrap();
+
+    let mut canvas = VectorCanvas::new(W, H).unwrap();
+    canvas.clear([14, 22, 28, 255]);
+    canvas.fill_rect(Rect::from_xywh(16.0, 16.0, 96.0, 32.0).unwrap(), [48, 220, 200, 255]);
+    canvas.text([24.0, 24.0], "TEST", FontFace::DisplayBold, 16.0, [250, 250, 255, 255]);
+
+    let tex = gpu.upload_ui_rgba_texture(W, H, canvas.pixels()).unwrap();
+    assert_eq!(gpu.ui_texture_style(tex).unwrap(), UiSurfaceStyle::Standard);
+    let overlays = [UiOverlayQuad {
+        texture: tex,
+        rect: [0., 0., 1., 1.],
+        tint: [1.; 4],
+    }];
+    frame.ui_overlays = &overlays;
+    let standard_frame = gpu.render_offscreen_rgba(&frame, W, H).unwrap();
+
+    // CrtPhosphor applies scanlines + phosphor bloom + barrel vignette.
+    gpu.set_ui_texture_style(tex, UiSurfaceStyle::CrtPhosphor)
+        .unwrap();
+    assert_eq!(gpu.ui_texture_style(tex).unwrap(), UiSurfaceStyle::CrtPhosphor);
+    let crt_frame = gpu.render_offscreen_rgba(&frame, W, H).unwrap();
+    assert_ne!(standard_frame, crt_frame);
+
+    // MetallicBezel preserves transparent alpha pixels while shading opaque areas.
+    let mut transparent_canvas = VectorCanvas::new(W, H).unwrap();
+    transparent_canvas.clear([0, 0, 0, 0]);
+    transparent_canvas.fill_rect(
+        Rect::from_xywh(32.0, 16.0, 64.0, 32.0).unwrap(),
+        [96, 112, 128, 255],
+    );
+    gpu.update_rgba_texture(tex, W, H, transparent_canvas.pixels())
+        .unwrap();
+    // Updating texture preserves previously assigned style until explicitly changed.
+    assert_eq!(gpu.ui_texture_style(tex).unwrap(), UiSurfaceStyle::CrtPhosphor);
+
+    gpu.set_ui_texture_style(tex, UiSurfaceStyle::MetallicBezel)
+        .unwrap();
+    let metallic_frame = gpu.render_offscreen_rgba(&frame, W, H).unwrap();
+    assert_eq!(pixel(&metallic_frame, 2, 2), pixel(&base_sky, 2, 2));
+    assert_ne!(pixel(&metallic_frame, 64, 32), pixel(&base_sky, 64, 32));
+
+    // HolographicGlass renders frosted translucent glass + Fresnel edge glow even over transparent canvas.
+    gpu.set_ui_texture_style(tex, UiSurfaceStyle::HolographicGlass)
+        .unwrap();
+    let holo_frame = gpu.render_offscreen_rgba(&frame, W, H).unwrap();
+    assert_ne!(pixel(&holo_frame, 2, 2), pixel(&base_sky, 2, 2));
+    assert_ne!(holo_frame, metallic_frame);
+}

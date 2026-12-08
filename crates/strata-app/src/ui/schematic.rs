@@ -3,12 +3,29 @@ use std::{
     fmt::Write,
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use tiny_skia::Pixmap;
 use usvg::roxmltree::{Document, Node};
 
-use super::{rasterize_tree, svg_options};
+use super::{canvas::EMBEDDED_FONT_BYTES, rasterize_tree, svg_options};
+
+/// Shared `usvg` font database preloaded with the embedded TrueType UI fonts
+/// (`Chakra Petch` and `IBM Plex Mono`) so SVG `<text>` elements render deterministically.
+pub(crate) fn embedded_svg_fontdb() -> Arc<usvg::fontdb::Database> {
+    static FONTDB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    FONTDB
+        .get_or_init(|| {
+            let mut db = usvg::fontdb::Database::new();
+            for bytes in EMBEDDED_FONT_BYTES {
+                db.load_font_data(bytes.to_vec());
+            }
+            db.set_sans_serif_family("Chakra Petch");
+            db.set_monospace_family("IBM Plex Mono");
+            Arc::new(db)
+        })
+        .clone()
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SvgTransform {
