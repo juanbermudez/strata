@@ -49,6 +49,12 @@
         var inscatter = f.sun.rgb * sun_vis * sun_phase * sun_elev * 0.42
             + f.horizon.rgb * 0.12;
 
+        let lamp = primary_spot_sample(pos);
+        if lamp.w > 0.0 {
+            inscatter += f.spot_color_int.rgb * lamp.w * spot_shadow_fast(pos)
+                * henyey_greenstein(dot(r_ws, lamp.xyz), 0.62);
+        }
+
         // Nearby dynamic explosion & lamp halos scattering through mist.
         for (var j = 0u; j < arrayLength(&lights); j++) {
             let l = lights[j];

@@ -191,12 +191,12 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
     let ss_ao_contact = sample_ao_contact(i.pos.xy);
     let sun_vis = visibility(i.world, n, max(dot(n, l), 0.0), z, i.pos.xy) * ss_ao_contact.y;
     var color = direct(n, v, l, base, metal, rough) * f.sun.rgb * sun_vis;
-    color += local_lighting(i.world, n, v, base, metal, rough);
+    color += local_lighting(i.world, n, v, base, metal, rough, i.pos.xy);
 
     let spec = textureSampleLevel(env, clamp_sampler, reflect(-v, n), rough * 5.0).rgb;
     let brdf = textureSampleLevel(lut, clamp_sampler, vec2f(nv, rough), 0.0).rg;
     let indirect_ao = vec3f(ao) * gtao_multibounce(ss_ao_contact.x, base);
-    color += indirect_ao * (base * (1.0 - metal) * irradiance(n) / 3.14159 + spec * (mix(vec3f(0.04), base, metal) * brdf.x + brdf.y));
+    color += f.landscape.z * indirect_ao * (base * (1.0 - metal) * irradiance(n) / 3.14159 + spec * (mix(vec3f(0.04), base, metal) * brdf.x + brdf.y));
 
     var ssr_weight = 0.0;
     if puddle_mask > 0.001 {

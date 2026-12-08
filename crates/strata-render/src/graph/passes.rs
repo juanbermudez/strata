@@ -246,6 +246,7 @@ impl Graph {
         &self,
         d: &g::Device,
         shadow: &g::TextureView,
+        spot_shadow: &g::TextureView,
         refl: &g::TextureView,
         depth: &g::TextureView,
         ao_contact: &g::TextureView,
@@ -267,6 +268,7 @@ impl Graph {
                 view(detail_norm),
                 view(detail_rough),
                 view(ao_contact),
+                view(spot_shadow),
             ],
         )
     }
@@ -430,7 +432,10 @@ impl Graph {
         is_hdr: bool,
         counts: &mut Counts,
     ) {
-        let mut key = [0; 15];
+        let mut key = [0; 24];
+        key[15] = u.landscape[2].to_bits();
+        key[16..20].copy_from_slice(&u.celestial_dir_rad.map(f32::to_bits));
+        key[20..24].copy_from_slice(&u.celestial_col_str.map(f32::to_bits));
         key[13] = u.landscape[0].to_bits();
         key[14] = u.landscape[1].to_bits();
         key[0] = f.sky.panorama.map_or(0, |h| h.0 as u32 + 1);
@@ -492,6 +497,7 @@ impl Graph {
         let bindings = self.world(
             d,
             &self.dummy_depth,
+            &self.dummy_spot_depth,
             exterior,
             &self.textures[0].view,
             &self.white_ao,
@@ -530,7 +536,7 @@ impl Graph {
             let group = self.quad_group(
                 d,
                 q,
-                5 + i,
+                6 + i,
                 cabin.camera.proj * cabin.camera.view * display.transform,
                 [1.; 4],
                 display.texture,
@@ -688,7 +694,7 @@ impl Graph {
         self.environment(d, q, e, &mut env, f, uniform, pano, is_hdr, &mut counts);
 
         // Pass 1: 3-Cascade Stabilized Directional Shadow Maps (3 x 1536x1536).
-        let shadow_bind = self.world(d, &self.dummy_depth, dummy, dummy, &self.white_ao);
+        let shadow_bind = self.world(d, &self.dummy_depth, &self.dummy_spot_depth, dummy, dummy, &self.white_ao);
         let is_water = |mesh: MeshHandle| {
             self.materials[self.meshes[mesh.0].material.0].desc.surface_kind == SurfaceKind::Water
         };
@@ -697,13 +703,20 @@ impl Graph {
                 .iter()
                 .filter(move |&&(mesh, _, _)| !omit_water || !is_water(mesh))
         };
-        let shadow_frames = [&main, &shadow_c1, &shadow_c2];
-        for (ci, shadow_cam) in shadow_frames.iter().enumerate() {
+        let spot_frame = (uniform.spot.params[3] > 0.).then(|| {
+            let mut spot = uniform;
+            spot.shadow_splits[3] = 3.;
+            self.frame_binding(d, q, 5, sky_texture, is_hdr, bytemuck::bytes_of(&spot))
+        });
+        let directional = [&main, &shadow_c1, &shadow_c2].into_iter()
+            .zip(&targets.shadow_layers).map(|(camera, target)| (camera, target, "directional shadow csm"));
+        let spotlight = spot_frame.as_ref().map(|camera| (camera, &targets.spot_shadow, "spotlight shadow"));
+        for (shadow_cam, target, label) in spotlight.into_iter().chain(directional) {
             let mut p = begin(
                 e,
-                "directional shadow csm",
+                label,
                 &[],
-                Some((&targets.shadow_layers[ci], g::LoadOp::Clear(1.))),
+                Some((target, g::LoadOp::Clear(1.))),
             );
             p.set_pipeline(&self.p.shadow);
             self.bind_world(
@@ -722,6 +735,12 @@ impl Graph {
             }
         }
 
+        // Keep inactive frames from sampling (and implicitly initializing) the spotlight target.
+        let spot_depth = if spot_frame.is_some() {
+            &targets.spot_shadow
+        } else {
+            &self.dummy_spot_depth
+        };
         let post_bind = |source: &g::TextureView,
                          aux: &g::TextureView,
                          bloom: &g::TextureView,
@@ -809,6 +828,7 @@ impl Graph {
                 let prepass_world = self.world(
                     d,
                     &self.dummy_depth,
+                    &self.dummy_spot_depth,
                     dummy,
                     dummy,
                     &self.white_ao,
@@ -893,7 +913,7 @@ impl Graph {
             let needs_freeze = any_msaa_after_opaque || pass_has_ssr;
 
             // Main Opaque HDR pass (Early-Z LessEqual against Depth Prepass when !mirrored).
-            let world = self.world(d, &targets.shadow_array, refl, dummy, ao_view);
+            let world = self.world(d, &targets.shadow_array, spot_depth, refl, dummy, ao_view);
             {
                 let depth_load = if mirrored {
                     g::LoadOp::Clear(1.)
@@ -969,6 +989,7 @@ impl Graph {
                 let decal_world = self.world(
                     d,
                     &targets.shadow_array,
+                    spot_depth,
                     dummy,
                     &layer.frozen,
                     ao_view,
@@ -993,6 +1014,7 @@ impl Graph {
                 let vol_world = self.world(
                     d,
                     &targets.shadow_array,
+                    spot_depth,
                     dummy,
                     &targets.half_gbuf,
                     &self.white_ao,
@@ -1040,7 +1062,7 @@ impl Graph {
                 } else {
                     refl
                 };
-                let fx_world = self.world(d, &targets.shadow_array, fx_bg, &layer.frozen, ao_view);
+                let fx_world = self.world(d, &targets.shadow_array, spot_depth, fx_bg, &layer.frozen, ao_view);
                 let mut p = begin(
                     e,
                     "transmissive and emissive volumes",
@@ -1132,7 +1154,7 @@ impl Graph {
             );
             let local = self.scene(d, q, 2, cabin.poses, cabin.lights, &[], &[])?;
             if matches!(f.optics.mode, OpticsMode::Standard) {
-                let world = self.world(d, &self.dummy_depth, dummy, dummy, &self.white_ao);
+                let world = self.world(d, &self.dummy_depth, &self.dummy_spot_depth, dummy, dummy, &self.white_ao);
                 let mut p = begin(
                     e,
                     "near field radiance",
@@ -1331,7 +1353,7 @@ impl Graph {
                 let [x, y, w, h] = ui.rect;
                 let m = Mat4::from_translation(Vec3::new(2. * x + w - 1., 1. - 2. * y - h, 0.))
                     * Mat4::from_scale(Vec3::new(w, h, 1.));
-                let group = self.quad_group(d, q, 9 + i, m, ui.tint, ui.texture, f.sky.time);
+                let group = self.quad_group(d, q, 10 + i, m, ui.tint, ui.texture, f.sky.time);
                 p.set_bind_group(0, &group, &[]);
                 counts.simple(&mut p, 6);
             }
@@ -1357,7 +1379,7 @@ impl Graph {
                     Vec4::Z,
                     center.extend(0.).extend(1.),
                 );
-                let slot = 9 + f.ui_overlays.len() + i;
+                let slot = 10 + f.ui_overlays.len() + i;
                 let group = self.quad_group(d, q, slot, matrix, line.tint, TextureHandle(0), 0.);
                 p.set_bind_group(0, &group, &[]);
                 counts.simple(&mut p, 6);

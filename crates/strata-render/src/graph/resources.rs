@@ -180,6 +180,7 @@ impl Layouts {
                     tex,
                     tex,
                     tex,
+                    sampled(g::TextureViewDimension::D2, true),
                 ],
             ),
             depth_1x: layout(d, &[sampled(g::TextureViewDimension::D2, true)]),
@@ -403,6 +404,7 @@ pub(super) struct Targets {
     pub glare: g::TextureView,
     pub exterior: g::TextureView,
     pub scene_composed: Option<g::TextureView>,
+    pub spot_shadow: g::TextureView,
     pub shadow_array: g::TextureView,
     pub shadow_layers: [g::TextureView; 3],
 }
@@ -449,6 +451,7 @@ impl Targets {
             bloom_up: image_target(d, "bloom upsample pyramid", half, HDR, 1, levels, 1),
             exterior: view("frozen exterior", size, FORMAT),
             scene_composed: None,
+            spot_shadow: view("spotlight shadow", [768, 768], DEPTH),
             shadow_array,
             shadow_layers,
         }
@@ -478,7 +481,7 @@ pub(super) struct Environment {
     pub cube_view: g::TextureView,
     pub brdf: g::TextureView,
     pub sh: g::Buffer,
-    pub key: Option<[u32; 15]>,
+    pub key: Option<[u32; 24]>,
 }
 
 impl Environment {

@@ -80,17 +80,20 @@ pub enum WeatherMode {
     Rain,
     Storm,
 }
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct WeatherParams {
     pub mode: WeatherMode,
     pub density: f32,
     pub rain_intensity: f32,
     pub wetness: f32,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct SkyAtmosphereParams {
     /// Intensity of optional distant aerial streaks.
     pub aerial_activity: f32,
+    #[serde(skip)] // Renderer-local resource handle.
     pub panorama: Option<TextureHandle>,
     pub horizon: Vec3,
     pub zenith: Vec3,
@@ -98,6 +101,11 @@ pub struct SkyAtmosphereParams {
     pub ridge_strength: f32,
     /// Lowest sampled elevation (sine of latitude) in an HDR sky panorama.
     pub panorama_horizon_crop: f32,
+    pub celestial_direction: Vec3,
+    pub celestial_color: Vec3,
+    pub celestial_radius: f32,
+    pub celestial_strength: f32,
+    pub ambient_scale: f32,
     pub water_y: f32,
     pub time: f32,
     pub weather: WeatherParams,
@@ -111,6 +119,11 @@ impl Default for SkyAtmosphereParams {
             zenith: Vec3::new(0.004, 0.009, 0.025),
             ridge_strength: 1.,
             panorama_horizon_crop: 0.22,
+            celestial_direction: Vec3::new(0.18, 0.24, -0.95).normalize(),
+            celestial_color: Vec3::ZERO,
+            celestial_radius: 0.055,
+            celestial_strength: 0.,
+            ambient_scale: 1.,
             water_y: 0.,
             time: 0.,
             weather: Default::default(),

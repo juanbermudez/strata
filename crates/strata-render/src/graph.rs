@@ -635,6 +635,7 @@ pub(crate) struct Graph {
     targets: Mutex<Option<Targets>>,
     lattice: g::TextureView,
     dummy_depth: g::TextureView,
+    dummy_spot_depth: g::TextureView,
     quad: Mesh,
     cube: Mesh,
     sphere: Mesh,
@@ -798,6 +799,7 @@ impl Graph {
             targets: Mutex::new(None),
             lattice: noise_volume(d, q),
             dummy_depth,
+            dummy_spot_depth: subview(&dummy_depth_tex, 0, 0),
             sphere: m(geo),
             quad: m(quad),
             cube: m(cube),
@@ -891,6 +893,51 @@ impl Graph {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+struct SpotUniform {
+    vp: [f32; 16],
+    origin_range: [f32; 4],
+    dir_cos: [f32; 4],
+    color_int: [f32; 4],
+    params: [f32; 4],
+}
+
+fn primary_spotlight(lights: &[SpotlightDesc]) -> Option<usize> {
+    lights.iter().position(|s| {
+        s.length > 0.5 && s.end_radius > 0. && s.direction.try_normalize().is_some()
+            && (s.intensity > 0.01 || s.density > 0.001)
+    })
+}
+
+impl SpotlightDesc {
+    fn cone_cosines(&self) -> (f32, f32) {
+        let ratio = if self.inner_cone_ratio > 0. {
+            self.inner_cone_ratio.min(1.)
+        } else {
+            0.40
+        };
+        let outer = self.end_radius.atan2(self.length);
+        ((self.end_radius * ratio).atan2(self.length).cos(), outer.cos())
+    }
+
+    fn shadow_uniform(&self) -> SpotUniform {
+        let dir = self.direction.normalize();
+        let up = if dir.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
+        let (inner, outer) = self.cone_cosines();
+        let fov = (2.24 * self.end_radius.atan2(self.length)).clamp(0.001, std::f32::consts::PI - 0.001);
+        let vp = Mat4::perspective_rh(fov, 1., 0.45, self.length * 1.15)
+            * Mat4::look_to_rh(self.origin, dir, up);
+        SpotUniform {
+            vp: vp.to_cols_array(),
+            origin_range: self.origin.extend(self.length).into(),
+            dir_cos: dir.extend(outer).into(),
+            color_int: self.color.extend(self.intensity.max(0.)).into(),
+            params: [inner, self.density.max(0.), self.end_radius, 1.],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
 struct Uniform {
     vp: [f32; 16],
     inv_vp: [f32; 16],
@@ -913,6 +960,9 @@ struct Uniform {
     stage3: [f32; 4],
     stage3b: [f32; 4],
     landscape: [f32; 4],
+    celestial_dir_rad: [f32; 4],
+    celestial_col_str: [f32; 4],
+    spot: SpotUniform,
 }
 
 /// Stabilized 3-cascade directional shadow map matrices and split depths.
@@ -1088,10 +1138,15 @@ impl Uniform {
                 bloom_levels as f32,
                 if has_scene_hdr_copy { 1.0 } else { 0.0 },
             ],
+            celestial_dir_rad: s.celestial_direction.normalize_or(Vec3::Y)
+                .extend(s.celestial_radius.clamp(0.005, 0.25)).into(),
+            celestial_col_str: s.celestial_color.extend(s.celestial_strength.clamp(0., 5.)).into(),
+            spot: primary_spotlight(f.spotlights).filter(|_| mode != 2.)
+                .map_or_else(bytemuck::Zeroable::zeroed, |i| f.spotlights[i].shadow_uniform()),
             landscape: [
                 s.ridge_strength.clamp(0., 1.),
                 s.panorama_horizon_crop.clamp(0., 1.),
-                0.,
+                s.ambient_scale.clamp(0., 2.),
                 0.,
             ],
         }
@@ -1110,12 +1165,17 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
             [0.; 4],
         ]);
     }
-    for s in f.spotlights {
+    let primary = primary_spotlight(f.spotlights);
+    for (i, s) in f.spotlights.iter().enumerate() {
+        if s.density <= 0. || s.length <= 0. || s.end_radius <= 0. || s.direction.try_normalize().is_none() {
+            continue;
+        }
+        let (inner, outer) = s.cone_cosines();
         a.push([
             s.origin.extend(s.end_radius).into(),
             s.direction.extend(s.length).into(),
             s.color.extend(s.density).into(),
-            [1., 0., 0., 0.],
+            [1., inner, outer, (primary == Some(i)) as u8 as f32],
             [0.; 4],
         ]);
     }
@@ -1132,8 +1192,11 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
                     k => 2. + k as u32 as f32,
                 },
                 s.age,
-                0.,
-                0.,
+                s.rotation,
+                match s.kind {
+                    ParticleKind::Smoke | ParticleKind::ColdMist | ParticleKind::Blast => 0.26 * s.rotation.sin(),
+                    _ => 0.,
+                },
             ],
             [0.; 4],
         ]);

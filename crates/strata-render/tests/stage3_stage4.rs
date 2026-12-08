@@ -659,6 +659,7 @@ fn six_point_pyro_flipbooks_heat_haze_shockwaves_and_1080p_performance() {
 
     // 2. Verify 6-way directional sun lighting: sun on +X lights right side of smoke puff, sun on -X lights left side!
     let smoke = [BillboardFx3D {
+        rotation: 0.0,
         center: Vec3::new(0.0, 1.5, 0.0),
         velocity: Vec3::Y,
         radius: 1.4,
@@ -687,6 +688,23 @@ fn six_point_pyro_flipbooks_heat_haze_shockwaves_and_1080p_performance() {
         "6-point lightmap smoke must visibly shift illumination direction when sun moves +X -> -X"
     );
 
+    // Move camera and puff together across four former roll-hash cells.
+    let delta = Vec3::X * 0.5;
+    let moved = [BillboardFx3D { center: smoke[0].center + delta, ..smoke[0] }];
+    let mut tracked = FramePacket::scene(CameraDesc::perspective(
+        cam.eye_pos + delta, smoke[0].center + delta, 0.68, 16. / 9., 0.1, 80.,
+    ));
+    tracked.sky = frame.sky;
+    tracked.optics = frame.optics;
+    tracked.lighting = frame.lighting;
+    tracked.fx_billboards = &moved;
+    let translated = gpu.render_offscreen_rgba(&tracked, 256, 144).unwrap();
+    let turned = [BillboardFx3D { rotation: 1.4, ..moved[0] }];
+    tracked.fx_billboards = &turned;
+    let rotated = gpu.render_offscreen_rgba(&tracked, 256, 144).unwrap();
+    assert!(diff_pixels(&sun_left, &translated, 2) < 12, "camera-tracked smoke changed orientation");
+    assert!(diff_pixels(&rotated, &translated, 4) > 100, "roll must change the directional texture");
+
     // 3. Verify nearby explosion point light scatters warm orange radiance through the dense smoke puff.
     frame.lighting.sun = Vec3::ZERO;
     let unlit_smoke = gpu.render_offscreen_rgba(&frame, 256, 144).unwrap();
@@ -709,6 +727,7 @@ fn six_point_pyro_flipbooks_heat_haze_shockwaves_and_1080p_performance() {
     // 4. Verify Blackbody emission cools from bright early detonation (age=0.05) to darker cooled soot (age=0.88).
     frame.lights = &[];
     let hot_blast = [BillboardFx3D {
+        rotation: 0.0,
         center: Vec3::new(0.0, 1.5, 0.0),
         velocity: Vec3::Y,
         radius: 1.3,
@@ -772,6 +791,7 @@ fn six_point_pyro_flipbooks_heat_haze_shockwaves_and_1080p_performance() {
         .validated(|g| g.render_offscreen_rgba(&shock_frame, 256, 144))
         .unwrap();
     let shock = [BillboardFx3D {
+        rotation: 0.0,
         center: Vec3::new(0.0, 1.0, 0.2),
         velocity: Vec3::Y,
         radius: 2.2,
@@ -1113,4 +1133,160 @@ fn night_exposure_adapts_and_restarts_on_mode_entry() {
     f.sky.time = 0.;
     f.optics.mode = OpticsMode::NightVision;
     assert_eq!(render(&f), first);
+}
+
+#[test]
+fn spotlight_lights_a_dark_receiver_and_a_blocker_casts_a_shadow() {
+    let mut gpu = WgpuRenderer::open().unwrap();
+    let gray = gpu
+        .register_material(MaterialDesc {
+            color: [0.55, 0.55, 0.55, 1.],
+            metallic: 0.,
+            roughness: 0.8,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut box_mesh = MeshBuilder::default();
+    box_mesh.add_beveled_box(Vec3::ONE, 0.02);
+    let mesh = gpu.register_mesh(box_mesh, gray).unwrap();
+    let poses = [
+        pose(Mat4::from_translation(-0.2 * Vec3::Z) * Mat4::from_scale(Vec3::new(5., 4., 0.2))),
+        pose(Mat4::from_translation(Vec3::new(-2., 0., 2.5)) * Mat4::from_scale(Vec3::splat(0.33))),
+    ];
+    let cam = CameraDesc::perspective(Vec3::Z * 7., Vec3::ZERO, 0.8, 1.5, 0.1, 30.);
+    let mut f = FramePacket::scene(cam);
+    let receiver = [(mesh, 0, 1)];
+    let both = [(mesh, 0, 2)];
+    f.poses = &poses;
+    f.mesh_ranges = &receiver;
+    f.sky.horizon = Vec3::splat(0.008);
+    f.sky.zenith = Vec3::splat(0.002);
+    f.sky.ambient_scale = 0.04;
+    f.lighting.sun = Vec3::ZERO;
+    f.optics.bloom = 0.;
+    f.optics.anamorphic = 0.;
+    f.optics.gtao_strength = 0.;
+    f.optics.ssr_strength = 0.;
+    let render = |f: &FramePacket| gpu.render_offscreen_rgba(f, 240, 160).unwrap();
+    let center = |pixels: &[u8]| region_luma(pixels, 240, 116, 76, 124, 84);
+    let dark = center(&render(&f));
+    let spot = [SpotlightDesc {
+        origin: Vec3::new(-4., 0., 5.),
+        direction: Vec3::new(4., 0., -5.),
+        length: 12.,
+        end_radius: 5.,
+        color: Vec3::ONE,
+        intensity: 320.,
+        density: 0.,
+        inner_cone_ratio: 0.4,
+    }];
+    f.spotlights = &spot;
+    let lit = center(&render(&f));
+    f.mesh_ranges = &both;
+    let shadowed = render(&f);
+    let blocked = center(&shadowed);
+    let adjacent = region_luma(&shadowed, 240, 151, 76, 159, 84);
+    assert!(dark < 18. && lit > dark + 90., "dark={dark}, lit={lit}");
+    assert!(
+        blocked < lit * 0.25 && adjacent > blocked + 55.,
+        "unobstructed={lit}, shadow={blocked}, spill={adjacent}"
+    );
+
+    // Looking across a volume-only cone, the blocker is outside the sample rectangle
+    // but intercepts all rays from the lamp to the downstream medium.
+    let beam = [SpotlightDesc {
+        origin: -3. * Vec3::X,
+        direction: Vec3::X,
+        length: 6.,
+        end_radius: 1.,
+        intensity: 0.,
+        density: 1.5,
+        ..spot[0]
+    }];
+    let obstacle = [pose(
+        Mat4::from_translation(-1.5 * Vec3::X) * Mat4::from_scale(Vec3::splat(0.5)),
+    )];
+    f.spotlights = &beam;
+    f.mesh_ranges = &[];
+    let open_beam = center(&render(&f));
+    f.mesh_ranges = &receiver;
+    f.poses = &obstacle;
+    let blocked_beam = center(&render(&f));
+    assert!(
+        open_beam > blocked_beam + 30.,
+        "open beam={open_beam}, occluded beam={blocked_beam}"
+    );
+}
+
+#[test]
+fn celestial_limb_corona_and_animated_water_reflection() {
+    let mut gpu = WgpuRenderer::open().unwrap();
+    let water = gpu
+        .register_material(MaterialDesc {
+            surface_kind: SurfaceKind::Water,
+            water_params: [1., 0.24, 0.14, 0.25],
+            ..Default::default()
+        })
+        .unwrap();
+    let mesh = TerrainMeshBuilder::build(
+        [2, 2],
+        Vec2::new(-50., -80.),
+        Vec2::new(100., 90.),
+        &[0.; 4],
+        &[],
+    )
+    .unwrap();
+    let water = gpu.register_mesh(mesh, water).unwrap();
+    let ranges = [(water, 0, 1)];
+    let poses = [pose(Mat4::IDENTITY)];
+    let eye = Vec3::new(0., 2., 0.);
+    let cam = CameraDesc::perspective(eye, eye - Vec3::Z, 0.8, 1.5, 0.1, 100.);
+    let mut f = FramePacket::scene(cam);
+    f.poses = &poses;
+    f.mesh_ranges = &ranges;
+    f.sky.horizon = Vec3::splat(0.004);
+    f.sky.zenith = Vec3::splat(0.002);
+    f.sky.ambient_scale = 0.;
+    f.sky.ridge_strength = 0.;
+    f.lighting.sun = Vec3::ZERO;
+    f.optics.bloom = 0.;
+    f.optics.anamorphic = 0.;
+    f.optics.ssr_strength = 0.;
+    f.sky.celestial_direction = Vec3::new(0., 0.22, -1.).normalize();
+    f.sky.celestial_radius = 0.078;
+    f.sky.celestial_color = Vec3::new(1., 0.09, 0.045);
+    let render = |f: &FramePacket| gpu.render_offscreen_rgba(f, 288, 192).unwrap();
+    let off = render(&f);
+    f.sky.celestial_strength = 1.6;
+    let on = render(&f);
+    // Project specific angular samples on both limbs and a point in the corona.
+    let axis = f.sky.celestial_direction;
+    let diagonal = (Vec3::X - Vec3::X.cross(axis)).normalize();
+    let sample = |offset: f32| {
+        let a = offset * f.sky.celestial_radius;
+        let direction = axis * a.cos() + diagonal * a.sin();
+        let ndc = cam.proj.project_point3(direction);
+        let x = ((0.5 + ndc.x * 0.5) * 288.) as u32;
+        let y = ((0.5 - ndc.y * 0.5) * 192.) as u32;
+        region_rgb(&on, 288, x - 1, y - 1, x + 2, y + 2)
+    };
+    let core = sample(0.);
+    let rim = sample(0.99);
+    let opposite = sample(-0.99);
+    let corona = sample(1.8);
+    assert!(
+        rim[0] > core[0] + 90. && rim[1] > opposite[1] + 25. && corona[0] > core[0] + 25.,
+        "core={core:?}, rim={rim:?}, opposite={opposite:?}, corona={corona:?}"
+    );
+    let column = |pixels: &[u8]| region_rgb(pixels, 288, 135, 129, 153, 158)[0];
+    let side = region_rgb(&on, 288, 54, 129, 72, 158)[0];
+    assert!(
+        column(&on) > column(&off) + 40. && column(&on) > side + 35.,
+        "water column {}, side {side}",
+        column(&on)
+    );
+    f.sky.time += 1.2;
+    let later = render(&f);
+    let water_rows = 288 * 4 * 120;
+    assert!(diff_pixels(&on[water_rows..], &later[water_rows..], 8) > 100);
 }

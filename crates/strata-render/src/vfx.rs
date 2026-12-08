@@ -100,7 +100,7 @@ pub struct VolumetricPlumeLayer {
     /// Optional 6-point blackbody temperature / emission multiplier (`<= 0.0` defaults to `1.0`).
     #[serde(default)]
     pub emission_gain: f32,
-    /// Optional flipbook playback speed multiplier (`<= 0.0` defaults to `1.0`).
+    /// Optional flipbook playback speed multiplier (defaults to 0.72 for smoke and 1.0 otherwise).
     #[serde(default)]
     pub flipbook_speed: f32,
 }
@@ -256,6 +256,13 @@ impl VfxRecipe {
                 }
                 Emitter::VolumetricPlume(l) => {
                     let is_thruster = matches!(l.kind, PlumeKind::ThrusterPlume);
+                    let (loft_time, spread) = match l.kind {
+                        PlumeKind::Smoke | PlumeKind::Blast => (
+                            -(-1.35 * t).exp_m1() / 1.35,
+                            0.22 + 0.78 * age.powf(0.65),
+                        ),
+                        _ => (t, 0.25 + age),
+                    };
                     for _ in 0..l.count {
                         let offset = unit(&mut rng) * l.spread * rng.next_f32().cbrt();
                         let radius = l.radius.at(age) * rng.range_f32(0.82, 1.18);
@@ -263,7 +270,7 @@ impl VfxRecipe {
                             origin
                         } else {
                             let mut center =
-                                origin + offset * (0.25 + age) + Vec3::Y * l.upward_loft * t;
+                                origin + offset * spread + Vec3::Y * l.upward_loft * loft_time;
                             let half_height =
                                 if matches!(l.kind, PlumeKind::ShockDisc | PlumeKind::HeatHaze) {
                                     0.
@@ -283,6 +290,8 @@ impl VfxRecipe {
                         };
                         let speed = if l.flipbook_speed > 0. {
                             l.flipbook_speed
+                        } else if matches!(l.kind, PlumeKind::Smoke) {
+                            0.72
                         } else {
                             1.
                         };
@@ -293,6 +302,11 @@ impl VfxRecipe {
                         };
                         out.billboards.push(BillboardFx3D {
                             center,
+                            rotation: match l.kind {
+                                PlumeKind::Smoke | PlumeKind::Blast => rng.range_f32(0., std::f32::consts::TAU),
+                                PlumeKind::Flame => rng.range_f32(-0.24, 0.24),
+                                _ => 0.,
+                            },
                             velocity: if is_thruster {
                                 dir.normalize_or(Vec3::NEG_Y)
                             } else {
@@ -358,6 +372,7 @@ impl VfxRecipe {
                                     .max(0.);
                         }
                         out.billboards.push(BillboardFx3D {
+                            rotation: 0.,
                             center: pos,
                             velocity: vel,
                             radius: l.radius,

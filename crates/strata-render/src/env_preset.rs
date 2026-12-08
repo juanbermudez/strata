@@ -9,6 +9,11 @@ pub struct EnvironmentPreset {
     pub zenith: Vec3,
     pub ridge_strength: f32,
     pub panorama_horizon_crop: f32,
+    pub celestial_direction: Vec3,
+    pub celestial_color: Vec3,
+    pub celestial_radius: f32,
+    pub celestial_strength: f32,
+    pub ambient_scale: f32,
     pub sun_direction: Vec3,
     pub sun_color: Vec3,
     pub shadow_extent: f32,
@@ -34,6 +39,11 @@ impl Default for EnvironmentPreset {
         let lens = OpticsParams::default();
         Self {
             horizon: sky.horizon,
+            celestial_direction: sky.celestial_direction,
+            celestial_color: sky.celestial_color,
+            celestial_radius: sky.celestial_radius,
+            celestial_strength: sky.celestial_strength,
+            ambient_scale: sky.ambient_scale,
             zenith: sky.zenith,
             ridge_strength: sky.ridge_strength,
             panorama_horizon_crop: sky.panorama_horizon_crop,
@@ -61,6 +71,9 @@ impl EnvironmentPreset {
     pub fn from_json(source: &str) -> Result<Self, String> {
         let p: Self = serde_json::from_str(source).map_err(|e| e.to_string())?;
         if p.sun_direction.try_normalize().is_none()
+            || p.celestial_direction.try_normalize().is_none()
+            || !(0.0..=5.0).contains(&p.celestial_strength)
+            || !(0.0..=2.0).contains(&p.ambient_scale)
             || p.shadow_extent <= 0.
             || p.density < 0.
             || p.exposure < 0.
@@ -79,7 +92,7 @@ impl EnvironmentPreset {
             ]
                 .iter()
                 .any(|x| !(0. ..=1.).contains(x))
-            || [p.horizon, p.zenith, p.sun_color]
+            || [p.horizon, p.zenith, p.sun_color, p.celestial_color]
                 .iter()
                 .any(|c| c.min_element() < 0.)
         {
@@ -90,6 +103,11 @@ impl EnvironmentPreset {
 
     pub fn apply_to_frame(&self, frame: &mut FramePacket<'_>) {
         frame.sky.horizon = self.horizon;
+        frame.sky.celestial_direction = self.celestial_direction;
+        frame.sky.celestial_color = self.celestial_color;
+        frame.sky.celestial_radius = self.celestial_radius.clamp(0.005, 0.25);
+        frame.sky.celestial_strength = self.celestial_strength;
+        frame.sky.ambient_scale = self.ambient_scale;
         frame.sky.zenith = self.zenith;
         frame.sky.ridge_strength = self.ridge_strength;
         frame.sky.panorama_horizon_crop = self.panorama_horizon_crop;

@@ -15,7 +15,7 @@ fn water_surface(i: Vary) -> Output {
 
     let rough = mix(0.055, 0.12, smoothstep(14.0, 260.0, dist));
     let reflection_dir = reflect(-v, n);
-    var reflection = textureSampleLevel(env, clamp_sampler, reflection_dir, rough * 5.0).rgb;
+    var reflection = f.landscape.z * textureSampleLevel(env, clamp_sampler, reflection_dir, rough * 5.0).rgb;
     if f.extra.x > 0.5 && f.misc.x == 0.0 {
         let uv = i.pos.xy / f.viewport.xy + n.xz * 0.027;
         let border = min(uv, 1.0 - uv);
@@ -32,22 +32,30 @@ fn water_surface(i: Vary) -> Output {
     // A pure specular GGX lobe with the air/water normal-incidence reflectance.
     let f0 = vec3f(0.0204);
     var direct_glint = direct(n, v, sun, f0, 1.0, rough) * f.sun.rgb * shadow;
-    if dist < 260.0 {
-        direct_glint += local_lighting(i.world, n, v, f0, 1.0, rough);
+    if dist < 260.0 || f.spot_params.w > 0.5 {
+        direct_glint += local_lighting(i.world, n, v, f0, 1.0, rough, i.pos.xy);
     }
     let wash = 0.5 + 0.5 * sin(depth * 93.0 - f.eye.w * 1.7 + n.x * 3.0);
     let foam = (1.0 - smoothstep(0.012, 0.080, depth)) * smoothstep(0.5, 0.95, wash);
     let chop_crest = smoothstep(0.12, 0.28, length(n.xz)) * (1.0 - smoothstep(55.0, 260.0, dist)) * 0.20;
     let trough_ao = 0.58 + 0.42 * clamp(n.y, 0.0, 1.0);
     let wave_slope_shade = clamp(0.76 + 0.48 * dot(n.xz, normalize(sun.xz + vec2f(0.001))), 0.45, 1.35);
-    let illumination = (irradiance(n) / 3.14159 + f.sun.rgb * max(dot(n, sun), 0.0) * shadow) * trough_ao * wave_slope_shade;
+    let illumination = (f.landscape.z * irradiance(n) / 3.14159 + f.sun.rgb * max(dot(n, sun), 0.0) * shadow) * trough_ao * wave_slope_shade;
     let water_body = mix(body, vec3f(0.62, 0.70, 0.72), clamp(foam * 0.58 + chop_crest, 0.0, 0.68));
     var color = mix(water_body * illumination, reflection * trough_ao * 0.92, fresnel * 0.88)
               + direct_glint * max(mat.water.w, 0.0) * 1.55;
+    if celestial_enabled() {
+        // The reflected ray already includes the two animated wave slopes.
+        let axis = f.celestial_dir_rad.xyz;
+        let angle = atan2(length(cross(reflection_dir, axis)), dot(reflection_dir, axis));
+        let r = angle / (f.celestial_dir_rad.w + rough * 0.45);
+        let glint = exp(-1.35 * r * r) + 0.18 * exp(-1.5 * r);
+        color += f.celestial_col_str.rgb * f.celestial_col_str.w * glint * fresnel * 2.4;
+    }
     let horizon_ray = normalize(vec3f(-v.x, 0.002, -v.z));
     // Sample prefiltered sky cube right at the shoreline veil so distant water dissolves seamlessly into horizon mist.
     let env_horizon = textureSampleLevel(env, clamp_sampler, horizon_ray, 1.2).rgb;
-    let horizon_col = mix(env_horizon, f.horizon.rgb, 0.18);
+    let horizon_col = mix(f.horizon.rgb, env_horizon, 0.82 * sky_daylight());
     let dist_fade = clamp(1.0 - exp(-max(dist - 190.0, 0.0) * 0.0018), 0.0, 0.90) * mix(0.24, 1.0, pow(1.0 - clamp(v.y, 0.0, 1.0), 2.5));
     let edge_fade = smoothstep(560.0, 1320.0, dist);
     let horizon_fade = clamp(max(dist_fade, edge_fade), 0.0, 1.0);
@@ -154,6 +162,15 @@ fn shade(i: Vary, ground: bool) -> Output {
 
     var ao = i.ao*mix(1., select(textureSample(occlusion, surf_sampler, surf_uv).r, mra.b, mat.maps.z>0.5), mat.maps.y);
 
+    if mat.factors.w < 0.0 && !ground && i.world.y < 2.2 {
+        let wall = 1.0 - smoothstep(0.35, 0.85, abs(ns.y));
+        let damp = wall * (1.0 - smoothstep(0.0, 2.2, i.world.y))
+            * (0.50 + 0.50 * lattice_noise(i.world * vec3f(1.5, 0.65, 1.5)));
+        base *= 1.0 - 0.18 * damp;
+        rough = mix(rough, max(0.05, rough * 0.72), damp);
+        ao *= 1.0 - 0.12 * damp * (1.0 - tex.g);
+    }
+
     var scar_glow = 0.0;
     var scar_heat = 0.0;
     for (var j = 0u; j < arrayLength(&scars); j++) {
@@ -222,11 +239,11 @@ fn shade(i: Vary, ground: bool) -> Output {
         color += (wrap_diffuse + back_trans) * f.sun.rgb * mix(0.28, 1.0, sun_vis);
     }
 
-    color += local_lighting(i.world, n, v, base, metal, rough);
+    color += local_lighting(i.world, n, v, base, metal, rough, i.pos.xy);
     let spec = textureSampleLevel(env, clamp_sampler, reflect(-v, n), rough*5.).rgb;
     let brdf = textureSampleLevel(lut, clamp_sampler, vec2f(nv, rough), 0.0).rg;
     let indirect_ao = vec3f(ao) * gtao_multibounce(ss_ao_contact.x, base);
-    color += indirect_ao * (base*(1.-metal)*irradiance(n)/3.14159 + spec*(mix(vec3f(0.04), base, metal)*brdf.x+brdf.y));
+    color += f.landscape.z * indirect_ao * (base*(1.-metal)*irradiance(n)/3.14159 + spec*(mix(vec3f(0.04), base, metal)*brdf.x+brdf.y));
     var ssr_weight = 0.0;
     if ground {
         let refl_weight = wet*(0.14+0.78*pow(1.-nv, 3.));

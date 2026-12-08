@@ -24,7 +24,14 @@ struct Frame {
     stage3: vec4f,
     // x: ssr_strength, y: dt_sec, z: bloom_levels, w: has_scene_hdr_copy
     stage3b: vec4f,
-    landscape: vec4f, // ridge opacity, HDR panorama horizon crop, reserved, reserved
+    landscape: vec4f, // ridge opacity, panorama horizon crop, ambient scale, reserved
+    celestial_dir_rad: vec4f,
+    celestial_col_str: vec4f,
+    spot_vp: mat4x4f,
+    spot_origin_range: vec4f,
+    spot_dir_cos: vec4f,
+    spot_color_int: vec4f,
+    spot_params: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> f: Frame;
@@ -157,6 +164,47 @@ fn pano_sample_at(az: f32, elevation: f32) -> vec3f {
     return textureSampleLevel(panorama, sky_sampler, uv, 0.0).rgb;
 }
 
+fn celestial_enabled() -> bool {
+    return f.celestial_col_str.w > 0.001 && any(f.celestial_col_str.rgb > vec3f(0.0));
+}
+
+fn sky_daylight() -> f32 {
+    let peak = max(f.horizon.rgb, f.zenith.rgb);
+    return smoothstep(0.03, 0.09, max(peak.r, max(peak.g, peak.b)));
+}
+
+fn panorama_exposure(pano: vec3f, y: f32) -> vec3f {
+    let tint = mix(f.horizon.rgb, f.zenith.rgb, smoothstep(0.0, 0.72, abs(y)));
+    let luminance = dot(pano, vec3f(0.2126, 0.7152, 0.0722));
+    let night = tint * (pano / (1.0 + luminance));
+    return mix(night, pano, sky_daylight());
+}
+
+fn celestial_disc(d: vec3f, background: vec3f, time: f32) -> vec3f {
+    let axis = f.celestial_dir_rad.xyz;
+    let rad = f.celestial_dir_rad.w;
+    let angle = atan2(length(cross(d, axis)), dot(d, axis));
+    let r = angle / rad;
+    if r > 10.0 { return background; }
+    let light = f.celestial_col_str.rgb * f.celestial_col_str.w;
+    let up = select(vec3f(0, 1, 0), vec3f(0, 0, 1), abs(axis.y) > 0.99);
+    let right = normalize(cross(axis, up));
+    let xy = vec2f(dot(d, right), dot(d, cross(right, axis))) / sin(rad);
+    let limb = smoothstep(-0.85, 0.95, dot(xy, vec2f(0.72, -0.69)));
+    let corona = exp(-max(0.0, r - 1.0) * 1.35);
+    var sky = background + light * corona * (0.13 + 0.25 * limb);
+    let edge = smoothstep(0.92, 0.96, r);
+    if r < 0.96 {
+        let normal = vec3f(xy, sqrt(max(0.0, 1.0 - dot(xy, xy))));
+        let maria = fbm(normal * 6.0) + 0.2 * noise(normal * 29.0);
+        sky = mix((f.zenith.rgb + light * 0.008) * (0.10 + 0.22 * maria), sky, edge);
+    }
+    let rim = exp(-pow((r - 0.98) / mix(0.035, 0.11, limb), 2.0));
+    let tint = mix(light * vec3f(0.48, 0.25, 1.0) + light.r * vec3f(0.0, 0.0, 0.16),
+                   light + light.r * vec3f(0.28, 0.16, 0.012), limb);
+    return sky + tint * rim * mix(0.25, 3.2, limb) * (1.0 + 0.025 * sin(time * 1.4));
+}
+
 fn sky_background(d: vec3f) -> vec3f {
     let az = atan2(d.x, -d.z);
     if f.zenith.w > 1.5 {
@@ -171,7 +219,7 @@ fn sky_background(d: vec3f) -> vec3f {
             let low_band = f.landscape.x * (1.0 - smoothstep(0.01, 0.20, max(d.y, 0.0)));
             pano = mix(pano, max(pano * 0.55 + clean_low * 0.45, clean_low * 0.92), low_band * 0.75);
         }
-        return pano;
+        return panorama_exposure(pano, d.y);
     }
     var sky = mix(f.horizon.rgb, f.zenith.rgb, smoothstep(0., 0.72, abs(d.y)));
     if f.zenith.w > 0.5 {
@@ -180,7 +228,7 @@ fn sky_background(d: vec3f) -> vec3f {
         let uv = vec2f(phase * 0.88, mix(v, 1.124 - v, smoothstep(0.562, 0.608, v)));
         let a = textureSampleLevel(panorama, sky_sampler, uv, 0.0).rgb;
         let b = textureSampleLevel(panorama, sky_sampler, uv + vec2f(0.88, 0.), 0.0).rgb;
-        sky = mix(b, a, smoothstep(0., 0.12, phase));
+        sky = panorama_exposure(mix(b, a, smoothstep(0., 0.12, phase)), d.y);
     }
     return sky + f.sun.rgb * pow(max(dot(d, f.sun_dir.xyz), 0.), 700.);
 }
@@ -258,7 +306,24 @@ fn alpine_crag_relief(p: vec2f) -> vec3f {
 // RGB is linear radiance, alpha is the independent thermal signal.
 // Screen derivatives resolve the visible silhouettes. The cube bake has its own angular footprint.
 fn sky_color(d: vec3f, screen_filter: bool) -> vec4f {
-    let background = sky_background(d);
+    var background = sky_background(d);
+    if screen_filter && f.weather.y < 0.025 && max(f.zenith.r, max(f.zenith.g, f.zenith.b)) < 0.03 && d.y > 0.20 {
+        // Sparse direction-space stars; overcast weather and bright panorama clouds attenuate them.
+        let cell = d * 310.0;
+        let k = bitcast<vec3u>(vec3i(floor(cell)));
+        var hash = k.x * 1597334677u ^ k.y * 3812015801u ^ k.z * 2798796415u;
+        hash = (hash ^ (hash >> 16u)) * 2246822519u;
+        let seed = f32(hash ^ (hash >> 13u)) / 4294967295.0;
+        let center = length(fract(cell) - 0.5);
+        let star = smoothstep(0.94, 0.99, seed) * (1.0 - smoothstep(0.08, 0.42, center));
+        let clear = (1.0 - smoothstep(0.01, 0.08, max(background.r, max(background.g, background.b))))
+            * (1.0 - smoothstep(0.0, 0.025, f.weather.y));
+        background += vec3f(0.32, 0.38, 0.52) * star * clear * smoothstep(0.20, 0.45, d.y);
+    }
+    let time = select(0.0, f.eye.w, screen_filter);
+    if celestial_enabled() {
+        background = celestial_disc(d, background, time);
+    }
     let humidity = pow(1.0 - abs(d.y), 4.0);
     var sky = vec4f(background, mix(0.016, 0.056, humidity));
     if f.landscape.x <= 0.0 || d.y > 0.28 {
@@ -268,10 +333,18 @@ fn sky_color(d: vec3f, screen_filter: bool) -> vec4f {
     // Sample strictly above low-angle panorama trees/buildings so atmospheric mountain haze NEVER bleeds clutter.
     let upper_sky = select(
         mix(f.horizon.rgb, f.zenith.rgb, 0.25),
-        pano_sample_at(az, max(clamp(f.landscape.y, 0.0, 0.78) + 0.26 * (1.0 - clamp(f.landscape.y, 0.0, 0.78)), 0.60)),
+        panorama_exposure(pano_sample_at(az, max(clamp(f.landscape.y, 0.0, 0.78) + 0.26 * (1.0 - clamp(f.landscape.y, 0.0, 0.78)), 0.60)), 0.60),
         f.zenith.w > 1.5,
     );
-    let haze = mix(f.horizon.rgb, upper_sky, 0.42);
+    var haze = mix(f.horizon.rgb, upper_sky, 0.42);
+    var ridge_light = vec3f(0.0);
+    if celestial_enabled() {
+        let bearing = dot(normalize(d.xz + vec2f(1e-6)), normalize(f.celestial_dir_rad.xz + vec2f(1e-6)));
+        ridge_light = f.celestial_col_str.rgb * f.celestial_col_str.w * exp(-32.0 * (1.0 - bearing));
+        let band = 1.0 - smoothstep(0.01, 0.085, abs(d.y - 0.015));
+        let mist = fbm(d * vec3f(16.0, 48.0, 16.0) + vec3f(time * 0.035, 0.0, 0.0));
+        haze += band * (0.20 + 0.80 * mist) * (f.horizon.rgb * 0.25 + ridge_light * 0.06);
+    }
     let water = vec4f(mix(haze * vec3f(0.55, 0.62, 0.68),
                           upper_sky * vec3f(0.32, 0.44, 0.56), smoothstep(0., 0.45, -d.y)), 0.072);
     if d.y < -0.06 {
@@ -283,7 +356,7 @@ fn sky_color(d: vec3f, screen_filter: bool) -> vec4f {
     let original = sky;
     let az_coord = atan2(circle.x, -circle.y);
     let sun_dir = normalize(f.sun_dir.xyz);
-    let sun_lit_color = max(f.sun.rgb * 0.22, vec3f(0.18, 0.19, 0.22));
+    let sun_lit_color = f.sun.rgb * 0.24;
     let shadow_amb = mix(f.horizon.rgb, max(f.zenith.rgb, f.horizon.rgb * vec3f(0.42, 0.60, 0.92)), 0.52);
     for (var j = 0; j < 3; j++) {
         let range = heights[j];
@@ -324,7 +397,8 @@ fn sky_color(d: vec3f, screen_filter: bool) -> vec4f {
             let snow_elev = smoothstep(snow_line, snow_line + 0.045, d.y + gully_snow - depth_below_crest * 0.25);
             let snow_mask = snow_elev * (0.28 + 0.72 * smoothstep(0.05, 0.65, ndl + 0.22 * crag)) * select(0.45, 1.0, j <= 1);
             let snow_col = mix(shadow_amb * vec3f(0.74, 0.84, 1.06), sun_lit_color * vec3f(1.08, 1.05, 1.00) + shadow_amb * 0.48, clamp(ndl * 1.20, 0.0, 1.0));
-            let rock = mix(direct_rock, snow_col, clamp(snow_mask, 0.0, 0.86));
+            let rock = mix(direct_rock, snow_col, clamp(snow_mask, 0.0, 0.86))
+                + ridge_light * exp(-160.0 * depth_below_crest) * (0.018 + 0.08 * snow_mask);
 
             // Realistic atmospheric aerial perspective: clear jagged peaks, misty fjord foothills near water.
             let base_mist = 1.0 - smoothstep(-0.004, 0.042 + 0.020 * (2.0 - layer), d.y);

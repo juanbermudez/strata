@@ -309,6 +309,8 @@ fn neutral_probe_station() {
         hit_age: 0.6,
     }];
     let spots = [SpotlightDesc {
+        intensity: 0.0,
+        inner_cone_ratio: 0.40,
         origin: Vec3::new(2.6, 4., -2.4),
         direction: Vec3::new(-0.15, -1., 0.32),
         length: 4.6,
@@ -318,6 +320,7 @@ fn neutral_probe_station() {
     }];
     let fx = [
         BillboardFx3D {
+            rotation: 0.0,
             center: Vec3::new(3.45, 1.05, -0.3),
             radius: 1.16,
             color: Vec3::new(1., 0.68, 0.28),
@@ -327,6 +330,7 @@ fn neutral_probe_station() {
             kind: ParticleKind::Blast,
         },
         BillboardFx3D {
+            rotation: 0.0,
             center: Vec3::new(3.35, 2.1, -0.65),
             radius: 1.05,
             color: Vec3::splat(0.33),

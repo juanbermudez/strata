@@ -66,3 +66,46 @@ fn preset_sets_weather_lighting_and_optics_without_resetting_time() {
     assert_eq!(frame.lighting.shadow_extent, 40.);
     assert_eq!(frame.optics.exposure, 0.7);
 }
+
+#[test]
+fn smoke_loft_decelerates_while_particle_roll_replays() {
+    let recipe = VfxRecipe::from_json(r#"{"layers":[{
+        "type":"volumetric_plume","kind":"smoke","count":2,"lifetime":4,
+        "spread":0,"upward_loft":4,"min_deck_clearance":0,"radius":[[0,0.1]],
+        "opacity":[[0,1]],"tint":[1,1,1]
+    }]}"#).unwrap();
+    let samples = [0., 0.5, 1., 1.5].map(|t| emit(&recipe, t, 91));
+    let y = samples.each_ref().map(|fx| fx.billboards[0].center.y);
+    for t in 0..3 {
+        assert!(y[t+1] > y[t]);
+    }
+    let velocity_ratio = (-1.35_f32 * 0.5).exp();
+    for w in y.windows(3) {
+        assert!(((w[2] - w[1]) / (w[1] - w[0]) - velocity_ratio).abs() < 1e-5);
+    }
+    let initial = &samples[0].billboards;
+    assert_ne!(initial[0].rotation, initial[1].rotation);
+    for (j, fx) in samples.iter().enumerate() {
+        for (p, birth) in fx.billboards.iter().zip(initial) {
+            assert_eq!(p.rotation, birth.rotation);
+            assert!((p.age - j as f32 * 0.5 / 4. * 0.72).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn celestial_preset_defaults_and_bounds() {
+    let mut frame = FramePacket::triangles(&[], [0.; 4]);
+    let old = EnvironmentPreset::from_json("{}").unwrap();
+    old.apply_to_frame(&mut frame);
+    assert_eq!(frame.sky.celestial_strength, 0.);
+    assert_eq!(frame.sky.celestial_color, Vec3::ZERO);
+    assert_eq!(frame.sky.ambient_scale, 1.);
+    let custom = EnvironmentPreset::from_json(r#"{"celestial_radius":0.5,"ambient_scale":0,"celestial_strength":3,"celestial_color":[1,0.2,0.4]}"#).unwrap();
+    custom.apply_to_frame(&mut frame);
+    assert_eq!(frame.sky.ambient_scale, 0.);
+    assert_eq!(frame.sky.celestial_radius, 0.25);
+    assert_eq!(frame.sky.celestial_strength, 3.);
+    assert_eq!(frame.sky.celestial_color, Vec3::new(1., 0.2, 0.4));
+    assert!(EnvironmentPreset::from_json(r#"{"ambient_scale":2.01}"#).is_err());
+}

@@ -38,10 +38,10 @@ fn eval_six_way(l_ts: vec3f, rlt: vec3f, bbf: vec3f) -> f32 {
     return w.x * h_map + w.y * v_map + w.z * z_map;
 }
 
-fn flipbook_uv(frame_idx: u32, local_uv: vec2f, cols: u32, rows: u32) -> vec2f {
+fn flipbook_uv(frame_idx: u32, local_uv: vec2f, cols: u32, rows: u32, inset: vec2f) -> vec2f {
     let c = f32(frame_idx % cols);
     let r = f32(frame_idx / cols);
-    let clamped = clamp(local_uv, vec2f(0.012), vec2f(0.988));
+    let clamped = clamp(local_uv, inset, 1.0 - inset);
     return (vec2f(c, r) + clamped) / vec2f(f32(cols), f32(rows));
 }
 
@@ -150,8 +150,7 @@ fn cloud(i: FxVary, e: Effect) -> vec4f {
     let age = clamp(e.param.y, 0.0, 0.999);
 
     // Deterministic per-particle billboard rotation (synced with tangent basis so 6-way lighting stays world-locked).
-    let rot_seed = fract(sin(dot(floor(e.origin.xyz * 8.0), vec3f(12.9898, 78.233, 37.719))) * 43758.5453);
-    let rot_angle = select(rot_seed * 6.2831853, (rot_seed - 0.5) * 0.55, kind == 3);
+    let rot_angle = e.param.z + e.param.w * age;
     let cr = cos(rot_angle);
     let sr = sin(rot_angle);
     var p_rot = vec2f(p.x * cr - p.y * sr, p.x * sr + p.y * cr);
@@ -185,12 +184,20 @@ fn cloud(i: FxVary, e: Effect) -> vec4f {
     let idx1 = min(idx0 + 1u, total_frames - 1u);
     let blend = fract(frame_f);
 
-    let uv0 = flipbook_uv(idx0, local_uv, cols, rows);
-    let uv1 = flipbook_uv(idx1, local_uv, cols, rows);
+    let dimensions = select(min(min(textureDimensions(explo_rlt), textureDimensions(explo_bbf)), textureDimensions(explo_fire)),
+                            min(textureDimensions(smoke_rlt), textureDimensions(smoke_bbf)), is_smoke);
+    let inset = clamp(0.5 * vec2f(f32(cols), f32(rows)) / vec2f(dimensions), vec2f(0.015), vec2f(0.5));
+    var uv0 = flipbook_uv(idx0, local_uv, cols, rows, inset);
+    var uv1 = flipbook_uv(idx1, local_uv, cols, rows, inset);
 
     // Sample RLT first and early-out transparent cell margins BEFORE fetching BBF, Fire, or evaluating lights!
     var rlt: vec4f;
     if is_smoke {
+        let guide = textureSampleLevel(smoke_rlt, pyro_sampler, uv0, 0.0).rgb;
+        let bottom = textureSampleLevel(smoke_bbf, pyro_sampler, uv0, 0.0).r;
+        let flow = vec2f(guide.r - guide.g, bottom - guide.b) * 0.035;
+        uv0 = flipbook_uv(idx0, local_uv + blend * flow, cols, rows, inset);
+        uv1 = flipbook_uv(idx1, local_uv + (blend - 1.0) * flow, cols, rows, inset);
         rlt = mix(
             textureSampleLevel(smoke_rlt, pyro_sampler, uv0, 0.0),
             textureSampleLevel(smoke_rlt, pyro_sampler, uv1, 0.0),
@@ -305,6 +312,13 @@ fn cloud(i: FxVary, e: Effect) -> vec4f {
     // under AgX Punchy while sunlit lobes & fiery under-glows carve dramatic volumetric relief!).
     let soot_albedo = select(vec3f(0.019, 0.018, 0.018), e.color.rgb * 0.40, is_smoke);
     var radiance = soot_albedo * (sun_light + ambient_light + bounded_pl) + silver_rim;
+
+    let lamp = primary_spot_sample(i.w);
+    if lamp.w > 0.0 {
+        let l_ts = vec3f(dot(lamp.xyz, t_right), dot(lamp.xyz, t_up), dot(lamp.xyz, cam_fwd));
+        radiance += soot_albedo * eval_six_way(l_ts, rlt.rgb, bbf.rgb)
+            * f.spot_color_int.rgb * lamp.w * spot_shadow_fast(i.w);
+    }
 
     if !is_smoke {
         // 4. Fractured turbulent Planckian Blackbody Emission: 3D FBM + 6-way occlusion tears dark charcoal soot

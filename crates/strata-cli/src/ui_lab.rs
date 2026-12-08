@@ -251,6 +251,8 @@ fn render_showcase(
     ];
     let spotlights = [
         SpotlightDesc {
+            intensity: 0.0,
+            inner_cone_ratio: 0.40,
             origin: Vec3::new(-8.0, 10.2, -17.8),
             direction: Vec3::new(0.28, -0.92, -0.25).normalize(),
             length: 14.0,
@@ -259,6 +261,8 @@ fn render_showcase(
             density: 0.28,
         },
         SpotlightDesc {
+            intensity: 0.0,
+            inner_cone_ratio: 0.40,
             origin: Vec3::new(8.0, 10.2, -17.8),
             direction: Vec3::new(-0.28, -0.92, -0.25).normalize(),
             length: 14.0,

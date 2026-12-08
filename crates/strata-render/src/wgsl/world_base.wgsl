@@ -42,6 +42,7 @@ struct Effect {
 @group(3) @binding(6) var detail_normal_atlas: texture_2d<f32>;
 @group(3) @binding(7) var detail_rough_atlas: texture_2d<f32>;
 @group(3) @binding(8) var ao_contact: texture_2d<f32>;
+@group(3) @binding(9) var spot_shadow: texture_depth_2d;
 @group(1) @binding(7) var env: texture_cube<f32>;
 @group(1) @binding(8) var lut: texture_2d<f32>;
 @group(1) @binding(9) var<uniform> sh: array<vec4f, 9>;
@@ -87,6 +88,7 @@ fn transform(p: Pose, v: vec3f) -> vec3f {
 @vertex fn shadow_vertex(v: Vertex, @builtin(instance_index) i: u32) -> @builtin(position) vec4f {
     let w = vec4f(transform(poses[i], v.pos), 1.0);
     let cascade = u32(f.shadow_splits.w + 0.5);
+    if cascade == 3u { return f.spot_vp * w; }
     if cascade == 1u {
         return f.shadow1 * w;
     }
@@ -109,6 +111,8 @@ struct ShadowAlphaVary {
         clip = f.shadow1 * w;
     } else if cascade == 2u {
         clip = f.shadow2 * w;
+    } else if cascade == 3u {
+        clip = f.spot_vp * w;
     }
     return ShadowAlphaVary(clip, v.uv);
 }
@@ -276,8 +280,62 @@ fn direct(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metal: f32, r: f32) -> vec3
     return ((1.-fres)*(1.-metal)*base/3.14159+d*g*fres)*nl;
 }
 
-fn local_lighting(world: vec3f, n: vec3f, v: vec3f, base: vec3f, metal: f32, rough: f32) -> vec3f {
+fn eval_spot_ies(cos_theta: f32, cos_inner: f32, cos_outer: f32) -> f32 {
+    let t = clamp((cos_theta - cos_outer) / max(1.0 - cos_outer, 1e-7), 0.0, 1.0);
+    let inner = clamp((cos_inner - cos_outer) / max(1.0 - cos_outer, 1e-7), 0.005, 0.995);
+    let hot = pow(smoothstep(inner, 1.0, t), 1.4);
+    let spill = 0.38 * pow(smoothstep(0.0, 0.7 * inner, t), 1.65);
+    let ring = 1.0 - smoothstep(0.0, 0.12, abs(t / inner - 0.76));
+    return hot + spill + 0.075 * ring;
+}
+
+// xyz points towards the lamp, w is radiance per unit lamp color.
+fn primary_spot_sample(w: vec3f) -> vec4f {
+    if f.spot_params.w < 0.5 || f.spot_color_int.w <= 0.0 { return vec4f(0.0); }
+    let delta = f.spot_origin_range.xyz - w;
+    let d2 = dot(delta, delta);
+    let l = delta * inverseSqrt(max(d2, 1e-8));
+    let cosine = dot(-l, f.spot_dir_cos.xyz);
+    let axial = max(-dot(delta, f.spot_dir_cos.xyz), 0.0) / f.spot_origin_range.w;
+    if cosine <= f.spot_dir_cos.w || axial >= 1.0 { return vec4f(0.0); }
+    let profile = eval_spot_ies(cosine, f.spot_params.x, f.spot_dir_cos.w);
+    return vec4f(l, profile * f.spot_color_int.w * (1.0 - smoothstep(0.82, 1.0, axial)) / (1.0 + d2));
+}
+
+fn spot_shadow_coord(w: vec3f) -> vec3f {
+    let clip = f.spot_vp * vec4f(w, 1.0);
+    let ndc = clip.xyz / max(clip.w, 1e-5);
+    return vec3f(ndc.xy * vec2f(0.5, -0.5) + 0.5, ndc.z);
+}
+
+fn spot_shadow_fast(w: vec3f) -> f32 {
+    let p = spot_shadow_coord(w);
+    if p.z < 0.0 { return 1.0; }
+    return textureSampleCompareLevel(spot_shadow, pcf, p.xy, p.z - 0.000025);
+}
+
+fn spot_shadow_visibility(w: vec3f, n: vec3f, nl: f32, screen_pos: vec2f) -> f32 {
+    let p = spot_shadow_coord(w + n * mix(0.018, 0.003, clamp(nl, 0.0, 1.0)));
+    if p.z < 0.0 { return 1.0; }
+    let texel = 1.0 / vec2f(textureDimensions(spot_shadow));
+    let rotation = ign(screen_pos) * 6.2831853;
+    var vis = 0.0;
+    for (var j = 0; j < 5; j++) {
+        let angle = rotation + f32(j) * 2.3999632;
+        let offset = sqrt((f32(j) + 0.5) / 5.0) * vec2f(cos(angle), sin(angle));
+        vis += textureSampleCompareLevel(spot_shadow, pcf, p.xy + offset * texel * 1.35, p.z - 0.000025);
+    }
+    return vis * 0.2;
+}
+
+fn local_lighting(world: vec3f, n: vec3f, v: vec3f, base: vec3f, metal: f32, rough: f32, screen_pos: vec2f) -> vec3f {
     var color = vec3f(0.0);
+    let lamp = primary_spot_sample(world);
+    let nl = dot(n, lamp.xyz);
+    if lamp.w > 0.0 && nl > 0.0 {
+        color += direct(n, v, lamp.xyz, base, metal, rough) * f.spot_color_int.rgb
+            * lamp.w * spot_shadow_visibility(world, n, nl, screen_pos);
+    }
     for (var j = 0u;j<arrayLength(&lights);j++) {
         let light = lights[j];
         let d = light.pr.xyz-world;
@@ -328,7 +386,7 @@ fn puddle_ibl_reflection(world: vec3f, n: vec3f, v: vec3f, rough: f32, wet: f32)
     let water_n = normalize(mix(n, vec3f(rx, 1.0, rz), clamp(wet, 0.0, 1.0)));
     var r_dir = reflect(-v, water_n);
     r_dir.y = max(r_dir.y, 0.02);
-    return textureSampleLevel(env, clamp_sampler, normalize(r_dir), clamp(rough * 2.5, 0.0, 5.0)).rgb;
+    return f.landscape.z * textureSampleLevel(env, clamp_sampler, normalize(r_dir), clamp(rough * 2.5, 0.0, 5.0)).rgb;
 }
 
 // Albedo luminance calibration visualization (blue = crushed dark, red = over-bright, tinted green = valid PBR range).
@@ -375,7 +433,7 @@ fn apply_atmosphere_fog(world: vec3f, color: vec3f, z: f32) -> vec3f {
     let rayleigh_tint = mix(
         f.horizon.rgb,
         max(f.zenith.rgb * 2.4, f.horizon.rgb * vec3f(0.74, 0.94, 1.32)),
-        0.45,
+        0.45 * sky_daylight(),
     );
     let mie_glow = f.sun.rgb * hg * sun_elev * 0.32 * (1.0 - exp(-dist * mie_sigma * 1.4));
     let inscatter = mix(f.horizon.rgb, rayleigh_tint, clamp(dist / 160.0, 0.0, 0.72)) + mie_glow;

@@ -332,6 +332,10 @@ pub(crate) fn diffuse(
     let mut out = [Vec3::ZERO; 9];
     let samples = 4096;
     let sun_dir = light.direction.normalize_or(Vec3::Y);
+    let celestial = sky.celestial_direction.normalize_or(Vec3::Y);
+    let peak = sky.horizon.max(sky.zenith).max_element();
+    let daylight = ((peak - 0.03) / 0.06).clamp(0., 1.);
+    let daylight = daylight * daylight * (3. - 2. * daylight);
     for i in 0..samples {
         let y = 1. - 2. * (i as f32 + 0.5) / samples as f32;
         let phi = i as f32 * 2.3999631;
@@ -375,6 +379,21 @@ pub(crate) fn diffuse(
                     + light.sun * n.dot(sun_dir).max(0.).powi(700)
             }
         };
+        // Match the panorama night exposure and integrate the static disc and corona into diffuse SH.
+        let mut color = if panorama.is_some() && daylight < 1. {
+            let target = sky.horizon.lerp(sky.zenith, smooth(y.abs() / 0.72));
+            let luminance = color.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+            (target * color / (1. + luminance)).lerp(color, daylight)
+        } else {
+            color
+        };
+        if sky.celestial_strength > 0.001 && sky.celestial_color.max_element() > 0. {
+            let r = n.angle_between(celestial) / sky.celestial_radius.clamp(0.005, 0.25);
+            let edge = smooth((r - 0.92) / 0.04);
+            let corona = 0.24 * (-1.35 * (r - 1.).max(0.)).exp();
+            let rim = 1.5 * (-((r - 0.98) / 0.08).powi(2)).exp();
+            color = color * edge + sky.celestial_color * sky.celestial_strength * (rim + corona * edge);
+        }
         let basis = [
             0.282095,
             0.488603 * y,

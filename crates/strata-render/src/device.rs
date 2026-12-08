@@ -1017,6 +1017,7 @@ mod tests {
             emissive_gain: 2.0,
         }];
         let fx = [BillboardFx3D {
+            rotation: 0.0,
             center: glam::Vec3::new(0.0, 0.8, 0.0),
             velocity: glam::Vec3::Y,
             radius: 0.7,

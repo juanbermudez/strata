@@ -117,21 +117,12 @@ struct DecalVary {
     let sun_vis = visibility(world, n, max(dot(n, l), 0.0), scene_z, i.pos.xy) * ss_ao_contact.y;
     var color = direct(n, v, l, base, metal, rough) * f.sun.rgb * sun_vis;
 
-    for (var j = 0u; j < arrayLength(&lights); j++) {
-        let light = lights[j];
-        let delta = light.pr.xyz - world;
-        let len = length(delta);
-        if len < light.pr.w && len > 0.0001 {
-            let dir = delta / len;
-            let spot = select(1.0, smoothstep(light.dc.w, min(1.0, light.dc.w + 0.08), dot(-dir, light.dc.xyz)), dot(light.dc.xyz, light.dc.xyz) > 0.0);
-            color += direct(n, v, dir, base, metal, rough) * light.ci.rgb * light.ci.w * pow(1.0 - pow(len / light.pr.w, 4.0), 2.0) / (1.0 + len * len) * spot;
-        }
-    }
+    color += local_lighting(world, n, v, base, metal, rough, i.pos.xy);
 
     let spec = textureSampleLevel(env, clamp_sampler, reflect(-v, n), rough * 5.0).rgb;
     let brdf = textureSampleLevel(lut, clamp_sampler, vec2f(nv, rough), 0.0).rg;
     let indirect_ao = vec3f(ao) * gtao_multibounce(ss_ao_contact.x, base);
-    color += indirect_ao * (base * (1.0 - metal) * irradiance(n) / 3.14159 + spec * (mix(vec3f(0.04), base, metal) * brdf.x + brdf.y));
+    color += f.landscape.z * indirect_ao * (base * (1.0 - metal) * irradiance(n) / 3.14159 + spec * (mix(vec3f(0.04), base, metal) * brdf.x + brdf.y));
 
     // HDR emissive ember glow (boosted cleanly even if dark char albedo has low diffuse reflectance).
     let out_alpha = max(alpha, clamp(em_power * y_fade * 0.5, 0.0, 1.0));

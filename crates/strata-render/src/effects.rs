@@ -76,6 +76,10 @@ pub struct SpotlightDesc {
     pub end_radius: f32,
     pub color: Vec3,
     pub density: f32,
+    /// Direct surface lighting from the first active spotlight. Zero gives a volume-only beam.
+    pub intensity: f32,
+    /// Hotspot to outer radius ratio. Nonpositive values select 0.40.
+    pub inner_cone_ratio: f32,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum BeamKind {
@@ -124,6 +128,8 @@ pub struct BillboardFx3D {
     pub color: Vec3,
     pub opacity: f32,
     pub age: f32,
+    /// Birth-stable roll in radians.
+    pub rotation: f32,
     pub kind: ParticleKind,
 }
 pub type VfxParticle = BillboardFx3D;
