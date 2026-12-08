@@ -1,10 +1,44 @@
+fn brass_casing(i: FxVary, e: Effect, pixel_width: vec2f) -> FxSample {
+    let x = i.local.x;
+    let rim_groove = smoothstep(-0.91, -0.87, x) * (1.0 - smoothstep(-0.76, -0.70, x));
+    let shoulder = smoothstep(0.37, 0.57, x);
+    let bevel = smoothstep(0.88, 0.96, abs(x));
+    let half_width = 0.96 - 0.19 * shoulder - 0.16 * rim_groove - 0.13 * bevel;
+    let end_edge = abs(x) - 0.96;
+    let side_edge = abs(i.local.y) - half_width;
+    let edge = max(end_edge, side_edge);
+    let aa = clamp(select(pixel_width.y + pixel_width.x * 0.48, pixel_width.x, end_edge > side_edge) * 0.5, 0.006, 0.22);
+    let coverage = 1.0 - smoothstep(-aa, aa, edge);
+
+    let y = clamp(i.local.y / half_width, -1.0, 1.0);
+    let z = sqrt(max(0.02, 1.0 - y * y));
+    let basis = casing_basis(e.param.y * 9.0);
+    let n = normalize(basis * vec3f(sign(x) * bevel * 0.6, y, z));
+    let view_dir = normalize(f.eye.xyz - i.w);
+    let sun_dir = f.sun_dir.xyz;
+    let half_vec = view_dir + sun_dir;
+    let h = half_vec / max(length(half_vec), 1e-5);
+    let ndl = max(dot(n, sun_dir), 0.0);
+    let glint = pow(max(dot(n, h), 0.0), 46.0) * ndl;
+
+    let brass = clamp(e.color.rgb, vec3f(0.05), vec3f(0.85, 0.70, 0.38));
+    let tarnish = max(rim_groove, 0.36 * smoothstep(0.77, 0.94, x));
+    let metal = brass * mix(vec3f(1.0), vec3f(0.54, 0.40, 0.27), tarnish);
+    let reflected = reflect(-view_dir, n);
+    let sky = mix(f.horizon.rgb, f.zenith.rgb, smoothstep(0.0, 0.88, reflected.y));
+    let ground = f.horizon.rgb * vec3f(0.13, 0.11, 0.09);
+    let environment = mix(ground, sky, smoothstep(-0.24, 0.26, reflected.y));
+    let radiance = metal * (environment * 0.82 + f.sun.rgb * (0.052 * ndl + 0.86 * glint));
+    let alpha = coverage * clamp(e.color.a, 0.0, 1.0);
+    let warmth = mix(0.58, 0.18, clamp(e.param.y * 0.45, 0.0, 1.0));
+    let thermal_profile = mix(0.48, 0.90, z * z * z);
+    let heat = warmth * thermal_profile * alpha;
+    return FxSample(vec4f(radiance, alpha), heat);
+}
+
 fn ribbon(i: FxVary, e: Effect) -> vec4f {
     let k = i32(e.param.x);
     let x = abs(i.local.x);
-    if k==7 {
-        let body = (1.-smoothstep(0.72, 1., x))*(1.-smoothstep(0.8, 1., abs(i.local.y)));
-        return vec4f(e.color.rgb*vec3f(0.9, 0.51, 0.14)*(0.2+pow(max(0., 1.-abs(i.local.y-0.2)), 8.)*2.), body);
-    }
     let u = i.uv.y;
     if k == 11 || k == 6 {
         // Crisp velocity-stretched HDR incandescent ballistic embers (8.0-24.0 linear peak driving filmic bloom trails).
@@ -66,6 +100,7 @@ fn shock_ring(i: FxVary, e: Effect, opaque_z: f32) -> vec4f {
 }
 
 fn effect_color(i: FxVary) -> Output {
+    let pixel_width = fwidth(i.local.xy);
     let e = effects[i.index];
     let k = i32(e.param.x);
     if f.misc.x==1. && i.w.y<f.horizon.w {
@@ -87,15 +122,23 @@ fn effect_color(i: FxVary) -> Output {
     } else if k==13 {
         c = shock_ring(i,e,scene_z);
         heat = 0.78;
+    } else if k==14 {
+        let plume = thruster_plume(i, e, pixel_width);
+        c = plume.color;
+        heat = plume.heat;
+    } else if k==7 {
+        let casing = brass_casing(i, e, pixel_width);
+        c = casing.color;
+        heat = casing.heat;
     } else if k<6 || k>=14 {
         c = cloud(i, e);
-        heat = select(select(0.18, 0.015, k==5), 0.96, k<4||k==14||k==15);
+        heat = select(select(0.18, 0.015, k==5), 0.96, k<4||k==15);
     } else {
         c = ribbon(i, e);
-        heat = select(0.94, 0.11, k==7);
+        heat = 0.94;
     }
     if k != 1 && k != 13 && f.misc.x != 1.0 {
-        let soft_radius = max(0.08, e.origin.w * 0.35);
+        let soft_radius = select(max(0.08, e.origin.w * 0.35), max(0.008, e.origin.w * 0.06), k==7||k==14);
         c.a *= smoothstep(0.0, soft_radius, scene_z - z);
     }
     if c.a<0.003 {

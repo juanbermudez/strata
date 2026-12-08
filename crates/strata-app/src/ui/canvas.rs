@@ -2,11 +2,12 @@ mod font;
 
 pub(crate) use font::EMBEDDED_FONT_BYTES;
 pub use font::{FontFace, FontRegistry, TextMetrics};
+pub use tiny_skia::Color;
 
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
-    Pixmap, PixmapPaint, Point, RadialGradient, Rect, SpreadMode, Stroke, Transform,
+    FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder, Pixmap,
+    PixmapPaint, Point, RadialGradient, Rect, SpreadMode, Stroke, Transform,
 };
 
 use super::SingleUiSurface;
@@ -27,6 +28,16 @@ pub struct ArcGeometry {
     pub start: f32,
     pub sweep: f32,
 }
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReticleFeedback {
+    /// Hit confirmation opacity, from 0 to 1.
+    pub hit_flash_01: f32,
+    /// Reload progress, from 0 to 1. `None` hides the sweep.
+    pub reload_progress_01: Option<f32>,
+}
+
+const SIGHT_BACKING: Rgba = [0, 0, 0, 140];
 
 #[derive(Clone, Copy, Debug)]
 pub struct RadarContact {
@@ -1263,8 +1274,7 @@ impl VectorCanvas {
         }
     }
 
-    /// Tactical aiming reticle with precision crosshair, segmented curved charge/heat arcs,
-    /// and dynamic target-lock corner brackets.
+    /// Compact sight with caller-driven spread, charge, heat and lock state.
     #[allow(clippy::too_many_arguments)]
     pub fn reticle_dynamic(
         &mut self,
@@ -1277,6 +1287,33 @@ impl VectorCanvas {
         primary_color: Rgba,
         alert_color: Rgba,
     ) {
+        self.reticle_dynamic_with_feedback(
+            center,
+            inner_r,
+            outer_r,
+            charge_01,
+            heat_01,
+            locked,
+            primary_color,
+            alert_color,
+            ReticleFeedback::default(),
+        );
+    }
+
+    /// Draw the compact sight with optional hit confirmation and reload sweep.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reticle_dynamic_with_feedback(
+        &mut self,
+        center: [f32; 2],
+        inner_r: f32,
+        outer_r: f32,
+        charge_01: f32,
+        heat_01: f32,
+        locked: bool,
+        primary_color: Rgba,
+        alert_color: Rgba,
+        feedback: ReticleFeedback,
+    ) {
         if ![center[0], center[1], inner_r, outer_r, charge_01, heat_01]
             .into_iter()
             .all(f32::is_finite)
@@ -1285,127 +1322,237 @@ impl VectorCanvas {
         {
             return;
         }
+        let scale =
+            (self.pixmap.width().min(self.pixmap.height()) as f32 / 1080.0).clamp(0.75, 2.0);
+        let spread = inner_r.clamp(8.5 * scale, 26.0 * scale);
+        let gauge_r = outer_r.clamp(spread + 4.0 * scale, spread + 7.0 * scale);
         let charge = charge_01.clamp(0.0, 1.0);
         let heat = heat_01.clamp(0.0, 1.0);
 
-        // Dark contrast backing for crosshair visibility against bright skies.
-        let gap = inner_r * 0.42;
-        let shadow = LineStyle {
-            color: [5, 8, 12, 165],
-            width_px: 3.4,
-        };
-        for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-            let p0 = [center[0] + dx * gap, center[1] + dy * gap];
-            let p1 = [center[0] + dx * inner_r, center[1] + dy * inner_r];
-            self.line(p0, p1, shadow);
-            self.glow_line(p0, p1, primary_color, 1.5, 2.5);
-        }
-
-        // Center precision pip.
-        self.fill_circle(center, 3.0, [4, 7, 10, 160]);
-        self.fill_circle(center, 2.0, if locked { alert_color } else { primary_color });
-        self.fill_circle(center, 1.0, [255, 255, 255, 240]);
-
-        // Left segmented curved CHARGE arc (centered at PI, spanning 96°).
-        let segments = 8usize;
-        let span = 96.0f32.to_radians();
-        let seg_gap = 3.0f32.to_radians();
-        let seg_sweep = (span - seg_gap * (segments - 1) as f32) / segments as f32;
-        let left_bottom = PI - span * 0.5;
-        for i in 0..segments {
-            // Fill bottom-to-top on the left side (PI - span/2 -> PI + span/2 goes clockwise = upward on left).
-            let frac = (i as f32 + 0.5) / segments as f32;
-            let a0 = left_bottom + i as f32 * (seg_sweep + seg_gap);
-            let arc = ArcGeometry {
-                center,
-                radius: outer_r,
-                start: a0,
-                sweep: seg_sweep,
-            };
-            self.arc(
-                arc,
-                LineStyle {
-                    color: scale_alpha(primary_color, 0.22),
-                    width_px: 3.6,
-                },
-            );
-            if frac <= charge + 0.02 {
-                self.glow_arc(arc, primary_color, 3.4, 3.8);
+        let mut ticks = PathBuilder::new();
+        let start = spread - (3.3 * scale + spread * 0.12);
+        for (dx, dy) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)] {
+            for (index, (along, across)) in [
+                (start, -0.75),
+                (spread - 0.5, -0.75),
+                (spread, -0.25),
+                (spread, 0.25),
+                (spread - 0.5, 0.75),
+                (start, 0.75),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = center[0] + dx * along - dy * across;
+                let y = center[1] + dy * along + dx * across;
+                if index == 0 {
+                    ticks.move_to(x, y);
+                } else {
+                    ticks.line_to(x, y);
+                }
             }
+            ticks.close();
         }
-
-        // Right segmented curved HEAT arc (centered at 0, spanning 96°, filling bottom-to-top).
-        let right_bottom = span * 0.5;
-        for i in 0..segments {
-            let frac = (i as f32 + 0.5) / segments as f32;
-            // Start at +span/2 (bottom-right) and step counter-clockwise (upward).
-            let a0 = right_bottom - i as f32 * (seg_sweep + seg_gap);
-            let arc = ArcGeometry {
-                center,
-                radius: outer_r,
-                start: a0,
-                sweep: -seg_sweep,
-            };
-            let seg_col = lerp_rgba(primary_color, alert_color, (frac * 1.15).clamp(0.0, 1.0));
-            self.arc(
-                arc,
+        if let Some(path) = ticks.finish() {
+            self.stroke_path_rounded(
+                &path,
                 LineStyle {
-                    color: scale_alpha(seg_col, 0.20),
-                    width_px: 3.6,
+                    color: sight_backing(primary_color),
+                    width_px: 1.4,
                 },
             );
-            if frac <= heat + 0.02 {
-                self.glow_arc(arc, seg_col, 3.4, 4.0);
-            }
+            self.fill_path(&path, primary_color);
         }
+        self.sight_dot(
+            center,
+            1.0,
+            if locked { alert_color } else { primary_color },
+        );
 
-        // Subtle outer stadia ticks at cardinal angles.
-        for ang in [-FRAC_PI_2, FRAC_PI_2] {
-            self.line(
-                radial(center, outer_r - 4.0, ang),
-                radial(center, outer_r + 4.0, ang),
-                LineStyle {
-                    color: scale_alpha(primary_color, 0.65),
-                    width_px: 1.25,
-                },
-            );
-        }
-
-        // Dynamic target-lock corner brackets.
-        let br_r = outer_r * if locked { 1.15 } else { 1.32 };
-        let br_len = outer_r * if locked { 0.28 } else { 0.22 };
-        let br_col = if locked {
-            alert_color
+        let bracket_color = if locked {
+            scale_alpha(alert_color, 0.78)
         } else {
-            scale_alpha(primary_color, 0.58)
+            scale_alpha(primary_color, 0.26 + charge * 0.32)
         };
-        let br_glow = if locked { 4.2 } else { 0.0 };
-        let br_w = if locked { 2.0 } else { 1.35 };
-        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-            let corner = [center[0] + sx * br_r * 0.86, center[1] + sy * br_r * 0.86];
-            self.glow_line(
-                corner,
-                [corner[0] - sx * br_len, corner[1]],
-                br_col,
-                br_w,
-                br_glow,
+        for start in [-FRAC_PI_2 - 0.28, FRAC_PI_2 - 0.28] {
+            self.sight_arc(
+                ArcGeometry {
+                    center,
+                    radius: gauge_r,
+                    start,
+                    sweep: 0.56,
+                },
+                bracket_color,
+                1.3,
             );
-            self.glow_line(
-                corner,
-                [corner[0], corner[1] - sy * br_len],
-                br_col,
-                br_w,
-                br_glow,
+        }
+
+        // Both side gauges fill upward from their lower ends.
+        let heat_color = lerp_rgba(primary_color, alert_color, heat);
+        for (start, sweep, amount, color) in [
+            (PI - 0.55, 1.10, charge, primary_color),
+            (0.55, -1.10, heat, heat_color),
+        ] {
+            let track = ArcGeometry {
+                center,
+                radius: gauge_r,
+                start,
+                sweep,
+            };
+            self.sight_arc(track, scale_alpha(color, 0.25), 1.3);
+            self.sight_arc(
+                ArcGeometry {
+                    sweep: sweep * amount,
+                    ..track
+                },
+                color,
+                1.5,
             );
-            if locked {
-                // Inner diamond lock pip pointing toward target.
-                let pip = [
-                    center[0] + sx * (inner_r * 1.18),
-                    center[1] + sy * (inner_r * 1.18),
-                ];
-                self.fill_circle(pip, 2.0, alert_color);
+        }
+
+        if let Some(progress) = feedback
+            .reload_progress_01
+            .filter(|value| value.is_finite())
+        {
+            self.sight_arc(
+                ArcGeometry {
+                    center,
+                    radius: gauge_r + 3.5 * scale,
+                    start: -FRAC_PI_2,
+                    sweep: TAU * progress.clamp(0.0, 1.0),
+                },
+                primary_color,
+                1.3,
+            );
+        }
+        if feedback.hit_flash_01.is_finite() && feedback.hit_flash_01 > 0.0 {
+            let mut hit = PathBuilder::new();
+            for angle in [FRAC_PI_4, -FRAC_PI_4, PI - FRAC_PI_4, PI + FRAC_PI_4] {
+                let [x0, y0] = radial(center, spread * 0.52, angle);
+                let [x1, y1] = radial(center, spread * 0.84, angle);
+                hit.move_to(x0, y0);
+                hit.line_to(x1, y1);
+            }
+            if let Some(path) = hit.finish() {
+                let flash = scale_alpha(brighten(alert_color, 0.5), feedback.hit_flash_01);
+                self.stroke_sight(&path, flash, 1.5);
             }
         }
+    }
+
+    /// Draw four corner brackets and a small center diamond on a transparent sprite or overlay.
+    pub fn draw_target_lock_glyph(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        locked: bool,
+        primary: Color,
+        accent: Color,
+    ) {
+        if ![cx, cy, radius].into_iter().all(f32::is_finite) || radius <= 0.0 {
+            return;
+        }
+        let corner = radius * FRAC_1_SQRT_2;
+        let arm = radius * if locked { 0.39 } else { 0.27 };
+        let mut brackets = PathBuilder::new();
+        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let x = cx + sx * corner;
+            let y = cy + sy * corner;
+            brackets.move_to(x - sx * arm, y);
+            brackets.line_to(x, y);
+            brackets.line_to(x, y - sy * arm);
+        }
+        let color = if locked {
+            color_to_rgba(accent)
+        } else {
+            color_to_rgba(primary)
+        };
+        if let Some(path) = brackets.finish() {
+            self.stroke_sight(&path, color, 1.5);
+        }
+        if let Some(path) = diamond_path([cx, cy], radius * 0.23) {
+            self.stroke_sight(
+                &path,
+                scale_alpha(color, if locked { 0.8 } else { 0.45 }),
+                1.3,
+            );
+        }
+    }
+
+    /// Draw a hollow lead diamond with a center pinpoint.
+    pub fn draw_lead_pip_glyph(&mut self, cx: f32, cy: f32, radius: f32, color: Color) {
+        if ![cx, cy, radius].into_iter().all(f32::is_finite) || radius <= 0.0 {
+            return;
+        }
+        let center = [cx, cy];
+        let color = color_to_rgba(color);
+        if let Some(path) = diamond_path(center, radius) {
+            self.stroke_sight(&path, color, 1.3);
+        }
+        self.sight_dot(center, (radius * 0.24).min(0.9), color);
+    }
+
+    /// Draw a four-tick convergence cross with an open center.
+    pub fn draw_convergence_cross(&mut self, cx: f32, cy: f32, radius: f32, color: Color) {
+        if ![cx, cy, radius].into_iter().all(f32::is_finite) || radius <= 0.0 {
+            return;
+        }
+        let gap = radius * 0.47;
+        let mut ticks = PathBuilder::new();
+        for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            ticks.move_to(cx + dx * gap, cy + dy * gap);
+            ticks.line_to(cx + dx * radius, cy + dy * radius);
+        }
+        if let Some(path) = ticks.finish() {
+            self.stroke_sight(&path, color_to_rgba(color), 1.3);
+        }
+    }
+
+    /// Draw a projected ground ellipse and a short center tick.
+    pub fn draw_ground_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, color: Color) {
+        if ![cx, cy, rx, ry].into_iter().all(f32::is_finite) || rx <= 0.0 || ry <= 0.0 {
+            return;
+        }
+        let Some(bounds) = Rect::from_ltrb(cx - rx, cy - ry, cx + rx, cy + ry) else {
+            return;
+        };
+        let mut outline = PathBuilder::new();
+        outline.push_oval(bounds);
+        let tick = (ry * 0.40).min(2.4);
+        outline.move_to(cx, cy - tick);
+        outline.line_to(cx, cy + tick);
+        if let Some(path) = outline.finish() {
+            self.stroke_sight(&path, color_to_rgba(color), 1.3);
+        }
+    }
+
+    fn stroke_sight(&mut self, path: &Path, color: Rgba, width: f32) {
+        self.stroke_path_rounded(
+            path,
+            LineStyle {
+                color: sight_backing(color),
+                width_px: width + 1.4,
+            },
+        );
+        self.stroke_path(
+            path,
+            LineStyle {
+                color,
+                width_px: width,
+            },
+        );
+    }
+
+    fn sight_arc(&mut self, arc: ArcGeometry, color: Rgba, width: f32) {
+        if let Some(path) = build_arc_path(arc) {
+            self.stroke_sight(&path, color, width);
+        }
+    }
+
+    fn sight_dot(&mut self, center: [f32; 2], radius: f32, color: Rgba) {
+        self.fill_circle(center, radius + 0.9, sight_backing(color));
+        self.fill_circle(center, radius, color);
     }
 
     /// Clean chamfered orthogonal node-graph connector trace with directional tick
@@ -1800,6 +1947,15 @@ fn rgba_to_color([r, g, b, a]: Rgba) -> Color {
     Color::from_rgba8(r, g, b, a)
 }
 
+fn color_to_rgba(color: Color) -> Rgba {
+    let color = color.to_color_u8();
+    [color.red(), color.green(), color.blue(), color.alpha()]
+}
+
+fn sight_backing(color: Rgba) -> Rgba {
+    scale_alpha(SIGHT_BACKING, f32::from(color[3]) / 255.0)
+}
+
 fn paint([r, g, b, a]: Rgba) -> Paint<'static> {
     let mut paint = Paint {
         anti_alias: true,
@@ -1900,6 +2056,16 @@ fn circle_path(center: [f32; 2], radius: f32) -> Option<Path> {
     builder.finish()
 }
 
+fn diamond_path([x, y]: [f32; 2], radius: f32) -> Option<Path> {
+    let mut path = PathBuilder::new();
+    path.move_to(x, y - radius);
+    path.line_to(x + radius, y);
+    path.line_to(x, y + radius);
+    path.line_to(x - radius, y);
+    path.close();
+    path.finish()
+}
+
 fn build_arc_path(geometry: ArcGeometry) -> Option<Path> {
     let ArcGeometry {
         center,
@@ -1943,4 +2109,91 @@ fn inset_rect(rect: Rect, half_stroke: f32) -> Option<Rect> {
 fn radial(center: [f32; 2], radius: f32, radians: f32) -> [f32; 2] {
     let (sin, cos) = radians.sin_cos();
     [center[0] + cos * radius, center[1] + sin * radius]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type DrawGlyph = fn(&mut VectorCanvas, f32, f32, f32, Color);
+    const GLYPHS: [DrawGlyph; 5] = [
+        |canvas, x, y, r, color| canvas.draw_target_lock_glyph(x, y, r, false, color, color),
+        |canvas, x, y, r, color| canvas.draw_target_lock_glyph(x, y, r, true, color, color),
+        VectorCanvas::draw_lead_pip_glyph,
+        VectorCanvas::draw_convergence_cross,
+        |canvas, x, y, r, color| canvas.draw_ground_ellipse(x, y, r, r * 0.45, color),
+    ];
+
+    #[test]
+    fn targeting_glyphs_have_crisp_coverage_and_fit_small_sprites() {
+        let color = Color::from_rgba8(70, 235, 240, 255);
+        for draw in GLYPHS {
+            let mut canvas = VectorCanvas::new(25, 25).unwrap();
+            draw(&mut canvas, 12.5, 12.5, 8.0, color);
+            assert!(canvas
+                .pixels()
+                .chunks_exact(4)
+                .any(|p| p[2] > 190 && p[3] > 225));
+            assert!(canvas
+                .pixels()
+                .chunks_exact(4)
+                .any(|p| (1..120).contains(&p[3])));
+            for (index, p) in canvas.pixels().chunks_exact(4).enumerate() {
+                if p[3] > 0 {
+                    assert!((2..23).contains(&(index % 25)));
+                    assert!((2..23).contains(&(index / 25)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn targeting_glyphs_handle_degenerate_sizes_and_clip_at_canvas_edges() {
+        let color = Color::from_rgba8(70, 235, 240, 255);
+        for draw in GLYPHS {
+            let mut canvas = VectorCanvas::new(1, 1).unwrap();
+            for radius in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+                draw(&mut canvas, 0.5, 0.5, radius, color);
+            }
+            draw(&mut canvas, f32::NAN, 0.5, 2.0, color);
+            draw(&mut canvas, 0.5, 0.5, 2.0, Color::TRANSPARENT);
+            assert_eq!(canvas.pixels(), &[0; 4]);
+
+            draw(&mut canvas, 0.0, 0.0, 0.35, color);
+            assert!(canvas.pixels()[3] > 0);
+        }
+    }
+
+    #[test]
+    fn dynamic_reticle_keeps_its_aperture_and_draws_hit_and_reload_feedback() {
+        let center = [40.5, 40.5];
+        let primary = [70, 235, 240, 255];
+        let accent = [250, 170, 46, 255];
+        let mut canvas = VectorCanvas::new(81, 81).unwrap();
+        canvas.reticle_dynamic(center, 20.0, 52.0, 0.8, 0.65, false, primary, accent);
+        let base = canvas.pixmap().clone();
+        assert!(base.pixel(40, 40).unwrap().alpha() > 200);
+        assert_eq!(base.pixel(45, 40).unwrap().alpha(), 0);
+        assert_eq!(base.pixel(40, 10).unwrap().alpha(), 0);
+
+        canvas.clear([0; 4]);
+        canvas.reticle_dynamic_with_feedback(
+            center,
+            20.0,
+            52.0,
+            0.8,
+            0.65,
+            false,
+            primary,
+            accent,
+            ReticleFeedback {
+                hit_flash_01: 1.0,
+                reload_progress_01: Some(0.25),
+            },
+        );
+        assert_eq!(base.pixel(50, 50).unwrap().alpha(), 0);
+        assert!(canvas.pixmap().pixel(50, 50).unwrap().alpha() > 180);
+        assert_eq!(base.pixel(40, 13).unwrap().alpha(), 0);
+        assert!(canvas.pixmap().pixel(40, 13).unwrap().alpha() > 180);
+    }
 }

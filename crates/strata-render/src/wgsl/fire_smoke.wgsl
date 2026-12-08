@@ -45,6 +45,46 @@ fn flipbook_uv(frame_idx: u32, local_uv: vec2f, cols: u32, rows: u32) -> vec2f {
     return (vec2f(c, r) + clamped) / vec2f(f32(cols), f32(rows));
 }
 
+fn thruster_plume(i: FxVary, e: Effect, pixel_width: vec2f) -> FxSample {
+    let u = clamp(i.uv.y, 0.0, 1.0);
+    let r = abs(i.local.x);
+    let end_on = i.local.z;
+    let width = mix(0.46, 0.14, pow(u, 0.85)) + 0.07 * sin(3.14159 * smoothstep(0.0, 0.24, u));
+    let core_w = width * 0.58;
+    let fade = 1.0 - smoothstep(0.70, 1.0, u);
+    let edge_noise = lattice_fbm(vec3f(u * 34.0 - f.eye.w * 18.0, r * 11.0, e.origin.x + e.origin.z));
+    let shear_width = width * (1.32 + 0.24 * edge_noise);
+    let shear = (1.0 - smoothstep(width * 0.62, shear_width, r)) * (0.72 + 0.28 * edge_noise);
+    let core = 1.0 - smoothstep(core_w * 0.38, core_w, r);
+    let throat = core * (1.0 - smoothstep(0.02, 0.14, u));
+
+    // Standing compression cells with a slight oscillation around their rest positions.
+    let flicker = 0.035 * sin(f.eye.w * 28.0 + e.param.y * 12.0);
+    let axial = abs(fract(u * 5.2 - flicker) - 0.5) * 1.65;
+    let diamond = r / max(core_w, 0.05) + axial;
+    let aa = clamp((pixel_width.x / max(core_w, 0.05) + pixel_width.y * 8.58) * 0.55, 0.025, 0.24);
+    let resolved = 1.0 - smoothstep(0.06, 0.19, pixel_width.y);
+    let cells = smoothstep(0.045, 0.075, u) * (1.0 - smoothstep(0.73, 0.80, u));
+    let shock = (1.0 - smoothstep(0.69 - aa, 0.69 + aa, diamond)) * cells * resolved;
+    let apex = shock * mix(0.58, 1.0, 1.0 - smoothstep(0.04, 0.61, diamond));
+
+    let cap_r = length(vec2f(i.local.x, u * 2.0 - 1.0));
+    let cap_core = 1.0 - smoothstep(0.18, 0.43, cap_r);
+    let cap_shear = 1.0 - smoothstep(0.38, 0.66, cap_r);
+    let core_intensity = mix(max(throat, apex) * fade, cap_core, end_on);
+    let inner = mix(core * fade, cap_core, end_on);
+    let outer = mix(shear * fade, cap_shear, end_on);
+
+    let tint = max(e.color.rgb, vec3f(0.0));
+    let warm = smoothstep(0.02, 0.70, tint.r - tint.b);
+    let white_hot = mix(vec3f(0.88, 0.96, 1.0), vec3f(1.0, 0.93, 0.76), warm);
+    let hot = mix(min(tint, vec3f(1.6)) * 1.6, white_hot, 0.72) * 3.8;
+    let veil = tint * mix(vec3f(0.27, 0.40, 0.68), vec3f(0.65, 0.35, 0.15), warm);
+    let radiance = veil + tint * (inner * 0.95) + hot * core_intensity;
+    let alpha = clamp((outer * 0.36 + inner * 0.42 + core_intensity * 0.22) * e.color.a, 0.0, 1.0);
+    return FxSample(vec4f(radiance, alpha), clamp(core_intensity * 1.15, 0.0, 1.0));
+}
+
 fn cloud(i: FxVary, e: Effect) -> vec4f {
     let kind = i32(e.param.x);
     var p = i.local.xy;
@@ -88,15 +128,6 @@ fn cloud(i: FxVary, e: Effect) -> vec4f {
         let burst = exp(-r * (9.0 - 5.5 * spokes));
         return vec4f(e.color.rgb * (2.0 + burst * 8.0), burst * e.color.a * (1.0 - smoothstep(0.70, 1.0, r)));
     }
-    if kind == 14 {
-        let u = i.uv.y;
-        let shock = abs(fract(u * 4.0 - 0.08 * sin(f.eye.w * 28.0)) - 0.5) * 2.0;
-        let width = 0.22 + 0.4 * shock + 0.20 * u;
-        let column = exp(-4.0 * p.x * p.x / (width * width));
-        let diamonds = exp(-7.0 * abs(abs(p.x) - 0.24 * shock));
-        return vec4f(e.color.rgb * (1.5 + diamonds * 3.0) + vec3f(1.4) * column, column * e.color.a * smoothstep(0.0, 0.25, u) * (1.0 - smoothstep(0.94, 1.0, u)));
-    }
-
     // 6-Point Directional Lightmap Flipbook Pyro (Blast=2, Flame=3, Smoke=4, ColdMist=5).
     if r >= 0.995 || e.color.a <= 0.004 {
         return vec4f(0.0);

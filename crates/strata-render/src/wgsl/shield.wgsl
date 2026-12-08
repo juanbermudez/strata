@@ -6,6 +6,20 @@ struct FxVary {
     @location(3) @interpolate(flat) index: u32
 }
 
+struct FxSample {
+    color: vec4f,
+    heat: f32,
+}
+
+fn casing_basis(angle: f32) -> mat3x3f {
+    let right = vec3f(f.view[0].x, f.view[1].x, f.view[2].x);
+    let up = vec3f(f.view[0].y, f.view[1].y, f.view[2].y);
+    let back = vec3f(f.view[0].z, f.view[1].z, f.view[2].z);
+    let c = cos(angle);
+    let s = sin(angle);
+    return mat3x3f(right * c + up * s, up * c - right * s, back);
+}
+
 @vertex fn fx_vertex(v: Vertex, @builtin(instance_index) i: u32) -> FxVary {
     let e = effects[i];
     let kind = i32(e.param.x);
@@ -27,6 +41,29 @@ struct FxVary {
         w+=(right*v.pos.x+up*v.pos.y)*bound;
     } else if kind==16 {
         w+=vec3f(v.pos.x, 0., v.pos.y)*e.origin.w;
+    } else if kind == 14 {
+        let axis_len = length(e.axis.xyz);
+        let axis = select(vec3f(0.0, -1.0, 0.0), e.axis.xyz / max(axis_len, 1e-5), axis_len > 1e-5);
+        let eye_delta = f.eye.xyz - origin;
+        let eye_dist = length(eye_delta);
+        let view_dir = select(cross(right, up), eye_delta / max(eye_dist, 1e-5), eye_dist > 1e-5);
+        let across = cross(axis, view_dir);
+        let reference = select(right, up, abs(dot(right, view_dir)) > 0.92);
+        let fallback = normalize(reference - view_dir * dot(reference, view_dir));
+        let aligned = select(fallback, -fallback, dot(fallback, across) < 0.0);
+        let end_on = smoothstep(0.96, 0.998, abs(dot(axis, view_dir)));
+        let side = normalize(mix(across / max(length(across), 1e-5), aligned, end_on));
+        let plume_length = e.origin.w * 4.4;
+        let plume_radius = e.origin.w * 1.15;
+        let u = v.uv.y;
+        let ribbon_offset = axis * (u * plume_length);
+        // Crossfade the foreshortened ribbon into a nozzle-facing disk centered at the exit.
+        let throat_offset = cross(view_dir, side) * (v.pos.y * plume_radius);
+        w = origin + side * (v.pos.x * plume_radius) + mix(ribbon_offset, throat_offset, end_on);
+        local = vec3f(v.pos.x, u, end_on);
+    } else if kind == 7 {
+        let basis = casing_basis(e.param.y * 9.0);
+        w += (basis[0] * v.pos.x + basis[1] * (v.pos.y * 0.30)) * e.origin.w;
     } else if kind>=9 && kind<=12 {
         let dir = e.axis.xyz-origin;
         let across = normalize(cross(normalize(dir), normalize(f.eye.xyz-origin))+right*0.00001);
@@ -39,19 +76,13 @@ struct FxVary {
         var a = right;
         var b = up;
         var stretch = 1.;
-        if kind==6||kind==8||kind==14 {
+        if kind==6||kind==8 {
             let dir = e.axis.xyz;
             let rel = vec2f(dot(dir, right), dot(dir, up));
             let t = normalize(rel+vec2f(0.00001, 0));
             b = right*t.x+up*t.y;
             a = right*t.y-up*t.x;
-            stretch = select(1.+length(rel)*0.2, 2.8, kind==14);
-        }
-        if kind==7 {
-            let angle = e.param.y*9.;
-            a = right*cos(angle)+up*sin(angle);
-            b = up*cos(angle)-right*sin(angle);
-            stretch = 0.35;
+            stretch = 1.+length(rel)*0.2;
         }
         w+=(a*v.pos.x+b*v.pos.y*stretch)*e.origin.w;
     }

@@ -255,17 +255,24 @@ impl VfxRecipe {
                     }
                 }
                 Emitter::VolumetricPlume(l) => {
+                    let is_thruster = matches!(l.kind, PlumeKind::ThrusterPlume);
                     for _ in 0..l.count {
                         let offset = unit(&mut rng) * l.spread * rng.next_f32().cbrt();
                         let radius = l.radius.at(age) * rng.range_f32(0.82, 1.18);
-                        let mut center =
-                            origin + offset * (0.25 + age) + Vec3::Y * l.upward_loft * t;
-                        let half_height = if matches!(l.kind, PlumeKind::ShockDisc | PlumeKind::HeatHaze) {
-                            0.
+                        let center = if is_thruster {
+                            origin
                         } else {
-                            radius
+                            let mut center =
+                                origin + offset * (0.25 + age) + Vec3::Y * l.upward_loft * t;
+                            let half_height =
+                                if matches!(l.kind, PlumeKind::ShockDisc | PlumeKind::HeatHaze) {
+                                    0.
+                                } else {
+                                    radius
+                                };
+                            center.y = center.y.max(deck_y + l.min_deck_clearance + half_height);
+                            center
                         };
-                        center.y = center.y.max(deck_y + l.min_deck_clearance + half_height);
                         let kind = match l.kind {
                             PlumeKind::Blast => ParticleKind::Blast,
                             PlumeKind::Flame => ParticleKind::Flame,
@@ -286,7 +293,11 @@ impl VfxRecipe {
                         };
                         out.billboards.push(BillboardFx3D {
                             center,
-                            velocity: axis,
+                            velocity: if is_thruster {
+                                dir.normalize_or(Vec3::NEG_Y)
+                            } else {
+                                axis
+                            },
                             radius,
                             color: l.tint * em,
                             opacity: (gain * l.opacity.at(age)).clamp(0., 1.),
@@ -390,6 +401,61 @@ impl VfxRecipe {
                         });
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thruster_plumes_stay_at_the_nozzle_while_smoke_respects_deck_clearance() {
+        let plume = VolumetricPlumeLayer {
+            kind: PlumeKind::ThrusterPlume,
+            count: 3,
+            spread: 0.1,
+            upward_loft: 0.05,
+            min_deck_clearance: 0.4,
+            radius: Curve(vec![[0., 0.32]]),
+            tint: Vec3::ONE,
+            opacity: Curve::default(),
+            emission_gain: 1.0,
+            flipbook_speed: 1.0,
+        };
+        let recipe = VfxRecipe {
+            layers: [
+                plume.clone(),
+                VolumetricPlumeLayer {
+                    kind: PlumeKind::Smoke,
+                    ..plume
+                },
+            ]
+            .map(|plume| VfxLayer {
+                delay: 0.0,
+                lifetime: 1.0,
+                intensity: Curve::default(),
+                emitter: Emitter::VolumetricPlume(plume),
+            })
+            .into(),
+        };
+        let nozzle = Vec3::new(2.0, 0.1, -1.0);
+        let exhaust = Vec3::new(0.0, -3.0, 4.0);
+        let deck_y = 0.2;
+
+        for (age, direction) in [(0.0, exhaust), (0.6, Vec3::ZERO)] {
+            let mut out = VfxEmitOut::default();
+            recipe.evaluate(age, nozzle, direction, deck_y, 42, &mut out);
+            assert_eq!(out.billboards.len(), 6);
+            for jet in &out.billboards[..3] {
+                assert!(matches!(jet.kind, ParticleKind::ThrusterPlume));
+                assert_eq!(jet.center, nozzle);
+                assert_eq!(jet.velocity, direction.normalize_or(Vec3::NEG_Y));
+            }
+            for smoke in &out.billboards[3..] {
+                assert!(matches!(smoke.kind, ParticleKind::Smoke));
+                assert!(smoke.center.y >= deck_y + 0.4 + smoke.radius);
             }
         }
     }
