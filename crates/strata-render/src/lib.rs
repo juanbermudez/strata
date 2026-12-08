@@ -95,6 +95,18 @@ pub struct SkyAtmosphereParams {
     pub aerial_activity: f32,
     #[serde(skip)] // Renderer-local resource handle.
     pub panorama: Option<TextureHandle>,
+    /// Optional 2D scenic backdrop vista plate rendered in the sky pass while
+    /// `panorama` continues driving 32-bit HDR IBL diffuse SH and specular reflections.
+    #[serde(skip)]
+    pub backdrop: Option<TextureHandle>,
+    /// Horizontal world-X parallax factor for a 2D scenic backdrop plate (`0.0` = locked).
+    pub backdrop_parallax: f32,
+    /// Linear exposure multiplier applied when grading a 2D scenic backdrop plate.
+    pub backdrop_exposure: f32,
+    /// Linear RGB grading tint applied to a 2D scenic backdrop plate.
+    pub backdrop_tint: Vec3,
+    /// Normalized vertical horizon anchor (`0..1`) for a 2D scenic backdrop plate.
+    pub backdrop_horizon: f32,
     pub horizon: Vec3,
     pub zenith: Vec3,
     /// Opacity of the procedural mountain ranges (0..1).
@@ -115,6 +127,11 @@ impl Default for SkyAtmosphereParams {
         Self {
             aerial_activity: 0.,
             panorama: None,
+            backdrop: None,
+            backdrop_parallax: 0.,
+            backdrop_exposure: 1.,
+            backdrop_tint: Vec3::ONE,
+            backdrop_horizon: 0.562,
             horizon: Vec3::new(0.21, 0.28, 0.35),
             zenith: Vec3::new(0.004, 0.009, 0.025),
             ridge_strength: 1.,

@@ -9,6 +9,10 @@ pub struct EnvironmentPreset {
     pub zenith: Vec3,
     pub ridge_strength: f32,
     pub panorama_horizon_crop: f32,
+    pub backdrop_parallax: f32,
+    pub backdrop_exposure: f32,
+    pub backdrop_tint: Vec3,
+    pub backdrop_horizon: f32,
     pub celestial_direction: Vec3,
     pub celestial_color: Vec3,
     pub celestial_radius: f32,
@@ -47,6 +51,10 @@ impl Default for EnvironmentPreset {
             zenith: sky.zenith,
             ridge_strength: sky.ridge_strength,
             panorama_horizon_crop: sky.panorama_horizon_crop,
+            backdrop_parallax: sky.backdrop_parallax,
+            backdrop_exposure: sky.backdrop_exposure,
+            backdrop_tint: sky.backdrop_tint,
+            backdrop_horizon: sky.backdrop_horizon,
             sun_direction: sun.direction,
             sun_color: sun.sun,
             shadow_extent: sun.shadow_extent,
@@ -74,6 +82,9 @@ impl EnvironmentPreset {
             || p.celestial_direction.try_normalize().is_none()
             || !(0.0..=5.0).contains(&p.celestial_strength)
             || !(0.0..=2.0).contains(&p.ambient_scale)
+            || !(-0.01..=0.01).contains(&p.backdrop_parallax)
+            || !(0.0..=8.0).contains(&p.backdrop_exposure)
+            || !(0.05..=0.95).contains(&p.backdrop_horizon)
             || p.shadow_extent <= 0.
             || p.density < 0.
             || p.exposure < 0.
@@ -92,7 +103,7 @@ impl EnvironmentPreset {
             ]
                 .iter()
                 .any(|x| !(0. ..=1.).contains(x))
-            || [p.horizon, p.zenith, p.sun_color, p.celestial_color]
+            || [p.horizon, p.zenith, p.sun_color, p.celestial_color, p.backdrop_tint]
                 .iter()
                 .any(|c| c.min_element() < 0.)
         {
@@ -111,6 +122,10 @@ impl EnvironmentPreset {
         frame.sky.zenith = self.zenith;
         frame.sky.ridge_strength = self.ridge_strength;
         frame.sky.panorama_horizon_crop = self.panorama_horizon_crop;
+        frame.sky.backdrop_parallax = self.backdrop_parallax;
+        frame.sky.backdrop_exposure = self.backdrop_exposure;
+        frame.sky.backdrop_tint = self.backdrop_tint;
+        frame.sky.backdrop_horizon = self.backdrop_horizon;
         frame.sky.weather = WeatherParams {
             mode: self.weather_mode,
             wetness: self.wetness,

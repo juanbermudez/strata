@@ -171,14 +171,17 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
     if mat.factors.w < 0.0 && !ground {
         let wall = 1.0 - smoothstep(0.35, 0.85, abs(ns.y));
         if wall > 0.05 {
-            // Vertical rainwater/soot streaks + damp ground-splash weathering (2 fast lookups vs 6 FBM reads).
+            // Vertical rainwater/soot streaks, macro tonal patina & deep ground-contact dampness
+            // (1 fast lattice lookup + analytic macro wave — breaks up facade tiling & grounds plinths).
             let streak_n = lattice_noise(i.world * vec3f(0.92, 0.16, 0.92) + vec3f(2.1, 0.0, 5.7));
-            let damp = wall * (1.0 - smoothstep(0.0, 3.6, i.world.y)) * (0.45 + 0.55 * streak_n);
-            let patch_n = lattice_noise(i.world * 0.28 + vec3f(9.4, 1.3, 3.8));
-            let soot_streak = wall * smoothstep(0.42, 0.82, streak_n) * (0.45 + 0.55 * patch_n) * 0.24;
-            base *= (1.0 - 0.30 * damp) * (1.0 - soot_streak);
-            rough = mix(rough, max(0.08, rough * 0.68), damp);
-            ao *= (1.0 - 0.22 * damp * (1.0 - tex.g)) * (1.0 - soot_streak * 0.35);
+            let patch_n = 0.5 + 0.5 * sin(i.world.x * 0.31 + i.world.y * 0.19) * cos(i.world.z * 0.37 - i.world.x * 0.17);
+            let damp = wall * (1.0 - smoothstep(-1.2, 3.8, i.world.y)) * (0.50 + 0.50 * streak_n);
+            let ground_skirt = wall * (1.0 - smoothstep(-1.5, 1.4, i.world.y));
+            let soot_streak = wall * smoothstep(0.38, 0.82, streak_n) * (0.42 + 0.58 * patch_n) * 0.28;
+            let macro_patina = mix(0.84, 1.12, patch_n);
+            base *= macro_patina * (1.0 - 0.34 * damp) * (1.0 - 0.22 * ground_skirt) * (1.0 - soot_streak);
+            rough = mix(rough, max(0.14, rough * 0.72), damp * 0.75);
+            ao *= (1.0 - 0.28 * damp * (1.0 - tex.g)) * (1.0 - 0.22 * ground_skirt) * (1.0 - soot_streak * 0.38);
         }
     }
 

@@ -25,6 +25,8 @@ struct Frame {
     // x: ssr_strength, y: dt_sec, z: bloom_levels, w: has_scene_hdr_copy
     stage3b: vec4f,
     landscape: vec4f, // ridge opacity, panorama horizon crop, ambient scale, reserved
+    backdrop_tint_exp: vec4f, // linear RGB grading tint, w: exposure
+    backdrop_params: vec4f, // x: parallax, y: plate aspect, z: horizon v, w: reserved
     celestial_dir_rad: vec4f,
     celestial_col_str: vec4f,
     spot_vp: mat4x4f,
@@ -241,8 +243,8 @@ fn celestial_disc(d: vec3f, background: vec3f, time: f32) -> vec3f {
 fn sky_background(d: vec3f) -> vec3f {
     let az = atan2(d.x, -d.z);
     if f.zenith.w > 1.5 {
-        let y = mix(d.y, max(d.y, 0.0), f.landscape.x);
         let crop = clamp(f.landscape.y, 0.0, 0.78);
+        let y = select(d.y, max(d.y, 0.0), f.landscape.x > 0.0 || crop > 0.0);
         let elevation = crop + y * (1.0 - sign(y) * crop);
         var pano = pano_sample_at(az, elevation);
         if f.landscape.x > 0.0 {
@@ -251,6 +253,22 @@ fn sky_background(d: vec3f) -> vec3f {
             let clean_low = mix(f.horizon.rgb * 1.10, upper, 0.48);
             let low_band = f.landscape.x * (1.0 - smoothstep(0.01, 0.20, max(d.y, 0.0)));
             pano = mix(pano, max(pano * 0.55 + clean_low * 0.45, clean_low * 0.92), low_band * 0.75);
+        } else if crop > 0.0 {
+            // Soft atmospheric aerial-perspective veil along the low horizon band plus smooth canyon fade
+            // below d.y = 0 (without clamping/smearing sharp horizon landmarks vertically).
+            let low_mist = (1.0 - smoothstep(0.0, 0.12, max(d.y, 0.0))) * smoothstep(-0.04, 0.03, d.y);
+            let upper_tint = pano_sample_at(az, clamp(crop + 0.18, 0.20, 0.75));
+            let horizon_veil = mix(f.horizon.rgb * 1.15, upper_tint * 0.62, 0.42);
+            pano = mix(pano, horizon_veil, low_mist * 0.44);
+            if d.y < 0.02 {
+                let below = smoothstep(0.02, -0.055, d.y);
+                let valley_haze = mix(
+                    horizon_veil * 0.85,
+                    f.zenith.rgb * 0.38 + f.horizon.rgb * 0.30,
+                    smoothstep(0.0, -0.14, d.y),
+                );
+                pano = mix(pano, valley_haze, below * 0.96);
+            }
         }
         return panorama_exposure(pano, d.y);
     }

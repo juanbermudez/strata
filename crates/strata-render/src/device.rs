@@ -283,6 +283,18 @@ impl WgpuRenderer {
             .register_hdr_texture_scaled(&self.device, &self.queue, bytes, rgb_scale)
     }
 
+    /// Attach or clear a 2D scenic backdrop vista plate paired with an HDR/SDR sky panorama.
+    /// The paired sky panorama continues driving diffuse SH and specular cubemap IBL while
+    /// the scenic backdrop plate renders cleanly in the visual sky pass. Preserved across
+    /// GPU device recovery.
+    pub fn set_sky_backdrop(
+        &mut self,
+        sky_panorama: TextureHandle,
+        backdrop: Option<TextureHandle>,
+    ) -> Result<(), String> {
+        self.graph.set_sky_backdrop(sky_panorama, backdrop)
+    }
+
     /// Bind a global 2×2 tileable micro-detail normal & roughness atlas used by
     /// PBR materials with `detail_strength > 0.0` (Reoriented Normal Mapping).
     pub fn set_micro_detail_atlas(

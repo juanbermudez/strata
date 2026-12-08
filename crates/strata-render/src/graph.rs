@@ -884,6 +884,7 @@ impl Graph {
                 } => g.register_hdr_pixels(d, q, *width, *height, pixels.clone())?,
             };
             g.textures[h.0].ui_style = t.ui_style;
+            g.textures[h.0].backdrop = t.backdrop;
         }
         if let Some((norm, rough)) = self.detail_atlas {
             g.set_micro_detail_atlas(norm, rough)?;
@@ -978,6 +979,8 @@ struct Uniform {
     stage3: [f32; 4],
     stage3b: [f32; 4],
     landscape: [f32; 4],
+    backdrop_tint_exp: [f32; 4],
+    backdrop_params: [f32; 4],
     celestial_dir_rad: [f32; 4],
     celestial_col_str: [f32; 4],
     spot: SpotUniform,
@@ -1078,6 +1081,7 @@ impl Uniform {
         cascades: ShadowCascades,
         mode: f32,
         pano_mode: f32,
+        plate_aspect: f32,
         planar_reflections: bool,
         dt_sec: f32,
         bloom_levels: u32,
@@ -1165,6 +1169,18 @@ impl Uniform {
                 s.ridge_strength.clamp(0., 1.),
                 s.panorama_horizon_crop.clamp(0., 1.),
                 s.ambient_scale.clamp(0., 2.),
+                0.,
+            ],
+            backdrop_tint_exp: [
+                s.backdrop_tint.x.max(0.),
+                s.backdrop_tint.y.max(0.),
+                s.backdrop_tint.z.max(0.),
+                s.backdrop_exposure.clamp(0., 8.),
+            ],
+            backdrop_params: [
+                s.backdrop_parallax.clamp(-0.01, 0.01),
+                plate_aspect.clamp(0.25, 8.0),
+                s.backdrop_horizon.clamp(0.05, 0.95),
                 0.,
             ],
         }

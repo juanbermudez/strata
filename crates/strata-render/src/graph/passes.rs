@@ -75,6 +75,7 @@ impl Graph {
             return Err("more than 32 world lights".into());
         }
         if f.sky.panorama.is_some_and(|h| h.0 >= self.textures.len())
+            || f.sky.backdrop.is_some_and(|h| h.0 >= self.textures.len())
             || f.terrain.is_some_and(|t| t.mesh.0 >= self.meshes.len())
         {
             return Err("unknown environment resource".into());
@@ -588,13 +589,30 @@ impl Graph {
         let mut env = self.environment.lock().unwrap();
         let mut counts = Counts::default();
         let dummy = &self.textures[0].view;
-        let (pano, is_hdr, pano_mode) = match f.sky.panorama {
+        let (pano, is_hdr, ibl_pano_mode) = match f.sky.panorama {
             None => (dummy, false, 0.0),
             Some(h) => {
                 let tex = &self.textures[h.0];
                 let hdr = tex.is_hdr();
                 (&tex.view, hdr, if hdr { 2.0 } else { 1.0 })
             }
+        };
+        let visual_backdrop = f
+            .sky
+            .backdrop
+            .or_else(|| f.sky.panorama.and_then(|h| self.textures[h.0].backdrop));
+        let (sky_texture, sky_equirect, sky_pano_mode, plate_aspect) = match visual_backdrop {
+            Some(bh) => {
+                let (tw, th) = self.textures[bh.0].dimensions();
+                let aspect = tw as f32 / th.max(1) as f32;
+                (bh, false, 3.0, aspect)
+            }
+            None => (
+                f.sky.panorama.unwrap_or(TextureHandle(0)),
+                is_hdr,
+                ibl_pano_mode,
+                16.0 / 9.0,
+            ),
         };
 
         // Temporal auto-exposure ping-pong state (zero overhead & bit-deterministic when auto_exposure == 0).
@@ -635,36 +653,49 @@ impl Graph {
         let bloom_levels = targets.bloom.mip_level_count();
 
         let cascades = compute_shadow_cascades(c, f.lighting);
+        let ibl_uniform = Uniform::new(
+            f,
+            c,
+            scene_size,
+            cascades,
+            0.,
+            ibl_pano_mode,
+            plate_aspect,
+            planar_reflections,
+            dt_sec,
+            bloom_levels,
+            has_shockwave,
+        );
         let uniform = Uniform::new(
             f,
             c,
             scene_size,
             cascades,
             0.,
-            pano_mode,
+            sky_pano_mode,
+            plate_aspect,
             planar_reflections,
             dt_sec,
             bloom_levels,
             has_shockwave,
         );
-        let sky_texture = f.sky.panorama.unwrap_or(TextureHandle(0));
         let main = self.frame_binding(
             d,
             q,
             0,
             sky_texture,
-            is_hdr,
+            sky_equirect,
             bytemuck::bytes_of(&uniform),
         );
         let shadow_c1 = {
             let mut u1 = uniform;
             u1.shadow_splits[3] = 1.0;
-            self.frame_binding(d, q, 3, sky_texture, is_hdr, bytemuck::bytes_of(&u1))
+            self.frame_binding(d, q, 3, sky_texture, sky_equirect, bytemuck::bytes_of(&u1))
         };
         let shadow_c2 = {
             let mut u2 = uniform;
             u2.shadow_splits[3] = 2.0;
-            self.frame_binding(d, q, 4, sky_texture, is_hdr, bytemuck::bytes_of(&u2))
+            self.frame_binding(d, q, 4, sky_texture, sky_equirect, bytemuck::bytes_of(&u2))
         };
         let reflection = planar_reflections.then(|| {
             let reflected = Uniform::new(
@@ -673,7 +704,8 @@ impl Graph {
                 scene_size.map(|n| n.div_ceil(2)),
                 cascades,
                 1.,
-                pano_mode,
+                sky_pano_mode,
+                plate_aspect,
                 true,
                 dt_sec,
                 bloom_levels,
@@ -684,14 +716,14 @@ impl Graph {
                 q,
                 1,
                 sky_texture,
-                is_hdr,
+                sky_equirect,
                 bytemuck::bytes_of(&reflected),
             )
         });
 
         let scene = self.scene(d, q, 0, f.poses, f.lights, f.scars, &fx)?;
         let ground = self.scene(d, q, 1, &[], f.lights, &[], &[])?;
-        self.environment(d, q, e, &mut env, f, uniform, pano, is_hdr, &mut counts);
+        self.environment(d, q, e, &mut env, f, ibl_uniform, pano, is_hdr, &mut counts);
 
         // Pass 1: 3-Cascade Stabilized Directional Shadow Maps (3 x 1024x1024) + Spotlight Shadow Map (512x512).
         let shadow_bind = self.world(d, &self.dummy_depth, &self.dummy_spot_depth, dummy, dummy, &self.white_ao);
@@ -715,7 +747,7 @@ impl Graph {
         let spot_frame = (uniform.spot.params[3] > 0.).then(|| {
             let mut spot = uniform;
             spot.shadow_splits[3] = 3.;
-            self.frame_binding(d, q, 5, sky_texture, is_hdr, bytemuck::bytes_of(&spot))
+            self.frame_binding(d, q, 5, sky_texture, sky_equirect, bytemuck::bytes_of(&spot))
         });
         let directional = [&main, &shadow_c1, &shadow_c2]
             .into_iter()
@@ -1190,7 +1222,8 @@ impl Graph {
                 scene_size,
                 cascades,
                 2.,
-                pano_mode,
+                sky_pano_mode,
+                plate_aspect,
                 false,
                 dt_sec,
                 bloom_levels,
@@ -1206,7 +1239,7 @@ impl Graph {
                 q,
                 2,
                 sky_texture,
-                is_hdr,
+                sky_equirect,
                 bytemuck::bytes_of(&cabin_frame),
             );
             let local = self.scene(d, q, 2, cabin.poses, cabin.lights, &[], &[])?;

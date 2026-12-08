@@ -37,6 +37,7 @@ pub(super) struct Texture {
     pub view: g::TextureView,
     pub data: TextureData,
     pub ui_style: UiSurfaceParams,
+    pub backdrop: Option<TextureHandle>,
 }
 
 impl Texture {
@@ -767,8 +768,26 @@ impl Graph {
                 pixels,
             },
             ui_style: UiSurfaceParams::default(),
+            backdrop: None,
         });
         Ok(id)
+    }
+
+    pub(crate) fn set_sky_backdrop(
+        &mut self,
+        sky_panorama: TextureHandle,
+        backdrop: Option<TextureHandle>,
+    ) -> Result<(), String> {
+        if sky_panorama.0 >= self.textures.len() {
+            return Err("unknown sky panorama texture".into());
+        }
+        if let Some(b) = backdrop {
+            if b.0 >= self.textures.len() {
+                return Err("unknown sky backdrop texture".into());
+            }
+        }
+        self.textures[sky_panorama.0].backdrop = backdrop;
+        Ok(())
     }
 
     pub(crate) fn set_micro_detail_atlas(
@@ -1048,6 +1067,7 @@ impl Graph {
             texture,
             data: TextureData::Rgba8 { levels, srgb },
             ui_style: UiSurfaceParams::default(),
+            backdrop: None,
         })
     }
 
@@ -1059,8 +1079,10 @@ impl Graph {
         image: RgbaImage,
     ) -> Result<(), String> {
         let style = self.textures[id.0].ui_style;
+        let backdrop = self.textures[id.0].backdrop;
         let mut replacement = Self::make_texture(d, q, vec![image], true)?;
         replacement.ui_style = style;
+        replacement.backdrop = backdrop;
         self.textures[id.0] = replacement;
         // Material bind groups capture a view of the previous allocation.
         for i in 0..self.materials.len() {
