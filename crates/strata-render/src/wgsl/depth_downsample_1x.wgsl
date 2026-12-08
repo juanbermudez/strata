@@ -35,12 +35,12 @@ fn view_pos_at(xy: vec2i, max_xy: vec2i, inv_dim: vec2f, d: f32) -> vec3f {
 
     let pc = view_pos_at(best_xy, max_xy, inv_dim, best_d);
     let dl = load_hw_depth(best_xy - vec2i(1, 0), max_xy);
-    let dr = load_hw_depth(best_xy + vec2i(1, 0), max_xy);
+    let depth_r = load_hw_depth(best_xy + vec2i(1, 0), max_xy);
     let du = load_hw_depth(best_xy - vec2i(0, 1), max_xy);
     let dd = load_hw_depth(best_xy + vec2i(0, 1), max_xy);
 
     let pl = view_pos_at(best_xy - vec2i(1, 0), max_xy, inv_dim, dl);
-    let pr = view_pos_at(best_xy + vec2i(1, 0), max_xy, inv_dim, dr);
+    let pr = view_pos_at(best_xy + vec2i(1, 0), max_xy, inv_dim, depth_r);
     let pu = view_pos_at(best_xy - vec2i(0, 1), max_xy, inv_dim, du);
     let pd = view_pos_at(best_xy + vec2i(0, 1), max_xy, inv_dim, dd);
 

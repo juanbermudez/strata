@@ -315,8 +315,8 @@ fn sample_micro_detail(tiled_uv: vec2f, slot_f: f32) -> vec4f {
     let ddy = dpdy(tiled_uv) * 0.5;
     let q_uv = q_origin + (fract(tiled_uv) * 0.496 + 0.002);
     let dn = textureSampleGrad(detail_normal_atlas, clamp_sampler, q_uv, ddx, ddy).xyz * 2.0 - 1.0;
-    let dr = textureSampleGrad(detail_rough_atlas, clamp_sampler, q_uv, ddx, ddy).r;
-    return vec4f(dn.xy, max(dn.z, 0.001), dr);
+    let detail_r = textureSampleGrad(detail_rough_atlas, clamp_sampler, q_uv, ddx, ddy).r;
+    return vec4f(dn.xy, max(dn.z, 0.001), detail_r);
 }
 
 // Fast IBL grazing reflection for wet puddles when planar mirror redraw is disabled.
