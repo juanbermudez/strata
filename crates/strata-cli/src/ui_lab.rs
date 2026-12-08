@@ -393,6 +393,7 @@ fn render_showcase(
             mode: WeatherMode::Haze,
             density: 0.010,
             wetness: 0.45,
+            rain_intensity: 0.0,
         },
     };
     frame.optics = OpticsParams {

@@ -2,16 +2,21 @@ use std::{
     fs,
     path::PathBuf,
     process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
 struct FixtureDir(PathBuf);
 
 impl FixtureDir {
     fn new() -> Self {
+        let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "strata-commands-{}-{}",
+            "strata-commands-{}-{}-{}",
             std::process::id(),
+            seq,
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
