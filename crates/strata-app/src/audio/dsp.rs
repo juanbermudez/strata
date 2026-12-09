@@ -12,6 +12,12 @@ use super::{
 
 const TAU: f32 = 2.0 * PI;
 const REVERB_RT60: f32 = 1.35;
+const MUSIC_HIGHPASS_DEFAULT_HZ: f32 = 95.0;
+const MUSIC_LOWPASS_DEFAULT_HZ: f32 = 16_000.0;
+const MUSIC_FILTER_Q: f32 = 0.70;
+const MUSIC_FILTER_BLOCK: u32 = 16;
+const MUSIC_FILTER_SLEW_SECONDS: f32 = 0.140;
+const MUSIC_GAIN_SLEW_SECONDS: f32 = 0.120;
 
 pub(super) struct Mixer {
     rate: f32,
@@ -21,6 +27,18 @@ pub(super) struct Mixer {
     order: u64,
     listener: AudioListener,
     gains: MixerGains,
+    music_gain: f32,
+    music_gain_slew: f32,
+    music_filter_active: bool,
+    music_hp_log: f32,
+    music_hp_target_log: f32,
+    music_lp_log: f32,
+    music_lp_target_log: f32,
+    music_filter_slew: f32,
+    music_filter_step: u32,
+    music_highpass: Biquad,
+    music_lowpass: Biquad,
+    rendered: bool,
     cabin_mix: u32,
     fade_frames: u32,
     bus: AcousticBus,
@@ -36,6 +54,7 @@ pub(super) struct Mixer {
 impl Mixer {
     pub(super) fn new(sample_rate: u32) -> Self {
         let rate = sample_rate.max(1) as f32;
+        let gains = MixerGains::default();
         Self {
             rate,
             clips: BTreeMap::new(),
@@ -43,7 +62,20 @@ impl Mixer {
             voices: std::array::from_fn(|_| None),
             order: 0,
             listener: AudioListener::default(),
-            gains: MixerGains::default(),
+            gains,
+            music_gain: gains.music,
+            music_gain_slew: 1.0 - (-1.0 / (rate * MUSIC_GAIN_SLEW_SECONDS)).exp(),
+            music_filter_active: false,
+            music_hp_log: MUSIC_HIGHPASS_DEFAULT_HZ.ln(),
+            music_hp_target_log: MUSIC_HIGHPASS_DEFAULT_HZ.ln(),
+            music_lp_log: MUSIC_LOWPASS_DEFAULT_HZ.ln(),
+            music_lp_target_log: MUSIC_LOWPASS_DEFAULT_HZ.ln(),
+            music_filter_slew: 1.0
+                - (-(MUSIC_FILTER_BLOCK as f32) / (rate * MUSIC_FILTER_SLEW_SECONDS)).exp(),
+            music_filter_step: 0,
+            music_highpass: Biquad::highpass(rate, MUSIC_HIGHPASS_DEFAULT_HZ, MUSIC_FILTER_Q),
+            music_lowpass: Biquad::lowpass(rate, MUSIC_LOWPASS_DEFAULT_HZ, MUSIC_FILTER_Q),
+            rendered: false,
             cabin_mix: 0,
             fade_frames: ((rate * BUS_CROSSFADE_SECONDS).round() as u32).max(1),
             bus: AcousticBus::Exterior,
@@ -82,12 +114,30 @@ impl Mixer {
                     }
                     self.listener = listener;
                 }
-                Command::Gains(gains) => self.gains = gains,
+                Command::Gains(gains) => {
+                    self.gains = gains;
+                    if !self.rendered {
+                        self.music_gain = gains.music;
+                    }
+                }
                 Command::Bus(bus) => self.bus = bus,
                 Command::Cutoff(hz) => {
-                    let mut filter = Biquad::lowpass(self.rate, hz, 0.85);
-                    filter.history = self.cabin_lowpass.history;
-                    self.cabin_lowpass = filter;
+                    self.cabin_lowpass.set_lowpass(self.rate, hz, 0.85);
+                }
+                Command::MusicFilter(highpass_hz, lowpass_hz) => {
+                    let hp_log = highpass_hz.ln();
+                    let lp_log = lowpass_hz.ln();
+                    self.music_hp_target_log = hp_log;
+                    self.music_lp_target_log = lp_log;
+                    if !self.rendered {
+                        self.music_hp_log = hp_log;
+                        self.music_lp_log = lp_log;
+                        self.music_highpass
+                            .set_highpass(self.rate, highpass_hz, MUSIC_FILTER_Q);
+                        self.music_lowpass
+                            .set_lowpass(self.rate, lowpass_hz, MUSIC_FILTER_Q);
+                    }
+                    self.music_filter_active = true;
                 }
             }
         }
@@ -155,7 +205,40 @@ impl Mixer {
         });
     }
 
+    fn step_music_filter(&mut self) {
+        if (self.music_filter_step & (MUSIC_FILTER_BLOCK - 1)) == 0 {
+            let hp_err = self.music_hp_target_log - self.music_hp_log;
+            if hp_err != 0.0 {
+                if hp_err.abs() > 1e-4 {
+                    self.music_hp_log += hp_err * self.music_filter_slew;
+                } else {
+                    self.music_hp_log = self.music_hp_target_log;
+                }
+                self.music_highpass.set_highpass(
+                    self.rate,
+                    self.music_hp_log.exp(),
+                    MUSIC_FILTER_Q,
+                );
+            }
+            let lp_err = self.music_lp_target_log - self.music_lp_log;
+            if lp_err != 0.0 {
+                if lp_err.abs() > 1e-4 {
+                    self.music_lp_log += lp_err * self.music_filter_slew;
+                } else {
+                    self.music_lp_log = self.music_lp_target_log;
+                }
+                self.music_lowpass.set_lowpass(
+                    self.rate,
+                    self.music_lp_log.exp(),
+                    MUSIC_FILTER_Q,
+                );
+            }
+        }
+        self.music_filter_step = self.music_filter_step.wrapping_add(1);
+    }
+
     pub(super) fn next_frame(&mut self) -> [f32; 2] {
+        self.rendered = true;
         let mut world = [0.0; 2];
         let mut music = [0.0; 2];
         for voice in self.voices.iter_mut().flatten() {
@@ -166,6 +249,10 @@ impl Mixer {
             let out = if voice.music { &mut music } else { &mut world };
             out[0] += left;
             out[1] += right;
+        }
+        if self.music_filter_active {
+            self.step_music_filter();
+            music = self.music_lowpass.process(self.music_highpass.process(music));
         }
         let cabin = self.hull_shelf.process(self.cabin_lowpass.process(world));
         let reverb = self.exterior.process(world);
@@ -185,9 +272,15 @@ impl Mixer {
             (1.0, self.duck_release)
         };
         self.duck += (duck_target - self.duck) * smoothing;
+        let gain_err = self.gains.music - self.music_gain;
+        if gain_err.abs() > 1e-6 {
+            self.music_gain += gain_err * self.music_gain_slew;
+        } else {
+            self.music_gain = self.gains.music;
+        }
         std::array::from_fn(|i| {
             let sfx = cabin_gain * cabin[i] + exterior_gain * (world[i] + 0.18 * reverb[i]);
-            ((sfx * self.gains.sfx + music[i] * self.gains.music * self.duck) * self.gains.master)
+            ((sfx * self.gains.sfx + music[i] * self.music_gain * self.duck) * self.gains.master)
                 .clamp(-1.0, 1.0)
         })
     }
@@ -365,14 +458,56 @@ impl Biquad {
         }
     }
 
-    fn lowpass(rate: f32, hz: f32, q: f32) -> Self {
-        let (sin, cos) = (TAU * hz.min(rate * 0.45) / rate).sin_cos();
+    fn lowpass_coeffs(rate: f32, hz: f32, q: f32) -> ([f32; 3], [f32; 2]) {
+        let (sin, cos) = (TAU * hz.clamp(10.0, rate * 0.45) / rate).sin_cos();
         let alpha = sin / (2.0 * q);
         let half = (1.0 - cos) * 0.5;
-        Self::new(
-            [half, 2.0 * half, half],
-            [1.0 + alpha, -2.0 * cos, 1.0 - alpha],
+        let a0 = 1.0 + alpha;
+        (
+            [half / a0, (2.0 * half) / a0, half / a0],
+            [(-2.0 * cos) / a0, (1.0 - alpha) / a0],
         )
+    }
+
+    fn highpass_coeffs(rate: f32, hz: f32, q: f32) -> ([f32; 3], [f32; 2]) {
+        let (sin, cos) = (TAU * hz.clamp(10.0, rate * 0.45) / rate).sin_cos();
+        let alpha = sin / (2.0 * q);
+        let half = (1.0 + cos) * 0.5;
+        let a0 = 1.0 + alpha;
+        (
+            [half / a0, (-2.0 * half) / a0, half / a0],
+            [(-2.0 * cos) / a0, (1.0 - alpha) / a0],
+        )
+    }
+
+    fn lowpass(rate: f32, hz: f32, q: f32) -> Self {
+        let (b, a) = Self::lowpass_coeffs(rate, hz, q);
+        Self {
+            b,
+            a,
+            history: [[0.0; 2]; 2],
+        }
+    }
+
+    fn highpass(rate: f32, hz: f32, q: f32) -> Self {
+        let (b, a) = Self::highpass_coeffs(rate, hz, q);
+        Self {
+            b,
+            a,
+            history: [[0.0; 2]; 2],
+        }
+    }
+
+    fn set_lowpass(&mut self, rate: f32, hz: f32, q: f32) {
+        let (b, a) = Self::lowpass_coeffs(rate, hz, q);
+        self.b = b;
+        self.a = a;
+    }
+
+    fn set_highpass(&mut self, rate: f32, hz: f32, q: f32) {
+        let (b, a) = Self::highpass_coeffs(rate, hz, q);
+        self.b = b;
+        self.a = a;
     }
 
     fn low_shelf(rate: f32, hz: f32, db: f32) -> Self {

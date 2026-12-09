@@ -176,6 +176,7 @@ enum Command {
     Gains(MixerGains),
     Bus(AcousticBus),
     Cutoff(f32),
+    MusicFilter(f32, f32),
 }
 
 const COMMAND_CAPACITY: usize = 256;
@@ -322,6 +323,19 @@ impl SpatialAudioEngine {
         self.send(Command::Cutoff(hz))
     }
 
+    pub fn set_music_filter(&self, highpass_hz: f32, lowpass_hz: f32) -> Result<(), String> {
+        if !(20.0..=2_000.0).contains(&highpass_hz)
+            || !(200.0..=20_000.0).contains(&lowpass_hz)
+            || highpass_hz >= lowpass_hz
+        {
+            return Err(
+                "music filter cutoffs must satisfy 20..=2000 Hz highpass < 200..=20000 Hz lowpass"
+                    .into(),
+            );
+        }
+        self.send(Command::MusicFilter(highpass_hz, lowpass_hz))
+    }
+
     /// Mix interleaved stereo from an offline engine or a silent device fallback.
     ///
     /// Panics if called while this engine owns a live output stream.
@@ -352,5 +366,159 @@ impl AudioCueSink for SpatialAudioEngine {
         if let Ok(clip) = Clip::from_buffer(clip) {
             let _ = self.send(Command::Play(*event, Some(clip)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::TAU;
+
+    fn sine_pcm(hz: f32, frames: usize) -> Vec<f32> {
+        (0..frames)
+            .map(|n| (TAU * hz * n as f32 / MIX_SAMPLE_RATE as f32).sin() * 0.4)
+            .collect()
+    }
+
+    fn tone_power(stereo: &[f32], hz: f32) -> f32 {
+        let (re, im) =
+            stereo
+                .iter()
+                .step_by(2)
+                .enumerate()
+                .fold((0.0_f32, 0.0_f32), |(i, q), (n, &sample)| {
+                    let (sin, cos) = (TAU * hz * n as f32 / MIX_SAMPLE_RATE as f32).sin_cos();
+                    (i + sample * sin, q + sample * cos)
+                });
+        re * re + im * im
+    }
+
+    #[test]
+    fn music_filter_attenuates_music_highs_and_sub_bass_without_filtering_sfx() {
+        // Validation rejects non-finite, out-of-range, or inverted cutoffs.
+        let validator = SpatialAudioEngine::default();
+        assert!(validator.set_music_filter(f32::NAN, 4_000.0).is_err());
+        assert!(validator.set_music_filter(95.0, f32::INFINITY).is_err());
+        assert!(validator.set_music_filter(5.0, 4_000.0).is_err());
+        assert!(validator.set_music_filter(95.0, 25_000.0).is_err());
+        assert!(validator.set_music_filter(1_200.0, 900.0).is_err());
+        assert!(validator.set_music_filter(95.0, 15_800.0).is_ok());
+
+        fn render_bus(music: bool, freq_hz: f32, filter: Option<(f32, f32)>) -> Vec<f32> {
+            let mut engine = SpatialAudioEngine::default();
+            engine
+                .configure_cue(
+                    1,
+                    CueSettings {
+                        music,
+                        loop_clip: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            engine
+                .preload_pcm(1, 1, MIX_SAMPLE_RATE, sine_pcm(freq_hz, 4_096))
+                .unwrap();
+            if let Some((hp, lp)) = filter {
+                engine.set_music_filter(hp, lp).unwrap();
+            }
+            engine
+                .play_cue(AudioCueEvent {
+                    cue: 1,
+                    gain: 1.0,
+                    ..Default::default()
+                })
+                .unwrap();
+            engine.render_offline_stereo_block(8_192)
+        }
+
+        // Steady-state slice after initial 2 ms attack ramp.
+        let steady = 2 * 1_024..;
+
+        // 1) Low-pass filter strongly attenuates 6 kHz on the music bus compared to open 16 kHz.
+        let music_open_hi = render_bus(true, 6_000.0, Some((95.0, 16_000.0)));
+        let music_dark_hi = render_bus(true, 6_000.0, Some((95.0, 1_150.0)));
+        let p_open_hi = tone_power(&music_open_hi[steady.clone()], 6_000.0);
+        let p_dark_hi = tone_power(&music_dark_hi[steady.clone()], 6_000.0);
+        assert!(
+            p_open_hi > 1_000.0 && p_dark_hi < p_open_hi * 0.015,
+            "expected strong high-frequency attenuation on music bus (open={p_open_hi}, dark={p_dark_hi})"
+        );
+
+        // 2) High-pass filter at 95 Hz attenuates 30 Hz sub-bass on music bus while preserving 500 Hz midband.
+        let music_unfiltered_sub = render_bus(true, 30.0, None);
+        let music_hp_sub = render_bus(true, 30.0, Some((95.0, 16_000.0)));
+        let p_raw_sub = tone_power(&music_unfiltered_sub[steady.clone()], 30.0);
+        let p_hp_sub = tone_power(&music_hp_sub[steady.clone()], 30.0);
+        assert!(
+            p_raw_sub > 1_000.0 && p_hp_sub < p_raw_sub * 0.05,
+            "expected 95 Hz HPF to attenuate 30 Hz sub-bass (raw={p_raw_sub}, hp={p_hp_sub})"
+        );
+
+        let music_mid = render_bus(true, 500.0, Some((95.0, 1_800.0)));
+        let music_mid_raw = render_bus(true, 500.0, None);
+        let p_mid = tone_power(&music_mid[steady.clone()], 500.0);
+        let p_mid_raw = tone_power(&music_mid_raw[steady.clone()], 500.0);
+        assert!(
+            p_mid > p_mid_raw * 0.80,
+            "midband music energy should pass cleanly (filtered={p_mid}, raw={p_mid_raw})"
+        );
+
+        // 3) SFX bus remains completely unfiltered when music filter is tightly low-passed.
+        let sfx_open = render_bus(false, 6_000.0, Some((95.0, 16_000.0)));
+        let sfx_dark_music = render_bus(false, 6_000.0, Some((95.0, 780.0)));
+        let p_sfx_open = tone_power(&sfx_open[steady.clone()], 6_000.0);
+        let p_sfx_dark = tone_power(&sfx_dark_music[steady], 6_000.0);
+        assert!(
+            (p_sfx_open - p_sfx_dark).abs() < 1e-3 * p_sfx_open.max(1.0),
+            "music filter must never affect SFX (open={p_sfx_open}, dark={p_sfx_dark})"
+        );
+
+        // 4) Runtime filter sweep + music gain transitions stay finite and click-free.
+        let mut live = SpatialAudioEngine::default();
+        live.configure_cue(
+            1,
+            CueSettings {
+                music: true,
+                loop_clip: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        live.preload_pcm(1, 1, MIX_SAMPLE_RATE, sine_pcm(440.0, 4_096))
+            .unwrap();
+        live.set_music_filter(95.0, 15_800.0).unwrap();
+        live.play_cue(AudioCueEvent {
+            cue: 1,
+            gain: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let before = live.render_offline_stereo_block(4_096);
+        live.set_music_filter(95.0, 780.0).unwrap();
+        live.set_gains(MixerGains {
+            master: 1.0,
+            sfx: 1.0,
+            music: 0.0,
+        })
+        .unwrap();
+        let trans = live.render_offline_stereo_block(24_000);
+        assert!(trans.iter().all(|s| s.is_finite()));
+        // Check first sample across boundary does not pop wildly.
+        let seam_step = (trans[0] - before[before.len() - 2]).abs();
+        assert!(
+            seam_step < 0.06,
+            "gain/filter transition should slew smoothly across block boundary (step={seam_step})"
+        );
+        // After ~500 ms (~4 time constants of 120 ms), music gain has decayed cleanly toward 0.
+        let tail_peak = trans[trans.len() - 512..]
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            tail_peak < 0.015,
+            "smoothed music gain should settle near 0 after 500 ms (peak={tail_peak})"
+        );
     }
 }
