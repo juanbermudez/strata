@@ -1,3 +1,5 @@
+use alloc::vec;
+use alloc::vec::Vec;
 use strata_core::dim::Vec3;
 use strata_core::math::{
     abs_f32, clamp_f32, cos_f32, exp_f32, floor_f32, lerp_f32, max_f32, min_f32, round_f32,
@@ -151,9 +153,11 @@ pub struct TerrainField {
     pub x_max: f32,
     pub z_min: f32,
     pub z_max: f32,
+    pub nx: usize,
+    pub nz: usize,
     pub material_at: fn(f32, f32) -> u8,
 
-    pub height_mm: [i16; TERRAIN_CELLS],
+    pub height_mm: Vec<i16>,
     pub craters: [CraterRecord; MAX_CRATERS],
     pub crater_count: usize,
     pub crater_cursor: usize,
@@ -162,13 +166,21 @@ pub struct TerrainField {
 
 impl TerrainField {
     pub fn new_flat(x_min: f32, x_max: f32, z_min: f32, z_max: f32) -> Self {
+        Self::new_grid(x_min, x_max, z_min, z_max, TERRAIN_NX, TERRAIN_NZ)
+    }
+
+    pub fn new_grid(x_min: f32, x_max: f32, z_min: f32, z_max: f32, nx: usize, nz: usize) -> Self {
+        let nx = nx.max(2);
+        let nz = nz.max(2);
         Self {
             x_min,
             x_max,
             z_min,
             z_max,
+            nx,
+            nz,
             material_at: |_, _| 0,
-            height_mm: [0; TERRAIN_CELLS],
+            height_mm: vec![0; nx * nz],
             craters: [CraterRecord::default(); MAX_CRATERS],
             crater_count: 0,
             crater_cursor: 0,
@@ -177,14 +189,16 @@ impl TerrainField {
     }
 
     pub fn populate_from_fn<F: Fn(f32, f32) -> f32>(&mut self, f: F) {
-        let dx = (self.x_max - self.x_min) / (TERRAIN_NX as f32 - 1.0);
-        let dz = (self.z_max - self.z_min) / (TERRAIN_NZ as f32 - 1.0);
-        for iz in 0..TERRAIN_NZ {
+        let nx = self.nx;
+        let nz = self.nz;
+        let dx = (self.x_max - self.x_min) / (nx as f32 - 1.0);
+        let dz = (self.z_max - self.z_min) / (nz as f32 - 1.0);
+        for iz in 0..nz {
             let z = self.z_min + iz as f32 * dz;
-            for ix in 0..TERRAIN_NX {
+            for ix in 0..nx {
                 let x = self.x_min + ix as f32 * dx;
                 let h_mm = clamp_f32(round_f32(f(x, z) * 1000.0), -30000.0, 30000.0) as i16;
-                self.height_mm[iz * TERRAIN_NX + ix] = h_mm;
+                self.height_mm[iz * nx + ix] = h_mm;
             }
         }
         self.dirty_gen = self.dirty_gen.wrapping_add(1);
@@ -211,27 +225,29 @@ impl TerrainField {
 
     #[inline]
     fn base_height(&self, x: f32, z: f32) -> f32 {
+        let nx = self.nx;
+        let nz = self.nz;
         let u = clamp_f32(
             (x - self.x_min) / max_f32(1e-3, self.x_max - self.x_min),
             0.0,
             1.0,
-        ) * (TERRAIN_NX as f32 - 1.0);
+        ) * (nx as f32 - 1.0);
         let v = clamp_f32(
             (z - self.z_min) / max_f32(1e-3, self.z_max - self.z_min),
             0.0,
             1.0,
-        ) * (TERRAIN_NZ as f32 - 1.0);
-        let ix0 = (floor_f32(u) as usize).min(TERRAIN_NX - 1);
-        let iz0 = (floor_f32(v) as usize).min(TERRAIN_NZ - 1);
-        let ix1 = (ix0 + 1).min(TERRAIN_NX - 1);
-        let iz1 = (iz0 + 1).min(TERRAIN_NZ - 1);
+        ) * (nz as f32 - 1.0);
+        let ix0 = (floor_f32(u) as usize).min(nx - 1);
+        let iz0 = (floor_f32(v) as usize).min(nz - 1);
+        let ix1 = (ix0 + 1).min(nx - 1);
+        let iz1 = (iz0 + 1).min(nz - 1);
         let fx = u - ix0 as f32;
         let fz = v - iz0 as f32;
 
-        let h00 = self.height_mm[iz0 * TERRAIN_NX + ix0] as f32 * 0.001;
-        let h10 = self.height_mm[iz0 * TERRAIN_NX + ix1] as f32 * 0.001;
-        let h01 = self.height_mm[iz1 * TERRAIN_NX + ix0] as f32 * 0.001;
-        let h11 = self.height_mm[iz1 * TERRAIN_NX + ix1] as f32 * 0.001;
+        let h00 = self.height_mm[iz0 * nx + ix0] as f32 * 0.001;
+        let h10 = self.height_mm[iz0 * nx + ix1] as f32 * 0.001;
+        let h01 = self.height_mm[iz1 * nx + ix0] as f32 * 0.001;
+        let h11 = self.height_mm[iz1 * nx + ix1] as f32 * 0.001;
         lerp_f32(lerp_f32(h00, h10, fx), lerp_f32(h01, h11, fx), fz)
     }
 
@@ -286,8 +302,8 @@ impl TerrainField {
         if !from.is_finite() || !to.is_finite() || !(to - from).is_finite() {
             return None;
         }
-        let mut x = GridCrossings::new(from.x, to.x, self.x_min, self.x_max, TERRAIN_NX);
-        let mut z = GridCrossings::new(from.z, to.z, self.z_min, self.z_max, TERRAIN_NZ);
+        let mut x = GridCrossings::new(from.x, to.x, self.x_min, self.x_max, self.nx);
+        let mut z = GridCrossings::new(from.z, to.z, self.z_min, self.z_max, self.nz);
         let mut lo = 0.0;
         loop {
             let hi = x.next.min(z.next).min(1.0);

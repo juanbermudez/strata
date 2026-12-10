@@ -28,6 +28,22 @@ fn terrain_sweep_finds_narrow_ridge_and_interior_bilinear_crest() {
 }
 
 #[test]
+fn open_grid_terrain_sweeps_diagonally_across_both_axes() {
+    let mut terrain = TerrainField::new_grid(0.0, 320.0, -160.0, 160.0, 128, 128);
+    terrain.populate_from_fn(|x, z| {
+        let dx = (x - 160.0) / 48.0;
+        let dz = (z - 20.0) / 48.0;
+        6.0 * (-(dx * dx + dz * dz)).exp()
+    });
+    assert!((terrain.sample_height(160.0, 20.0) - 6.0).abs() < 0.02);
+    let hit = terrain
+        .sweep_segment(Vec3::new(60.0, 3.0, -80.0), Vec3::new(260.0, 3.0, 120.0))
+        .expect("diagonal ray through hill peak must intersect");
+    assert!((hit.1.y - 3.0).abs() < 0.05, "hit={hit:?}");
+    assert!(hit.2.y > 0.7 && hit.2.x < 0.0 && hit.2.z < 0.0, "normal={:?}", hit.2);
+}
+
+#[test]
 fn crater_rim_is_swept_and_material_is_opaque() {
     let mut terrain = flat();
     terrain.material_at = |_, _| 167;

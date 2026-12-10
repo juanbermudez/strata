@@ -14,7 +14,7 @@
     let r_ws = ray(uv);
     let r_vs = (f.view * vec4f(r_ws, 0.0)).xyz;
     let cos_ray = max(-r_vs.z, 0.0001);
-    let max_dist = min(scene_z / cos_ray, 115.0);
+    let max_dist = min(scene_z / cos_ray, 155.0);
     let min_dist = max(f.viewport.z / cos_ray, 0.25);
     if max_dist <= min_dist {
         return vec4f(0.0, 0.0, 0.0, 1.0);
