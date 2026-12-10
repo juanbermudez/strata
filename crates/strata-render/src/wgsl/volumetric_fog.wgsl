@@ -1,54 +1,44 @@
-// Half-Res Volumetric Light-Shafts & Battle-Mist Raymarch (14 jittered CSM + dynamic light steps)
-// paired with a depth-aware bilateral upsample composite pass.
+struct VolumeOutput {
+    @location(0) ratios: vec4f,
+    @location(1) local: vec4f,
+}
 
-@fragment fn volumetric_raymarch(i: Screen) -> @location(0) vec4f {
-    let uv = i.uv;
-    // `depths` holds half-res gbuf (r = linear view_z) during raymarch pass.
-    let scene_z = textureSampleLevel(depths, clamp_sampler, uv, 0.0).r;
-    let vol_gain = clamp(f.stage3.w, 0.0, 4.0);
-    let base_density = f.weather.y * vol_gain;
-    if base_density <= 0.0001 {
-        return vec4f(0.0, 0.0, 0.0, 1.0);
+fn media_noise(pos: vec3f) -> f32 {
+    if f.phase.w <= 0. { return 1.; }
+    let drift = f.wind.xy * f.wind.w;
+    return 1. + clamp(f.phase.w, 0., 1.) * (2.*lattice_noise((pos-vec3f(drift.x, 0., drift.y)) * 0.09)-1.);
+}
+
+@fragment fn volumetric_raymarch(i: Screen) -> VolumeOutput {
+    let scene_z = textureLoad(depths, vec2i(i.pos.xy), 0).r;
+    if scene_z >= f.viewport.w * 0.999 {
+        return VolumeOutput(vec4f(1., 1., 0., 1.), vec4f(0., 0., 0., 1.));
     }
-
-    let r_ws = ray(uv);
-    let r_vs = (f.view * vec4f(r_ws, 0.0)).xyz;
-    let cos_ray = max(-r_vs.z, 0.0001);
-    let max_dist = min(scene_z / cos_ray, 155.0);
-    let min_dist = max(f.viewport.z / cos_ray, 0.25);
-    if max_dist <= min_dist {
-        return vec4f(0.0, 0.0, 0.0, 1.0);
-    }
-
-    let cos_sun = dot(r_ws, f.sun_dir.xyz);
-    let sun_phase = clamp(henyey_greenstein(cos_sun, 0.72), 0.05, 2.2);
-    let sun_elev = smoothstep(-0.10, 0.35, f.sun_dir.y);
+    let r_ws = ray(i.uv);
+    let cos_ray = max(-(f.view * vec4f(r_ws, 0.)).z, 0.0001);
+    let dist = scene_z / cos_ray;
+    let limit = min(dist, 155.);
+    let hit = f.eye.xyz + r_ws * dist;
+    let ground = select(f.horizon.w, ground_at(hit).height, f.ground_field.z > 0.);
+    let h0 = max(f.eye.y - f.ground_tint.w, 0.);
+    let h1 = max(hit.y - ground, 0.);
     let jitter = ign(i.pos.xy);
-
-    let steps = 12;
-    var accum = vec3f(0.0);
-    var transmittance = 1.0;
-    var prev_t = min_dist;
-
-    for (var s = 0; s < steps; s++) {
-        let u = (f32(s) + jitter) / f32(steps);
-        // Quadratic-ish distribution concentrates resolution near the foreground where shafts & explosions live.
-        let curr_t = mix(min_dist, max_dist, pow(u, 1.35));
-        let dt = max(curr_t - prev_t, 0.01);
-        let mid_t = 0.5 * (prev_t + curr_t);
-        prev_t = curr_t;
-
-        let pos = f.eye.xyz + r_ws * mid_t;
-        let view_z = mid_t * cos_ray;
-        let height = max(pos.y - f.horizon.w, 0.0);
-        let drift = lattice_noise(pos * 0.09 + vec3f(f.eye.w * 0.18, -f.eye.w * 0.04, f.eye.w * 0.11));
-        let h_atten = 0.72 * exp(-height * 0.12) + 0.28 * exp(-height * 0.025);
-        let sigma = base_density * h_atten * (0.68 + 0.64 * drift) * 0.55;
-
-        let sun_vis = shadow_visibility_fast(pos, view_z);
-        var inscatter = f.sun.rgb * sun_vis * sun_phase * sun_elev * 0.42
-            + f.horizon.rgb * 0.12;
-
+    var prev_t = 0.;
+    var prev_tr = vec3f(1.);
+    var ratios = vec2f(0.);
+    var local = vec3f(0.);
+    var weight = 0.;
+    for (var s = 0; s < 12; s++) {
+        let end = limit * pow(f32(s+1) / 12., 1.35);
+        let mid = mix(prev_t, end, jitter);
+        let pos = f.eye.xyz + r_ws * mid;
+        let tr = exp(-media_optical_depth(end, h0, mix(h0, h1, end/max(dist, 1e-6))));
+        let dw = max(prev_tr - tr, vec3f(0.));
+        let w = dot(dw, vec3f(0.33333333));
+        let noise_factor = media_noise(pos);
+        ratios += w * noise_factor * vec2f(shadow_visibility_fast(pos, mid*cos_ray), ground_at(pos).sky_vis);
+        weight += w;
+        var inscatter = vec3f(0.);
         let lamp = primary_spot_sample(pos);
         if lamp.w > 0.0 {
             let spot_cos = dot(r_ws, lamp.xyz);
@@ -78,14 +68,16 @@
             }
         }
 
-        let step_trans = exp(-sigma * dt);
-        accum += transmittance * inscatter * (1.0 - step_trans);
-        transmittance *= step_trans;
-        if transmittance < 0.02 {
-            break;
-        }
+        local += dw * inscatter * f.haze.a * noise_factor * f.stage3.w;
+        prev_t = end;
+        prev_tr = tr;
     }
-
-    // Clamp transmittance gently so volumetric pass complements aerial perspective without double-crushing blacks.
-    return vec4f(accum, clamp(transmittance, 0.35, 1.0));
+    if dist > limit {
+        let tr = exp(-media_optical_depth(dist, h0, h1));
+        let w = dot(max(prev_tr - tr, vec3f(0.)), vec3f(0.33333333));
+        let pos = f.eye.xyz + r_ws * ((limit+dist)*0.5);
+        ratios += w * media_noise(pos) * vec2f(cloud_shadow(pos), ground_at(pos).sky_vis);
+        weight += w;
+    }
+    return VolumeOutput(vec4f(select(vec2f(1.), ratios / max(weight, 1e-8), weight > 1e-8), 0., 1.), vec4f(local, 1.));
 }

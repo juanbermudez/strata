@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EnvironmentPreset {
+    pub media: Option<AtmosphereMedia>,
+    pub wind: WindParams,
+    pub cloud_shadow: CloudShadowParams,
+    pub grade: crate::GradeParams,
     pub horizon: Vec3,
     pub zenith: Vec3,
     pub ridge_strength: f32,
@@ -43,6 +47,10 @@ impl Default for EnvironmentPreset {
         let lens = OpticsParams::default();
         Self {
             horizon: sky.horizon,
+            media: None,
+            wind: Default::default(),
+            cloud_shadow: Default::default(),
+            grade: Default::default(),
             celestial_direction: sky.celestial_direction,
             celestial_color: sky.celestial_color,
             celestial_radius: sky.celestial_radius,
@@ -113,6 +121,10 @@ impl EnvironmentPreset {
     }
 
     pub fn apply_to_frame(&self, frame: &mut FramePacket<'_>) {
+        frame.sky.media = self.media;
+        frame.sky.wind = self.wind;
+        frame.sky.cloud_shadow = self.cloud_shadow;
+        frame.optics.grade = self.grade;
         frame.sky.horizon = self.horizon;
         frame.sky.celestial_direction = self.celestial_direction;
         frame.sky.celestial_color = self.celestial_color;

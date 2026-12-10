@@ -113,6 +113,7 @@ struct DecalVary {
     let nv = max(dot(n, v), 0.001);
     let l = f.sun_dir.xyz;
 
+    let g = ground_at(world);
     let ss_ao_contact = sample_ao_contact(i.pos.xy);
     let nl_sun = max(dot(n, l), 0.0);
     var csm_vis = 0.0;
@@ -127,11 +128,11 @@ struct DecalVary {
     let spec = textureSampleLevel(env, clamp_sampler, reflect(-v, n), rough * 5.0).rgb;
     let brdf = textureSampleLevel(lut, clamp_sampler, vec2f(nv, rough), 0.0).rg;
     let indirect_ao = vec3f(ao) * gtao_multibounce(ss_ao_contact.x, base);
-    color += f.landscape.z * indirect_ao * (base * (1.0 - metal) * irradiance(n) / 3.14159 + spec * (mix(vec3f(0.04), base, metal) * brdf.x + brdf.y));
+    color += indirect_ao * (base * (1.0 - metal) * ambient_irradiance(n, g) / 3.14159 + f.landscape.z * mix(g.sky_vis, 1., 0.22) * spec * (mix(vec3f(0.04), base, metal) * brdf.x + brdf.y));
 
     // HDR emissive ember glow (boosted cleanly even if dark char albedo has low diffuse reflectance).
     let out_alpha = max(alpha, clamp(em_power * y_fade * 0.5, 0.0, 1.0));
     color += em_sample * max(d.params.y, 0.0) * y_fade / max(out_alpha, 0.15);
-    color = apply_atmosphere_fog(world, color, scene_z);
+    color = surface_media(world, color, g.height);
     return vec4f(color, out_alpha);
 }

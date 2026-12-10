@@ -39,8 +39,8 @@ struct Effect {
 @group(3) @binding(3) var clamp_sampler: sampler;
 @group(3) @binding(4) var depths: texture_2d<f32>;
 @group(3) @binding(5) var lattice: texture_3d<f32>;
-@group(3) @binding(6) var detail_normal_atlas: texture_2d<f32>;
-@group(3) @binding(7) var detail_rough_atlas: texture_2d<f32>;
+@group(3) @binding(6) var detail_atlas: texture_2d<f32>;
+@group(3) @binding(7) var ground_tex: texture_2d<f32>;
 @group(3) @binding(8) var ao_contact: texture_2d<f32>;
 @group(3) @binding(9) var spot_shadow: texture_depth_2d;
 @group(1) @binding(7) var env: texture_cube<f32>;
@@ -56,7 +56,7 @@ struct Vertex {
 }
 
 struct Vary {
-    @builtin(position) pos: vec4f,
+    @invariant @builtin(position) pos: vec4f,
     @location(0) world: vec3f,
     @location(1) local: vec3f,
     @location(2) n: vec3f,
@@ -75,8 +75,11 @@ fn transform(p: Pose, v: vec3f) -> vec3f {
 }
 
 @vertex fn mesh(v: Vertex, @builtin(instance_index) i: u32) -> Vary {
+    return mesh_at(v, i, transform(poses[i], v.pos));
+}
+
+fn mesh_at(v: Vertex, i: u32, w: vec3f) -> Vary {
     let p = poses[i];
-    let w = transform(p, v.pos);
     let m = transpose(mat3x3f(p.r0.xyz, p.r1.xyz, p.r2.xyz));
     let adj = mat3x3f(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
     let s = sign(determinant(m));
@@ -99,12 +102,11 @@ fn transform(p: Pose, v: vec3f) -> vec3f {
 }
 
 struct ShadowAlphaVary {
-    @builtin(position) pos: vec4f,
+    @invariant @builtin(position) pos: vec4f,
     @location(0) uv: vec2f,
 }
 
-@vertex fn shadow_alpha_vertex(v: Vertex, @builtin(instance_index) i: u32) -> ShadowAlphaVary {
-    let w = vec4f(transform(poses[i], v.pos), 1.0);
+fn shadow_alpha_at(v: Vertex, w: vec4f) -> ShadowAlphaVary {
     let cascade = u32(f.shadow_splits.w + 0.5);
     var clip = f.shadow0 * w;
     if cascade == 1u {
@@ -190,7 +192,24 @@ fn sample_cascade_pcf(w: vec3f, n: vec3f, nl: f32, layer: i32, screen_pos: vec2f
 }
 
 // Fast 1-tap CSM lookup for volumetric raymarching.
+fn cloud_density(xz: vec2f) -> f32 {
+    let uv = (xz - f.wind.xy * f.wind.w) / max(f.cloud.z, 1.);
+    let p = vec3f(uv.x, 4.1, uv.y);
+    let n = lattice_noise(p) * 0.68 + lattice_noise(p * 2.07 + 5.2) * 0.32;
+    return smoothstep(0.82 - f.cloud.y * 0.75, 1.05 - f.cloud.y * 0.75, n);
+}
+
+fn cloud_shadow(world: vec3f) -> f32 {
+    if f.cloud.x <= 0.001 || world.y >= f.cloud.w { return 1.; }
+    let projected = world.xz + f.sun_dir.xz * ((f.cloud.w - world.y) / max(f.sun_dir.y, 0.03));
+    return 1. - clamp(f.cloud.x, 0., 1.) * cloud_density(projected);
+}
+
 fn shadow_visibility_fast(w: vec3f, view_z: f32) -> f32 {
+    return cloud_shadow(w) * cascade_fast(w, view_z);
+}
+
+fn cascade_fast(w: vec3f, view_z: f32) -> f32 {
     var layer = 2;
     if view_z < f.shadow_splits.x {
         layer = 0;
@@ -210,6 +229,10 @@ fn shadow_visibility_fast(w: vec3f, view_z: f32) -> f32 {
 
 // 3-Cascade Stabilized Shadow Map visibility with 15% smooth cascade transition blending.
 fn visibility(w: vec3f, n: vec3f, nl: f32, view_z: f32, screen_pos: vec2f) -> f32 {
+    return cloud_shadow(w) * cascade_visibility(w, n, nl, view_z, screen_pos);
+}
+
+fn cascade_visibility(w: vec3f, n: vec3f, nl: f32, view_z: f32, screen_pos: vec2f) -> f32 {
     if f.misc.x == 2.0 {
         return 1.0;
     }
@@ -406,9 +429,9 @@ fn sample_micro_detail(tiled_uv: vec2f, slot_f: f32) -> vec4f {
     let ddx = dpdx(tiled_uv) * 0.5;
     let ddy = dpdy(tiled_uv) * 0.5;
     let q_uv = q_origin + (fract(tiled_uv) * 0.496 + 0.002);
-    let dn = textureSampleGrad(detail_normal_atlas, clamp_sampler, q_uv, ddx, ddy).xyz * 2.0 - 1.0;
-    let detail_r = textureSampleGrad(detail_rough_atlas, clamp_sampler, q_uv, ddx, ddy).r;
-    return vec4f(dn.xy, max(dn.z, 0.001), detail_r);
+    let sample = textureSampleGrad(detail_atlas, clamp_sampler, q_uv, ddx, ddy);
+    let dn = sample.xyz * 2.0 - 1.0;
+    return vec4f(dn.xy, max(dn.z, 0.001), sample.a);
 }
 
 // Fast IBL grazing reflection for wet puddles when planar mirror redraw is disabled.
@@ -441,34 +464,35 @@ fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
     return (1.0 - g2) / (12.5663706 * pow(max(0.04, 1.0 + g2 - 2.0 * g * cos_theta), 1.5));
 }
 
-// Physically inspired Rayleigh + Mie Aerial Perspective with Henyey-Greenstein sun forward glow
-// and exponential height stratification.
-fn apply_atmosphere_fog(world: vec3f, color: vec3f, z: f32) -> vec3f {
-    let base_density = select(f.weather.y, 0.0, f.misc.x == 2.0);
-    if base_density <= 0.00001 {
-        return color;
+struct GroundSample { height: f32, sky_vis: f32, cover: f32 }
+
+fn ground_at(world: vec3f) -> GroundSample {
+    if f.ground_field.z <= 0. { return GroundSample(-10000., 1., 0.); }
+    let t = textureSampleLevel(ground_tex, clamp_sampler, ground_uv(world), 0.);
+    let above = (world.y - t.r) / max(f.sky_occluder.a, 0.01);
+    return GroundSample(t.r, mix(t.g, 1., smoothstep(0.6, 1., above)), t.b);
+}
+
+fn ambient_irradiance(n: vec3f, g: GroundSample) -> vec3f {
+    let sun = f.sun.rgb * max(f.sun_dir.y, 0.);
+    return f.landscape.z * irradiance(n) * g.sky_vis + sun * f.sky_occluder.rgb * (1.-g.sky_vis) * (0.5+0.5*n.y)
+        + f.ground_bounce.rgb * (0.5-0.5*n.y);
+}
+
+fn surface_media(world: vec3f, color: vec3f, ground_height: f32) -> vec3f {
+    let delta = world - f.eye.xyz;
+    let dist = length(delta);
+    let tr = media_transmittance(world, dist, ground_height);
+    if f.misc.x == 1. {
+        let phase = media_phase(dot(delta / max(dist, 1e-6), f.sun_dir.xyz));
+        return color * tr + (1.-tr) * f.haze.a * (f.sun.rgb * phase + f.media_ambient.rgb);
     }
-    let dist = max(z, 0.0);
-    let h_eye = max(f.eye.y - f.horizon.w, 0.0);
-    let h_hit = max(world.y - f.horizon.w, 0.0);
-    let h_avg = 0.5 * (h_eye + h_hit);
+    return color * tr;
+}
 
-    // Low-altitude battle-mist (Mie) + tall cool-blue atmospheric scatter (Rayleigh).
-    let mie_sigma = base_density * (0.76 * exp(-h_avg * 0.11) + 0.24 * exp(-h_avg * 0.022));
-    let rayleigh_sigma = base_density * 0.34 * exp(-h_avg * 0.012);
-    let transmittance = exp(-dist * (mie_sigma + rayleigh_sigma));
-
-    let view_dir = normalize(world - f.eye.xyz);
-    let cos_theta = dot(view_dir, f.sun_dir.xyz);
-    let hg = min(henyey_greenstein(cos_theta, 0.72), 2.4);
-    let sun_elev = smoothstep(-0.12, 0.35, f.sun_dir.y);
-
-    let rayleigh_tint = mix(
-        f.horizon.rgb,
-        max(f.zenith.rgb * 2.4, f.horizon.rgb * vec3f(0.74, 0.94, 1.32)),
-        0.45 * sky_daylight(),
-    );
-    let mie_glow = f.sun.rgb * hg * sun_elev * 0.32 * (1.0 - exp(-dist * mie_sigma * 1.4));
-    let inscatter = mix(f.horizon.rgb, rayleigh_tint, clamp(dist / 160.0, 0.0, 0.72)) + mie_glow;
-    return color * transmittance + inscatter * (1.0 - transmittance);
+fn specular_aa(n: vec3f, rough: f32) -> f32 {
+    let dn = dpdx(n);
+    let dm = dpdy(n);
+    let a2 = clamp(rough*rough*rough*rough + min(0.30 * (dot(dn,dn) + dot(dm,dm)), 0.20), 0.0001, 1.);
+    return sqrt(sqrt(a2));
 }

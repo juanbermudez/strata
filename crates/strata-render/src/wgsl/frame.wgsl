@@ -34,6 +34,19 @@ struct Frame {
     spot_dir_cos: vec4f,
     spot_color_int: vec4f,
     spot_params: vec4f,
+    haze: vec4f,
+    mist: vec4f,
+    phase: vec4f,
+    media_ambient: vec4f,
+    ground_field: vec4f,
+    ground_tint: vec4f,
+    ground_bounce: vec4f,
+    sky_occluder: vec4f,
+    cloud: vec4f,
+    wind: vec4f,
+    grade: vec4f,
+    shadow_tint: vec4f,
+    highlight_tint: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> f: Frame;
@@ -45,8 +58,16 @@ struct Screen {
 }
 
 @vertex fn screen(@builtin(vertex_index) i: u32) -> Screen {
+    return screen_at(i, 0.999999);
+}
+
+@vertex fn media_screen(@builtin(vertex_index) i: u32) -> Screen {
+    return screen_at(i, 1.);
+}
+
+fn screen_at(i: u32, z: f32) -> Screen {
     let uv = vec2f(f32((i<<1u)&2u), f32(i&2u));
-    return Screen(vec4f(uv*vec2f(2, -2)+vec2f(-1, 1), 0.999999, 1), uv);
+    return Screen(vec4f(uv*vec2f(2, -2)+vec2f(-1, 1), z, 1), uv);
 }
 
 fn ray(uv: vec2f) -> vec3f {
@@ -360,7 +381,7 @@ fn alpine_crag_relief(p: vec2f) -> vec3f {
 
 // RGB is linear radiance, alpha is the independent thermal signal.
 // Screen derivatives resolve the visible silhouettes. The cube bake has its own angular footprint.
-fn sky_color(d: vec3f, screen_filter: bool) -> vec4f {
+fn sky_color(d: vec3f, screen_filter: bool, cloud: f32) -> vec4f {
     var background = sky_background(d);
     if screen_filter && f.weather.y < 0.025 && max(f.zenith.r, max(f.zenith.g, f.zenith.b)) < 0.03 && d.y > 0.20 {
         // Sparse direction-space stars; overcast weather and bright panorama clouds attenuate them.
@@ -378,6 +399,11 @@ fn sky_color(d: vec3f, screen_filter: bool) -> vec4f {
     let time = select(0.0, f.eye.w, screen_filter);
     if celestial_enabled() {
         background = celestial_disc(d, background, time);
+    }
+    if cloud > 0. {
+        let rim = 4. * cloud * (1. - cloud) * pow(max(dot(d, f.sun_dir.xyz), 0.), 6.);
+        let lit = f.media_ambient.rgb * (1. - 0.42 * cloud) + f.sun.rgb * (0.12 + 0.38 * rim) * max(f.sun_dir.y, 0.);
+        background = mix(background, lit, cloud * clamp(f.cloud.x, 0., 1.) * smoothstep(0.03, 0.17, d.y));
     }
     let humidity = pow(1.0 - abs(d.y), 4.0);
     var sky = vec4f(background, mix(0.016, 0.056, humidity));
@@ -497,4 +523,49 @@ fn sky_color(d: vec3f, screen_filter: bool) -> vec4f {
     sky = vec4f(mix(sky.rgb, haze, 0.56 * veil), sky.a);
     sky = mix(sky, water, 1.0 - smoothstep(-0.055, -0.006, d.y));
     return mix(original, sky, f.landscape.x);
+}
+
+fn ground_uv(world: vec3f) -> vec2f {
+    return clamp((world.xz - f.ground_field.xy) * f.ground_field.zw, vec2f(0.), vec2f(1.));
+}
+
+fn media_phase(c: f32) -> f32 {
+    let g = clamp(f.phase.xy, vec2f(-0.98), vec2f(0.98));
+    let hg = (1.-g*g) / (12.5663706 * pow(1.+g*g-2.*g*clamp(c, -1., 1.), vec2f(1.5)));
+    return mix(hg.y, hg.x, f.phase.z);
+}
+
+fn height_segment(eye: f32, slope: f32, a: f32, b: f32, ramp: f32, rising: bool) -> f32 {
+    let len = b - a;
+    let x = slope * len;
+    let lo = exp(-max(eye + slope * a, 0.));
+    let hi = exp(-max(eye + slope * b, 0.));
+    var mean = lo * (1. - x * 0.5 + x*x / 6.);
+    if abs(x) >= 0.02 { mean = (lo - hi) / x; }
+    if rising {
+        var moment = lo * (0.5 - x / 3. + x*x / 8.);
+        if abs(x) >= 0.02 { moment = (mean - hi) / x; }
+        return len * (len / max(ramp, 1e-6)) * moment;
+    }
+    return len * mean;
+}
+
+fn media_optical_depth(distance: f32, eye_height: f32, hit_height: f32) -> vec3f {
+    if f.misc.x == 2. || f.optics.x >= 1.5 { return vec3f(0.); }
+    let d = max(distance, 0.);
+    let haze = max(f.haze.rgb, vec3f(0.)) * d;
+    if f.mist.x <= 0. { return haze; }
+    let scale = max(f.mist.y, 0.01);
+    let eye = max(eye_height, 0.) / scale;
+    let slope = (max(hit_height, 0.) / scale - eye) / max(d, 1e-6);
+    let start = clamp(f.mist.z, 0., d);
+    let ramp = max(f.mist.w, 0.);
+    let end = min(start + ramp, d);
+    return haze + f.mist.x * (height_segment(eye, slope, start, end, ramp, true)
+        + height_segment(eye, slope, end, d, ramp, false));
+}
+
+fn media_transmittance(world: vec3f, dist: f32, ground_height: f32) -> vec3f {
+    let ground = select(f.horizon.w, ground_height, f.ground_field.z > 0.);
+    return exp(-media_optical_depth(dist, f.eye.y - f.ground_tint.w, world.y - ground));
 }

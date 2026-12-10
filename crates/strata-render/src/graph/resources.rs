@@ -16,7 +16,7 @@ pub(super) struct Mesh {
     pub material: MaterialHandle,
     pub source: Mutex<MeshBuilder>,
     pub(super) revision: Mutex<Option<u64>>,
-    pub terrain_layers_desc: Option<TerrainLayersDesc>,
+    pub terrain_layers_desc: Option<(TerrainLayersDesc, TerrainMacroParams)>,
     pub terrain_layers_gpu: Option<TerrainLayersGpu>,
 }
 
@@ -91,6 +91,22 @@ impl Texture {
             );
         }
     }
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct Mat {
+    color: [f32; 4],
+    factors: [f32; 4],
+    emission: [f32; 4],
+    maps: [f32; 4],
+    atlas: [f32; 4],
+    detail: [f32; 4],
+    water: [f32; 4],
+    natural: [f32; 4],
+    top_cover: [f32; 4],
+    water_flow: [f32; 4],
+    water_bed: [f32; 4],
 }
 
 pub(super) struct Material {
@@ -368,6 +384,7 @@ pub(super) struct Targets {
     pub ao_temp: g::TextureView,
     pub ao_blurred: g::TextureView,
     pub volumetric: g::TextureView,
+    pub vol_local: g::TextureView,
     pub ssr: g::TextureView,
     pub bloom: g::Texture,
     pub bloom_up: g::Texture,
@@ -414,7 +431,8 @@ impl Targets {
             ao_raw: view("gtao contact raw", half, g::TextureFormat::Rgba8Unorm),
             ao_temp: view("gtao blur temp", half, g::TextureFormat::Rgba8Unorm),
             ao_blurred: view("gtao contact blurred", half, g::TextureFormat::Rgba8Unorm),
-            volumetric: view("half volumetric fog", half, HDR),
+            volumetric: view("half media ratios", half, HDR),
+            vol_local: view("half local inscatter", half, HDR),
             ssr: view("half ssr", half, HDR),
             glare: view("filtered glare", half, HDR),
             bloom: image_target(d, "bloom pyramid", half, HDR, 1, levels, 1),
@@ -451,6 +469,8 @@ pub(super) struct Environment {
     pub cube_view: g::TextureView,
     pub brdf: g::TextureView,
     pub sh: g::Buffer,
+    pub ambient_dc: Vec3,
+    pub sky_horizontal: Vec3,
     pub key: Option<[u32; 24]>,
 }
 
@@ -471,6 +491,8 @@ impl Environment {
                 usage: g::BufferUsages::UNIFORM | g::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
+            ambient_dc: Vec3::ZERO,
+            sky_horizontal: Vec3::ZERO,
             key: None,
         }
     }
@@ -792,12 +814,32 @@ impl Graph {
 
     pub(crate) fn set_micro_detail_atlas(
         &mut self,
+        d: &g::Device,
+        q: &g::Queue,
         normal_atlas: TextureHandle,
         rough_atlas: TextureHandle,
     ) -> Result<(), String> {
-        if normal_atlas.0 >= self.textures.len() || rough_atlas.0 >= self.textures.len() {
-            return Err("unknown micro-detail atlas texture".into());
+        let source = |h: TextureHandle| {
+            self.textures
+                .get(h.0)
+                .and_then(Texture::base_rgba8)
+                .ok_or("micro-detail requires RGBA8 source maps")
+        };
+        let normal = source(normal_atlas)?;
+        let rough = source(rough_atlas)?;
+        let w = normal.width().max(rough.width());
+        let h = normal.height().max(rough.height());
+        let resize =
+            |image: &RgbaImage| imageops::resize(image, w, h, imageops::FilterType::Triangle);
+        let mut packed = resize(normal);
+        for (n, r) in packed.pixels_mut().zip(resize(rough).pixels()) {
+            n[3] = r[0];
         }
+        let mut levels = vec![packed];
+        while levels.last().unwrap().dimensions() != (1, 1) {
+            levels.push(downsample_rgba(levels.last().unwrap(), MipMode::Linear));
+        }
+        self.packed_detail = Self::make_texture(d, q, levels, false)?.view;
         self.detail_atlas = Some((normal_atlas, rough_atlas));
         Ok(())
     }
@@ -866,6 +908,7 @@ impl Graph {
         q: &g::Queue,
         mesh_id: MeshHandle,
         layers: Option<TerrainLayersDesc>,
+        variation: TerrainMacroParams,
     ) -> Result<(), String> {
         let base_material_idx = self
             .meshes
@@ -977,6 +1020,16 @@ impl Graph {
             ],
             desc.splat_bounds,
             [1.0, 1.0, 1.0, base_mat.heat],
+            [
+                variation.macro_uv_ratio,
+                variation.macro_distance[0],
+                variation.macro_distance[1],
+                variation.weight_breakup,
+            ],
+            Vec3::from(variation.macro_tints[0])
+                .extend(variation.macro_variation)
+                .into(),
+            Vec3::from(variation.macro_tints[1]).extend(0.).into(),
         ];
         let u = upload(d, "terrain layer constants", &uniform_data, g::BufferUsages::UNIFORM);
         let splat_view = &self.textures[desc.splat_mask.map_or(0, |h| h.0)].view;
@@ -999,7 +1052,7 @@ impl Graph {
         );
 
         let mesh = &mut self.meshes[mesh_id.0];
-        mesh.terrain_layers_desc = Some(desc);
+        mesh.terrain_layers_desc = Some((desc, variation));
         mesh.terrain_layers_gpu = Some(TerrainLayersGpu { binding });
         Ok(())
     }
@@ -1146,7 +1199,7 @@ impl Graph {
             self.replace_texture(d, q, handle, image)?;
         }
         self.invalidate_panorama(handle);
-        Ok(())
+        self.refresh_detail(d, q, handle)
     }
 
     pub(crate) fn set_ui_texture_style(
@@ -1176,6 +1229,7 @@ impl Graph {
 
     pub(crate) fn update_texture(
         &mut self,
+        d: &g::Device,
         q: &g::Queue,
         id: TextureHandle,
         src: RgbaImage,
@@ -1191,6 +1245,20 @@ impl Graph {
         }
         t.write_base(q);
         self.invalidate_panorama(id);
+        self.refresh_detail(d, q, id)
+    }
+
+    fn refresh_detail(
+        &mut self,
+        d: &g::Device,
+        q: &g::Queue,
+        changed: TextureHandle,
+    ) -> Result<(), String> {
+        if let Some((n, r)) = self.detail_atlas {
+            if changed == n || changed == r {
+                self.set_micro_detail_atlas(d, q, n, r)?;
+            }
+        }
         Ok(())
     }
 
@@ -1213,31 +1281,40 @@ impl Graph {
     }
 
     fn make_material(&mut self, d: &g::Device, desc: MaterialDesc) -> Result<Material, String> {
-        let data = [
-            desc.color,
-            [
+        let data = Mat {
+            color: desc.color,
+            factors: [
                 desc.roughness,
                 desc.metallic,
                 desc.heat,
                 desc.triplanar_scale,
             ],
-            desc.emission.extend(desc.surface_kind as u32 as f32).into(),
-            [
+            emission: desc.emission.extend(desc.surface_kind as u32 as f32).into(),
+            maps: [
                 desc.normal_scale,
                 desc.occlusion_strength,
                 desc.map_layout as u32 as f32,
                 desc.alpha_cutoff.clamp(0., 0.99),
             ],
-            desc.flank_atlas.unwrap_or_default(),
-            [
+            atlas: desc.flank_atlas.unwrap_or_default(),
+            detail: [
                 desc.detail_scale,
                 desc.detail_strength,
                 desc.subsurface,
                 f32::from(desc.detail_slot & 3),
             ],
-            desc.water_params,
-        ];
-        let u = upload(d, "surface constants", &data, g::BufferUsages::UNIFORM);
+            water: desc.water_params,
+            natural: [
+                desc.ground_blend_height,
+                desc.instance_variation,
+                desc.wind_response[0],
+                desc.wind_response[1],
+            ],
+            top_cover: desc.top_cover,
+            water_flow: desc.water_flow,
+            water_bed: Vec3::from(desc.water_bed).extend(0.).into(),
+        };
+        let u = upload(d, "surface constants", &[data], g::BufferUsages::UNIFORM);
         let mut items = vec![u.as_entire_binding()];
         for (map, fallback) in [
             (desc.albedo, 0),

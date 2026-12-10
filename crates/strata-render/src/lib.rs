@@ -3,6 +3,8 @@ pub mod effects;
 pub mod env_preset;
 pub mod geometry;
 mod graph;
+pub mod media;
+pub use media::{AtmosphereMedia, CloudShadowParams, GradeParams, WindParams};
 pub mod ibl;
 mod pyro;
 pub mod ui_style;
@@ -91,6 +93,9 @@ pub struct WeatherParams {
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct SkyAtmosphereParams {
+    pub media: Option<AtmosphereMedia>,
+    pub wind: WindParams,
+    pub cloud_shadow: CloudShadowParams,
     /// Intensity of optional distant aerial streaks.
     pub aerial_activity: f32,
     #[serde(skip)] // Renderer-local resource handle.
@@ -126,6 +131,9 @@ impl Default for SkyAtmosphereParams {
     fn default() -> Self {
         Self {
             aerial_activity: 0.,
+            media: None,
+            wind: Default::default(),
+            cloud_shadow: Default::default(),
             panorama: None,
             backdrop: None,
             backdrop_parallax: 0.,
@@ -165,6 +173,15 @@ pub enum SurfaceKind {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct MaterialDesc {
+    pub ground_blend_height: f32,
+    /// Linear top-facing cover albedo and blend amount.
+    pub top_cover: [f32; 4],
+    pub instance_variation: f32,
+    /// Bend and flutter amplitudes for alpha-tested geometry.
+    pub wind_response: [f32; 2],
+    /// Flow speed, depth range in meters, bed visibility and foam strength.
+    pub water_flow: [f32; 4],
+    pub water_bed: [f32; 3],
     pub surface_kind: SurfaceKind,
     /// Wave frequency, slope strength, absorption scale, and specular glint strength.
     pub water_params: [f32; 4],
@@ -200,6 +217,12 @@ impl Default for MaterialDesc {
     fn default() -> Self {
         Self {
             surface_kind: SurfaceKind::Standard,
+            ground_blend_height: Default::default(),
+            top_cover: Default::default(),
+            instance_variation: Default::default(),
+            wind_response: Default::default(),
+            water_flow: Default::default(),
+            water_bed: Default::default(),
             water_params: [1.0, 0.45, 0.14, 0.25],
             color: [0.5, 0.5, 0.5, 1.],
             roughness: 0.42,
@@ -296,6 +319,28 @@ impl Default for TerrainLayersDesc {
     }
 }
 
+/// Optional low-frequency variation for a layered terrain surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainMacroParams {
+    pub macro_uv_ratio: f32,
+    pub macro_distance: [f32; 2],
+    pub macro_tints: [[f32; 3]; 2],
+    pub macro_variation: f32,
+    pub weight_breakup: f32,
+}
+
+impl Default for TerrainMacroParams {
+    fn default() -> Self {
+        Self {
+            macro_uv_ratio: 0.,
+            macro_distance: [18., 70.],
+            macro_tints: [[1.; 3]; 2],
+            macro_variation: 0.,
+            weight_breakup: 0.,
+        }
+    }
+}
+
 pub struct TerrainRenderData<'a> {
     pub dirty: Option<TerrainPatch<'a>>,
     pub mesh: MeshHandle,
@@ -326,8 +371,23 @@ pub struct PyroFlipbookSet {
     pub grid_rows: u32,
 }
 
+/// A linear RGBA16F map of ground elevation (meters), sky visibility and surface cover in RGB.
+/// Origin and size describe the texture's world-space XZ rectangle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroundFieldDesc {
+    pub texture: TextureHandle,
+    pub origin: [f32; 2],
+    pub size: [f32; 2],
+    pub mean_albedo: [f32; 3],
+    pub occluder_height: f32,
+    pub occluder_scatter: [f32; 3],
+    /// Ground elevation under the camera in world meters.
+    pub eye_ground_height: f32,
+}
+
 pub type MeshRange = (MeshHandle, u32, u32);
 pub struct FramePacket<'a> {
+    pub ground_field: Option<GroundFieldDesc>,
     /// Phase-one clip-space triangle list and its optional transform.
     pub vertices: &'a [[f32; 3]],
     pub camera: Mat4,
@@ -357,6 +417,11 @@ pub struct FramePacket<'a> {
     /// Oriented world-space projected decals rendered onto opaque geometry after depth freeze.
     pub decals: &'a [DecalDesc],
 }
+impl Default for FramePacket<'_> {
+    fn default() -> Self {
+        Self::triangles(&[], [0., 0., 0., 1.])
+    }
+}
 impl<'a> FramePacket<'a> {
     pub fn triangles(vertices: &'a [[f32; 3]], clear: [f64; 4]) -> Self {
         Self {
@@ -364,6 +429,7 @@ impl<'a> FramePacket<'a> {
             clear,
             camera: Mat4::IDENTITY,
             camera_desc: None,
+            ground_field: None,
             poses: &[],
             mesh_ranges: &[],
             lights: &[],

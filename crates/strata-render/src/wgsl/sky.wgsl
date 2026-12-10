@@ -151,7 +151,11 @@ fn scenic_backdrop_sky(d: vec3f) -> vec4f {
     if f.zenith.w > 2.5 {
         atmosphere = scenic_backdrop_sky(d);
     } else {
-        atmosphere = sky_color(d, true);
+        var cloud = 0.;
+        if f.cloud.x > 0.001 && d.y > 0.03 && f.eye.y < f.cloud.w {
+            cloud = cloud_density(f.eye.xz + d.xz * ((f.cloud.w - f.eye.y) / d.y));
+        }
+        atmosphere = sky_color(d, true, cloud);
     }
     return output(atmosphere.rgb + streak, atmosphere.a + streak.r * 0.12, f.viewport.w, 1.);
 }

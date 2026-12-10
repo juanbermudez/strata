@@ -256,6 +256,34 @@ impl WgpuRenderer {
         self.pipeline = pipeline;
         Ok(())
     }
+    /// Register a linear, filterable RGBA16F field. Signed heights survive device recovery.
+    pub fn register_float_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[f32],
+    ) -> Result<TextureHandle, String> {
+        let limit = self.device.limits().max_texture_dimension_2d;
+        if width == 0
+            || height == 0
+            || width > limit
+            || height > limit
+            || u64::from(width) * u64::from(height) * 4 != rgba.len() as u64
+        {
+            return Err("invalid float texture dimensions or component count".into());
+        }
+        if rgba.iter().any(|x| !x.is_finite() || x.abs() > 65504.) {
+            return Err("invalid RGBA16F components".into());
+        }
+        self.graph.register_hdr_pixels(
+            &self.device,
+            &self.queue,
+            width,
+            height,
+            bytemuck::cast_slice(rgba).to_vec(),
+        )
+    }
+
     pub fn register_texture(
         &mut self,
         image: image::RgbaImage,
@@ -302,7 +330,8 @@ impl WgpuRenderer {
         normal_atlas: TextureHandle,
         rough_atlas: TextureHandle,
     ) -> Result<(), String> {
-        self.graph.set_micro_detail_atlas(normal_atlas, rough_atlas)
+        self.graph
+            .set_micro_detail_atlas(&self.device, &self.queue, normal_atlas, rough_atlas)
     }
 
     /// Attach or clear 3-layer height-map blended PBR terrain maps, Parallax Occlusion
@@ -312,8 +341,18 @@ impl WgpuRenderer {
         mesh: MeshHandle,
         layers: Option<TerrainLayersDesc>,
     ) -> Result<(), String> {
+        self.set_terrain_layers_with_macro(mesh, layers, TerrainMacroParams::default())
+    }
+
+    /// Configure layer maps and macro variation in a single upload.
+    pub fn set_terrain_layers_with_macro(
+        &mut self,
+        mesh: MeshHandle,
+        layers: Option<TerrainLayersDesc>,
+        variation: TerrainMacroParams,
+    ) -> Result<(), String> {
         self.graph
-            .set_terrain_layers(&self.device, &self.queue, mesh, layers)
+            .set_terrain_layers(&self.device, &self.queue, mesh, layers, variation)
     }
 
     /// Bind a 4×2 (8-slot) projected decal atlas (albedo, tangent normal, ARM, emissive).
@@ -401,7 +440,8 @@ impl WgpuRenderer {
         id: TextureHandle,
         image: image::RgbaImage,
     ) -> Result<(), String> {
-        self.graph.update_texture(&self.queue, id, image)
+        self.graph
+            .update_texture(&self.device, &self.queue, id, image)
     }
     pub fn register_material(&mut self, m: MaterialDesc) -> Result<MaterialHandle, String> {
         self.graph.register_material(&self.device, m)
@@ -953,7 +993,26 @@ mod tests {
     #[test]
     fn lost_device_restores_registered_geometry() {
         let mut gpu = WgpuRenderer::open().unwrap();
-        let mat = gpu.register_material(MaterialDesc::default()).unwrap();
+        assert_eq!(
+            gpu.device.limits().max_sampled_textures_per_shader_stage,
+            16
+        );
+        let image = |rgba| image::RgbaImage::from_pixel(8, 8, image::Rgba(rgba));
+        let normal = gpu
+            .register_texture(image([128, 128, 255, 255]), false)
+            .unwrap();
+        let rough = gpu.register_texture(image([128; 4]), false).unwrap();
+        gpu.set_micro_detail_atlas(normal, rough).unwrap();
+        let field = gpu
+            .register_float_texture(1, 1, &[-1., 0.4, 0., 1.])
+            .unwrap();
+        let mat = gpu
+            .register_material(MaterialDesc {
+                detail_strength: 1.,
+                ground_blend_height: 1.,
+                ..Default::default()
+            })
+            .unwrap();
         let mut builder = MeshBuilder::default();
         builder.add_icosphere(0.8, 1);
         let mesh = gpu.register_mesh(builder, mat).unwrap();
@@ -969,7 +1028,23 @@ mod tests {
         let ranges = [(mesh, 0, 1)];
         packet.poses = &poses;
         packet.mesh_ranges = &ranges;
+        packet.ground_field = Some(GroundFieldDesc {
+            texture: field,
+            origin: [-1.; 2],
+            size: [2.; 2],
+            mean_albedo: [0.2; 3],
+            occluder_height: 4.,
+            occluder_scatter: [0.1; 3],
+            eye_ground_height: -1.,
+        });
+        let before = gpu.render_offscreen_rgba(&packet, 43, 43).unwrap();
+        gpu.update_texture(normal, image([210, 80, 200, 255]))
+            .unwrap();
+        let changed_normal = gpu.render_offscreen_rgba(&packet, 43, 43).unwrap();
+        assert_ne!(before, changed_normal);
+        gpu.update_texture(rough, image([0; 4])).unwrap();
         let expected = gpu.render_offscreen_rgba(&packet, 43, 43).unwrap();
+        assert_ne!(expected, changed_normal);
         gpu.device.destroy();
         gpu.device.poll(gpu::Maintain::Wait);
         assert_eq!(gpu.recovery_state(), GpuRecoveryState::Lost);

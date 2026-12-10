@@ -93,7 +93,7 @@ fn upload_rgba8_view(
     tex.create_view(&Default::default())
 }
 
-fn init_exposure_target(d: &g::Device, q: &g::Queue, label: &str) -> g::TextureView {
+fn solid_float_view(d: &g::Device, q: &g::Queue, label: &str, pixel: [f32; 4]) -> g::TextureView {
     let size = g::Extent3d {
         width: 1,
         height: 1,
@@ -111,7 +111,7 @@ fn init_exposure_target(d: &g::Device, q: &g::Queue, label: &str) -> g::TextureV
             | g::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let init = crate::ibl::encode_rgba16f(&[[1.0, -2.47, 0.0, 1.0]]);
+    let init = crate::ibl::encode_rgba16f(&[pixel]);
     q.write_texture(
         tex.as_image_copy(),
         bytemuck::cast_slice(&init),
@@ -339,7 +339,7 @@ impl Pipes {
         let vol_blend = g::BlendState {
             color: g::BlendComponent {
                 src_factor: g::BlendFactor::One,
-                dst_factor: g::BlendFactor::SrcAlpha,
+                dst_factor: g::BlendFactor::One,
                 operation: g::BlendOperation::Add,
             },
             alpha: g::BlendComponent {
@@ -375,11 +375,43 @@ impl Pipes {
             let write_depth = mirror;
             WorldPipes {
                 depth_prepass: build("mesh", None, &[], s, Some(true), Some(b), None),
-                depth_prepass_cutout: build("mesh", Some("depth_alpha_fs"), &[], s, Some(true), None, None),
+                depth_prepass_cutout: build(
+                    "depth_alpha_vertex_wind",
+                    Some("depth_alpha_fs"),
+                    &[],
+                    s,
+                    Some(true),
+                    None,
+                    None,
+                ),
                 sky: build("screen", Some("sky"), &pair, s, Some(false), None, None),
-                mesh: build("mesh", Some(opaque_fs), &pair, s, Some(write_depth), Some(b), None),
-                mesh_cutout: build("mesh", Some(cutout_fs), &pair, s, Some(write_depth), None, None),
-                terrain: build("mesh", Some("terrain"), &pair, s, Some(write_depth), Some(b), None),
+                mesh: build(
+                    "mesh",
+                    Some(opaque_fs),
+                    &pair,
+                    s,
+                    Some(write_depth),
+                    Some(b),
+                    None,
+                ),
+                mesh_cutout: build(
+                    "mesh_wind",
+                    Some(cutout_fs),
+                    &pair,
+                    s,
+                    Some(write_depth),
+                    None,
+                    None,
+                ),
+                terrain: build(
+                    "mesh",
+                    Some("terrain"),
+                    &pair,
+                    s,
+                    Some(write_depth),
+                    Some(b),
+                    None,
+                ),
                 terrain_layered: Pipeline {
                     vertex: "mesh",
                     fragment: Some("terrain_layered"),
@@ -401,7 +433,7 @@ impl Pipes {
                 }
                 .build(d, &dl, &m.decal),
                 volumetric_upsample: Pipeline {
-                    vertex: "screen",
+                    vertex: "media_screen",
                     fragment: Some("volumetric_upsample"),
                     targets: &pair,
                     samples: s,
@@ -528,7 +560,7 @@ impl Pipes {
             volumetric_raymarch: Pipeline {
                 vertex: "screen",
                 fragment: Some("volumetric_raymarch"),
-                targets: &[HDR],
+                targets: &[HDR, HDR],
                 samples: 1,
                 depth: None,
                 cull: None,
@@ -567,7 +599,7 @@ impl Pipes {
                 None,
             ),
             shadow_cutout: build(
-                "shadow_alpha_vertex",
+                "shadow_alpha_vertex_wind",
                 Some("shadow_alpha_fs"),
                 &[],
                 1,
@@ -642,7 +674,9 @@ pub(crate) struct Graph {
     decal_atlas: Option<[TextureHandle; 4]>,
     pyro_flipbooks: Option<PyroFlipbookSet>,
     pyro_binding: g::BindGroup,
-    neutral_gray: g::TextureView,
+    packed_detail: g::TextureView,
+    default_ground: g::TextureView,
+    default_ratios: g::TextureView,
     black_tex: g::TextureView,
     neutral_arm: g::TextureView,
     white_ao: g::TextureView,
@@ -671,6 +705,11 @@ impl Graph {
                 address_mode_v: v_mode,
                 mag_filter: g::FilterMode::Linear,
                 min_filter: g::FilterMode::Linear,
+                anisotropy_clamp: if v_mode == g::AddressMode::Repeat {
+                    8
+                } else {
+                    1
+                },
                 mipmap_filter: g::FilterMode::Linear,
                 ..Default::default()
             })
@@ -726,7 +765,7 @@ impl Graph {
         };
         let m = |mesh| mesh_buffer(d, mesh, MaterialHandle(0)).unwrap();
 
-        let neutral_gray = solid_rgba8_view(d, q, "neutral micro-detail roughness", [128, 128, 128, 255]);
+        let packed_detail = solid_rgba8_view(d, q, "neutral micro-detail", [128, 128, 255, 128]);
         let black_tex = solid_rgba8_view(d, q, "black fallback", [0, 0, 0, 255]);
         let neutral_arm = solid_rgba8_view(d, q, "neutral arm", [255, 200, 0, 255]);
         let white_ao = solid_rgba8_view(d, q, "white ao contact", [255, 255, 255, 255]);
@@ -770,8 +809,8 @@ impl Graph {
             g::BufferUsages::UNIFORM,
         );
         let exposure_views = [
-            init_exposure_target(d, q, "exposure state 0"),
-            init_exposure_target(d, q, "exposure state 1"),
+            solid_float_view(d, q, "exposure state 0", [1., -2.47, 0., 1.]),
+            solid_float_view(d, q, "exposure state 1", [1., -2.47, 0., 1.]),
         ];
         let dummy_depth_tex = image_target(d, "empty csm depth", [1, 1], DEPTH, 1, 1, SHADOW_CASCADES);
         let dummy_depth = dummy_depth_tex.create_view(&g::TextureViewDescriptor {
@@ -806,7 +845,9 @@ impl Graph {
             decal_atlas: None,
             pyro_flipbooks: None,
             pyro_binding,
-            neutral_gray,
+            packed_detail,
+            default_ground: solid_float_view(d, q, "default ground", [-10000., 1., 0., 1.]),
+            default_ratios: solid_rgba8_view(d, q, "unit visibility", [255, 255, 0, 255]),
             black_tex,
             neutral_arm,
             white_ao,
@@ -887,7 +928,7 @@ impl Graph {
             g.textures[h.0].backdrop = t.backdrop;
         }
         if let Some((norm, rough)) = self.detail_atlas {
-            g.set_micro_detail_atlas(norm, rough)?;
+            g.set_micro_detail_atlas(d, q, norm, rough)?;
         }
         if let Some([albedo, normal, arm, emissive]) = self.decal_atlas {
             g.set_decal_atlas(albedo, normal, arm, emissive)?;
@@ -901,8 +942,8 @@ impl Graph {
         for m in &self.meshes {
             let h = g.register_mesh(d, m.source.lock().unwrap().clone(), m.material)?;
             *g.meshes[h.0].revision.get_mut().unwrap() = *m.revision.lock().unwrap();
-            if let Some(layers) = m.terrain_layers_desc {
-                g.set_terrain_layers(d, q, h, Some(layers))?;
+            if let Some((layers, variation)) = m.terrain_layers_desc {
+                g.set_terrain_layers(d, q, h, Some(layers), variation)?;
             }
         }
         Ok(g)
@@ -955,7 +996,7 @@ impl SpotlightDesc {
     }
 }
 
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
 struct Uniform {
     vp: [f32; 16],
@@ -984,6 +1025,19 @@ struct Uniform {
     celestial_dir_rad: [f32; 4],
     celestial_col_str: [f32; 4],
     spot: SpotUniform,
+    haze: [f32; 4],
+    mist: [f32; 4],
+    phase: [f32; 4],
+    media_ambient: [f32; 4],
+    ground_field: [f32; 4],
+    ground_tint: [f32; 4],
+    ground_bounce: [f32; 4],
+    sky_occluder: [f32; 4],
+    cloud: [f32; 4],
+    wind: [f32; 4],
+    grade: [f32; 4],
+    shadow_tint: [f32; 4],
+    highlight_tint: [f32; 4],
 }
 
 /// Stabilized 3-cascade directional shadow map matrices and split depths.
@@ -1098,13 +1152,55 @@ impl Uniform {
         let s = f.sky;
         let w = s.weather;
         let o = f.optics;
-        let density = match w.mode {
-            WeatherMode::Clear => 0.,
-            WeatherMode::Haze => 0.014,
-            WeatherMode::Rain => 0.009,
-            WeatherMode::Storm => 0.024,
-        };
+        let media = s.resolved_media();
+        let cloud = s.cloud_shadow;
+        let wind = Vec2::from(s.wind.direction).normalize_or(Vec2::X);
+        let grade = o.grade;
+        let g = f.ground_field;
         Self {
+            haze: Vec3::from(media.haze_extinction)
+                .extend(media.scatter_albedo)
+                .into(),
+            mist: [
+                media.mist_extinction,
+                media.mist_falloff_height,
+                media.mist_start_distance,
+                media.mist_ramp_distance,
+            ],
+            phase: [
+                media.phase_forward_g,
+                media.phase_back_g,
+                media.phase_forward_weight,
+                media.mist_patchiness,
+            ],
+            media_ambient: [0.; 4],
+            ground_bounce: [0.; 4],
+            ground_field: g.map_or([0.; 4], |g| {
+                [g.origin[0], g.origin[1], 1. / g.size[0], 1. / g.size[1]]
+            }),
+            ground_tint: g.map_or([0., 0., 0., s.water_y], |g| {
+                Vec3::from(g.mean_albedo).extend(g.eye_ground_height).into()
+            }),
+            sky_occluder: g.map_or([0.; 4], |g| {
+                Vec3::from(g.occluder_scatter)
+                    .extend(g.occluder_height)
+                    .into()
+            }),
+            cloud: [
+                cloud.strength,
+                cloud.coverage,
+                cloud.feature_size_m,
+                cloud.altitude_m,
+            ],
+            wind: [wind.x, wind.y, s.wind.gust, s.wind.speed * s.time],
+            grade: [
+                grade.contrast,
+                grade.saturation,
+                grade.sharpen,
+                (grade != GradeParams::default()) as u32 as f32,
+            ],
+            shadow_tint: Vec3::from(grade.shadow_tint).extend(0.).into(),
+            highlight_tint: Vec3::from(grade.highlight_tint).extend(0.).into(),
             vp: (c.proj * view).to_cols_array(),
             inv_vp: (view.inverse() * c.inv_proj).to_cols_array(),
             shadow0: cascades.matrices[0].to_cols_array(),
@@ -1129,7 +1225,7 @@ impl Uniform {
             zenith: s.zenith.extend(pano_mode).into(),
             weather: [
                 w.mode as u32 as f32,
-                w.density + density,
+                w.density,
                 w.wetness,
                 f.terrain.map_or(w.wetness, |t| t.wetness.max(w.wetness)),
             ],
@@ -1169,7 +1265,7 @@ impl Uniform {
                 s.ridge_strength.clamp(0., 1.),
                 s.panorama_horizon_crop.clamp(0., 1.),
                 s.ambient_scale.clamp(0., 2.),
-                0.,
+                s.wind.speed,
             ],
             backdrop_tint_exp: [
                 s.backdrop_tint.x.max(0.),
@@ -1294,4 +1390,73 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
         let z = |e: &EffectRaw| c.view.transform_point3(Vec3::from_slice(&e[0])).z;
         z(a).total_cmp(&z(b))
     });
+}
+
+#[cfg(test)]
+mod uniform_tests {
+    use super::*;
+    use g::naga::{
+        front::wgsl,
+        proc::{Alignment, Layouter},
+    };
+
+    #[test]
+    fn sampled_images_fit_webgpu_stage_budget() {
+        use g::naga::{
+            valid::{Capabilities, ValidationFlags, Validator},
+            TypeInner,
+        };
+        for source in [
+            WORLD,
+            FX,
+            TERRAIN_LAYERED,
+            DECAL,
+            VOLUMETRIC,
+            DEPTH_DOWNSAMPLE_1X,
+            DEPTH_DOWNSAMPLE_MSAA,
+            GTAO,
+            SSR,
+            POST,
+            IBL,
+            UI,
+            FLAT,
+        ] {
+            let module = wgsl::parse_str(source).unwrap();
+            let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+                .validate(&module)
+                .unwrap();
+            for (idx, ep) in module.entry_points.iter().enumerate() {
+                let usage = info.get_entry_point(idx);
+                let count = module
+                    .global_variables
+                    .iter()
+                    .filter(|(id, v)| {
+                        !usage[*id].is_empty()
+                            && matches!(module.types[v.ty].inner, TypeInner::Image { .. })
+                    })
+                    .count();
+                assert!(count <= 16, "{} uses {count} sampled textures", ep.name);
+            }
+        }
+    }
+
+    #[test]
+    fn rust_uniforms_match_shader_layout() {
+        let module = wgsl::parse_str(WORLD).unwrap();
+        let mut layouts = Layouter::default();
+        layouts.update(module.to_ctx()).unwrap();
+        for (name, size, alignment) in [
+            ("Frame", size_of::<Uniform>(), align_of::<Uniform>()),
+            ("Mat", size_of::<Mat>(), align_of::<Mat>()),
+        ] {
+            let (ty, _) = module
+                .types
+                .iter()
+                .find(|(_, t)| t.name.as_deref() == Some(name))
+                .unwrap();
+            assert_eq!(layouts[ty].size as usize, size);
+            assert_eq!(layouts[ty].alignment, Alignment::SIXTEEN);
+            assert_eq!(alignment, 16);
+        }
+    }
 }

@@ -291,10 +291,7 @@ pub(crate) fn f32_to_f16(value: f32) -> u16 {
 pub(crate) fn encode_rgba16f(pixels: &[[f32; 4]]) -> Vec<u16> {
     let mut out = Vec::with_capacity(pixels.len() * 4);
     for px in pixels {
-        out.push(f32_to_f16(px[0].max(0.0)));
-        out.push(f32_to_f16(px[1].max(0.0)));
-        out.push(f32_to_f16(px[2].max(0.0)));
-        out.push(f32_to_f16(px[3].clamp(0.0, 1.0)));
+        out.extend(px.map(|v| if v.is_nan() { 0 } else { f32_to_f16(v) }));
     }
     out
 }

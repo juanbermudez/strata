@@ -70,6 +70,13 @@ impl Graph {
                 return Err("invalid camera or clipping range".into());
             }
         }
+        if let Some(g) = f.ground_field {
+            if self.textures.get(g.texture.0).is_none_or(|t| !t.is_hdr())
+                || g.size.iter().any(|s| !s.is_finite() || *s <= 0.)
+            {
+                return Err("invalid ground field texture or bounds".into());
+            }
+        }
         ranges(f.poses, f.mesh_ranges)?;
         if f.lights.len() > 32 {
             return Err("more than 32 world lights".into());
@@ -246,16 +253,13 @@ impl Graph {
     fn world(
         &self,
         d: &g::Device,
+        ground_view: &g::TextureView,
         shadow: &g::TextureView,
         spot_shadow: &g::TextureView,
         refl: &g::TextureView,
         depth: &g::TextureView,
         ao_contact: &g::TextureView,
     ) -> g::BindGroup {
-        let (detail_norm, detail_rough) = match self.detail_atlas {
-            Some((norm, rough)) => (&self.textures[norm.0].view, &self.textures[rough.0].view),
-            None => (&self.textures[1].view, &self.neutral_gray),
-        };
         bind(
             d,
             &self.layouts.world,
@@ -266,8 +270,8 @@ impl Graph {
                 g::BindingResource::Sampler(&self.clamp),
                 view(depth),
                 view(&self.lattice),
-                view(detail_norm),
-                view(detail_rough),
+                view(&self.packed_detail),
+                view(ground_view),
                 view(ao_contact),
                 view(spot_shadow),
             ],
@@ -454,6 +458,11 @@ impl Graph {
             &f.lighting,
             f.sky.panorama.map(|h| self.textures[h.0].panorama_source()),
         );
+        let sh = coeff.map(|v| Vec3::new(v[0], v[1], v[2]));
+        env.ambient_dc = sh[0] * (0.282095 / std::f32::consts::PI);
+        env.sky_horizontal =
+            (sh[0] * 0.282095 + sh[1] * 0.488603 - sh[6] * 0.315392 - sh[8] * 0.546274)
+                .max(Vec3::ZERO);
         q.write_buffer(&env.sh, 0, bytemuck::cast_slice(&coeff));
         if env.key.is_none() {
             let b = self.frame(d, &u, panorama, is_hdr);
@@ -497,6 +506,7 @@ impl Graph {
         let hdr = matches!(f.optics.mode, OpticsMode::Standard);
         let bindings = self.world(
             d,
+            &self.default_ground,
             &self.dummy_depth,
             &self.dummy_spot_depth,
             exterior,
@@ -589,6 +599,9 @@ impl Graph {
         let mut env = self.environment.lock().unwrap();
         let mut counts = Counts::default();
         let dummy = &self.textures[0].view;
+        let ground_view = f
+            .ground_field
+            .map_or(&self.default_ground, |g| &self.textures[g.texture.0].view);
         let (pano, is_hdr, ibl_pano_mode) = match f.sky.panorama {
             None => (dummy, false, 0.0),
             Some(h) => {
@@ -666,7 +679,8 @@ impl Graph {
             bloom_levels,
             has_shockwave,
         );
-        let uniform = Uniform::new(
+        self.environment(d, q, e, &mut env, f, ibl_uniform, pano, is_hdr, &mut counts);
+        let mut uniform = Uniform::new(
             f,
             c,
             scene_size,
@@ -679,6 +693,14 @@ impl Graph {
             bloom_levels,
             has_shockwave,
         );
+        uniform.media_ambient = (env.ambient_dc * uniform.landscape[2]).extend(0.).into();
+        if let Some(g) = f.ground_field {
+            let sun_horizontal = f.lighting.sun * uniform.sun_dir[1].max(0.);
+            uniform.ground_bounce = (Vec3::from(g.mean_albedo)
+                * (sun_horizontal * 0.5 + env.sky_horizontal * uniform.landscape[2]))
+                .extend(0.)
+                .into();
+        }
         let main = self.frame_binding(
             d,
             q,
@@ -698,7 +720,7 @@ impl Graph {
             self.frame_binding(d, q, 4, sky_texture, sky_equirect, bytemuck::bytes_of(&u2))
         };
         let reflection = planar_reflections.then(|| {
-            let reflected = Uniform::new(
+            let mut reflected = Uniform::new(
                 f,
                 c,
                 scene_size.map(|n| n.div_ceil(2)),
@@ -711,6 +733,8 @@ impl Graph {
                 bloom_levels,
                 false,
             );
+            reflected.media_ambient = uniform.media_ambient;
+            reflected.ground_bounce = uniform.ground_bounce;
             self.frame_binding(
                 d,
                 q,
@@ -723,10 +747,17 @@ impl Graph {
 
         let scene = self.scene(d, q, 0, f.poses, f.lights, f.scars, &fx)?;
         let ground = self.scene(d, q, 1, &[], f.lights, &[], &[])?;
-        self.environment(d, q, e, &mut env, f, ibl_uniform, pano, is_hdr, &mut counts);
 
         // Pass 1: 3-Cascade Stabilized Directional Shadow Maps (3 x 1024x1024) + Spotlight Shadow Map (512x512).
-        let shadow_bind = self.world(d, &self.dummy_depth, &self.dummy_spot_depth, dummy, dummy, &self.white_ao);
+        let shadow_bind = self.world(
+            d,
+            ground_view,
+            &self.dummy_depth,
+            &self.dummy_spot_depth,
+            dummy,
+            dummy,
+            &self.white_ao,
+        );
         let is_water = |mesh: MeshHandle| {
             self.materials[self.meshes[mesh.0].material.0].desc.surface_kind == SurfaceKind::Water
         };
@@ -751,19 +782,13 @@ impl Graph {
         });
         let directional = [&main, &shadow_c1, &shadow_c2]
             .into_iter()
-            .enumerate()
             .zip(&targets.shadow_layers)
-            .map(|((ci, camera), target)| (camera, target, "directional shadow csm", ci < 2));
+            .map(|(camera, target)| (camera, target, "directional shadow csm"));
         let spotlight = spot_frame
             .as_ref()
-            .map(|camera| (camera, &targets.spot_shadow, "spotlight shadow", false));
-        for (shadow_cam, target, label, draw_cutout) in spotlight.into_iter().chain(directional) {
-            let mut p = begin(
-                e,
-                label,
-                &[],
-                Some((target, g::LoadOp::Clear(1.))),
-            );
+            .map(|camera| (camera, &targets.spot_shadow, "spotlight shadow"));
+        for (shadow_cam, target, label) in spotlight.into_iter().chain(directional) {
+            let mut p = begin(e, label, &[], Some((target, g::LoadOp::Clear(1.))));
             p.set_pipeline(&self.p.shadow);
             self.bind_world(
                 &mut p,
@@ -773,20 +798,7 @@ impl Graph {
                     world: &shadow_bind,
                 },
             );
-            if draw_cutout {
-                self.ranges_depth_only(&mut p, &self.p.shadow_cutout, shadow_ranges(), &mut counts);
-            } else {
-                for &(mesh, first, count) in shadow_ranges() {
-                    if count == 0 {
-                        continue;
-                    }
-                    let m = &self.meshes[mesh.0];
-                    if self.materials[m.material.0].desc.alpha_cutoff > 0.0 {
-                        continue;
-                    }
-                    counts.draw(&mut p, m, first, count);
-                }
-            }
+            self.ranges_depth_only(&mut p, &self.p.shadow_cutout, shadow_ranges(), &mut counts);
             if let Some(t) = f.terrain.filter(|t| !is_water(t.mesh)) {
                 p.set_pipeline(&self.p.shadow);
                 p.set_bind_group(2, &ground, &[]);
@@ -834,13 +846,13 @@ impl Graph {
 
         let needs_soft_depth = fx.iter().any(|e| !matches!(e[3][0] as u32, 8 | 12));
         let has_decals = !f.decals.is_empty() && !f.debug_albedo;
-        let has_volumetrics = matches!(f.optics.mode, OpticsMode::Standard)
-            && !f.debug_albedo
-            && f.optics.volumetric_fog > 0.001
-            && uniform.weather[1] > 0.0005;
-        let has_wet_ground = f
-            .terrain
-            .is_some_and(|t| t.wetness.max(f.sky.weather.wetness) > 0.02);
+        let has_media =
+            !f.debug_albedo && (uniform.mist[0] > 0. || uniform.haze[..3].iter().any(|v| *v > 0.));
+        let has_volumetrics =
+            has_media && uniform.optics[0] < 1.5 && f.optics.volumetric_fog > 0.001;
+        let has_wet_ground = f.terrain.is_some_and(|t| {
+            t.wetness.max(f.sky.weather.wetness) > 0.02 || f.ground_field.is_some()
+        });
         let has_glossy_mesh = f.mesh_ranges.iter().any(|&(m, _, n)| {
             if n == 0 {
                 return false;
@@ -885,12 +897,13 @@ impl Graph {
             let pass_has_decals = !mirrored && has_decals;
             let pass_has_vol = !mirrored && has_volumetrics;
             let pass_has_ssr = !mirrored && has_ssr;
-            let need_frozen_depth = !mirrored && (pass_has_decals || pass_has_vol || needs_soft_depth);
+            let need_frozen_depth = !mirrored && (pass_has_decals || has_media || needs_soft_depth);
 
             // Stage 3: Main Depth Prepass -> Half-Res Depth+Normal + Full-Res Linear Depth -> GTAO -> Volumetric Fog Raymarch.
             let ao_view: &g::TextureView = if !mirrored {
                 let prepass_world = self.world(
                     d,
+                    ground_view,
                     &self.dummy_depth,
                     &self.dummy_spot_depth,
                     dummy,
@@ -986,6 +999,7 @@ impl Graph {
             if pass_has_vol {
                 let vol_world = self.world(
                     d,
+                    ground_view,
                     &targets.shadow_array,
                     spot_depth,
                     dummy,
@@ -995,7 +1009,10 @@ impl Graph {
                 let mut p = begin(
                     e,
                     "volumetric fog raymarch",
-                    &color(&targets.volumetric, CLEAR),
+                    &[&targets.volumetric, &targets.vol_local].map(|v| {
+                        let [attachment] = color(v, CLEAR);
+                        attachment
+                    }),
                     None,
                 );
                 p.set_pipeline(&self.p.volumetric_raymarch);
@@ -1013,6 +1030,7 @@ impl Graph {
                     self.decal_group(d, q, &env, f.decals)?,
                     self.world(
                         d,
+                        ground_view,
                         &targets.shadow_array,
                         spot_depth,
                         dummy,
@@ -1023,13 +1041,21 @@ impl Graph {
             } else {
                 None
             };
-            let vol_up_grp = pass_has_vol.then(|| {
+            let vol_up_grp = (!mirrored && has_media).then(|| {
                 post_bind(
-                    &targets.volumetric,
+                    if pass_has_vol {
+                        &targets.volumetric
+                    } else {
+                        &self.default_ratios
+                    },
                     &layer.frozen,
                     &targets.half_gbuf,
-                    dummy,
-                    dummy,
+                    if pass_has_vol {
+                        &targets.vol_local
+                    } else {
+                        &self.black_tex
+                    },
+                    ground_view,
                 )
             });
             // Only split FX into a second pass when mirrored reflection needs a post-opaque aux freeze
@@ -1037,11 +1063,27 @@ impl Graph {
             let split_fx = needs_soft_depth && (mirrored || has_shockwave);
             let fx_inline = !split_fx && !fx.is_empty();
             let fx_inline_world = (fx_inline && needs_soft_depth).then(|| {
-                self.world(d, &targets.shadow_array, spot_depth, refl, &layer.frozen, ao_view)
+                self.world(
+                    d,
+                    ground_view,
+                    &targets.shadow_array,
+                    spot_depth,
+                    refl,
+                    &layer.frozen,
+                    ao_view,
+                )
             });
 
             // Main Unified Opaque + Decals + Volumetric Upsample + FX HDR pass (Early-Z LessEqual against Depth Prepass when !mirrored).
-            let world = self.world(d, &targets.shadow_array, spot_depth, refl, dummy, ao_view);
+            let world = self.world(
+                d,
+                ground_view,
+                &targets.shadow_array,
+                spot_depth,
+                refl,
+                dummy,
+                ao_view,
+            );
             {
                 let depth_load = if mirrored {
                     g::LoadOp::Clear(1.)
@@ -1151,7 +1193,15 @@ impl Graph {
                 } else {
                     refl
                 };
-                let fx_world = self.world(d, &targets.shadow_array, spot_depth, fx_bg, &layer.frozen, ao_view);
+                let fx_world = self.world(
+                    d,
+                    ground_view,
+                    &targets.shadow_array,
+                    spot_depth,
+                    fx_bg,
+                    &layer.frozen,
+                    ao_view,
+                );
                 let mut p = begin(
                     e,
                     "transmissive and emissive volumes",
@@ -1244,7 +1294,15 @@ impl Graph {
             );
             let local = self.scene(d, q, 2, cabin.poses, cabin.lights, &[], &[])?;
             if matches!(f.optics.mode, OpticsMode::Standard) {
-                let world = self.world(d, &self.dummy_depth, &self.dummy_spot_depth, dummy, dummy, &self.white_ao);
+                let world = self.world(
+                    d,
+                    ground_view,
+                    &self.dummy_depth,
+                    &self.dummy_spot_depth,
+                    dummy,
+                    dummy,
+                    &self.white_ao,
+                );
                 let mut p = begin(
                     e,
                     "near field radiance",

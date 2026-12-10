@@ -14,7 +14,7 @@ fn half_dir(n: vec3f, j: u32, r: f32, count: u32) -> vec3f {
 
 fn ibl_sample(d: vec3f) -> vec3f {
     // Preserve true 10:1-50:1 outdoor HDR sun contrast while preventing single-pixel fireflies.
-    return min(max(sky_color(d, false).rgb, vec3f(0.0)), vec3f(64.0));
+    return min(max(sky_color(d, false, 0.).rgb, vec3f(0.0)), vec3f(64.0));
 }
 
 @fragment fn prefilter(i: Screen) -> @location(0) vec4f {

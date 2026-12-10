@@ -20,6 +20,7 @@ pub enum TonemapMode {
 
 #[derive(Clone, Copy, Debug)]
 pub struct OpticsParams {
+    pub grade: crate::GradeParams,
     pub mode: OpticsMode,
     pub exposure: f32,
     pub auto_gain: f32,
@@ -44,6 +45,7 @@ impl Default for OpticsParams {
     fn default() -> Self {
         Self {
             mode: OpticsMode::Standard,
+            grade: Default::default(),
             exposure: 1.,
             auto_gain: 1.,
             nuc_wipe: 0.,

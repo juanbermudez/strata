@@ -6,37 +6,45 @@
 @group(3) @binding(4) var extra_tex: texture_2d<f32>;
 @group(3) @binding(5) var extra_tex2: texture_2d<f32>;
 
-// Volumetric bilateral upsample: src_tex = half-res volumetric (rgb=inscatter, a=transmittance),
-// aux_full = frozen full-res aux (.g = linear depth), half_gbuf = half-res (r = linear depth).
-// Blended with src=One, dst=SrcAlpha -> out = inscatter + existing_hdr * transmittance.
 @fragment fn volumetric_upsample(i: Screen) -> @location(0) vec4f {
-    let uv = i.uv;
-    let full_z = textureSampleLevel(aux_full, lin_sampler, uv, 0.0).g;
-    let half_dim = max(vec2f(textureDimensions(src_tex)), vec2f(1.0));
-    let inv_half = 1.0 / half_dim;
-    let z_sigma = max(full_z * 0.14, 0.25);
-
-    // 5-tap depth-aware bilateral cross filter dissolves half-res IGN raymarch jitter cleanly.
-    let offsets = array<vec2f, 5>(
-        vec2f(0.0, 0.0),
-        vec2f(-1.25, -0.75),
-        vec2f( 1.25, -0.75),
-        vec2f(-1.25,  0.75),
-        vec2f( 1.25,  0.75),
-    );
-    let spatial = array<f32, 5>(0.36, 0.16, 0.16, 0.16, 0.16);
-
-    var acc = vec4f(0.0);
-    var w_sum = 0.0;
-    for (var j = 0u; j < 5u; j++) {
-        let s_uv = clamp(uv + offsets[j] * inv_half, vec2f(0.001), vec2f(0.999));
-        let s_z = textureSampleLevel(half_gbuf, lin_sampler, s_uv, 0.0).r;
-        let dz = abs(s_z - full_z) / z_sigma;
-        let w = spatial[j] * (exp(-dz * dz) + 0.002);
-        acc += textureSampleLevel(src_tex, lin_sampler, s_uv, 0.0) * w;
-        w_sum += w;
+    let z = textureLoad(aux_full, vec2i(i.pos.xy), 0).g;
+    if z >= f.viewport.w * 0.999 || f.optics.x >= 1.5 { discard; }
+    let dir = ray(i.uv);
+    let dist = z / max(-(f.view * vec4f(dir, 0.)).z, 0.0001);
+    let world = f.eye.xyz + dir * dist;
+    var height = f.horizon.w;
+    if f.ground_field.z > 0. && f.mist.x > 0. {
+        height = textureSampleLevel(extra_tex2, lin_sampler, ground_uv(world), 0.).r;
     }
-    return acc / max(w_sum, 0.0001);
+    let tr = media_transmittance(world, dist, height);
+    var ratios: vec2f;
+    var local: vec3f;
+    if f.stage3.w > 0.001 {
+        let dim = vec2i(textureDimensions(half_gbuf));
+        let pixel = i.uv * vec2f(dim) - 0.5;
+        let base = vec2i(floor(pixel));
+        let uv = fract(pixel);
+        ratios = vec2f(0.);
+        local = vec3f(0.);
+        var total = 0.;
+        for (var j = 0; j < 4; j++) {
+            let off = vec2i(j & 1, j >> 1);
+            let xy = clamp(base+off, vec2i(0), dim-1);
+            let dz = abs(textureLoad(half_gbuf, xy, 0).r - z) / max(z * 0.06, 0.12);
+            let bilinear = mix(1.-uv, uv, vec2f(off));
+            let w = bilinear.x * bilinear.y / (1.+dz*dz*16.);
+            ratios += w * textureLoad(src_tex, xy, 0).rg;
+            local += w * textureLoad(extra_tex, xy, 0).rgb;
+            total += w;
+        }
+        ratios /= max(total, 1e-12);
+        local /= max(total, 1e-12);
+    } else {
+        ratios = textureLoad(src_tex, vec2i(0), 0).rg;
+        local = textureLoad(extra_tex, vec2i(0), 0).rgb;
+    }
+    let sun = f.sun.rgb * media_phase(dot(dir, f.sun_dir.xyz)) * ratios.x;
+    return vec4f((1.-tr) * f.haze.a * (sun + f.media_ambient.rgb * ratios.y) + local, 0.);
 }
 
 // Half-Res Fast 12-step linear + 3-step binary Screen-Space Reflections (SSR) for wet puddles & glossy surfaces.

@@ -6,7 +6,10 @@ struct TerrainMat {
     // xy: splat world origin XZ, zw: splat world inv_size XZ
     splat_bounds: vec4f,
     // rgb: base material tint, a: heat baseline
-    tint: vec4f
+    tint: vec4f,
+    macro_params: vec4f,
+    macro_low: vec4f,
+    macro_high: vec4f,
 }
 
 @group(1) @binding(0) var<uniform> terrain_u: TerrainMat;
@@ -18,15 +21,11 @@ struct TerrainMat {
 @group(1) @binding(6) var surf_sampler: sampler;
 
 fn height_blend_weights(h0: f32, h1: f32, h2: f32, w: vec3f, depth: f32) -> vec3f {
-    let s0 = h0 + w.x;
-    let s1 = h1 + w.y;
-    let s2 = h2 + w.z;
-    let max_h = max(s0, max(s1, s2));
-    let b0 = max(s0 - (max_h - depth), 0.0);
-    let b1 = max(s1 - (max_h - depth), 0.0);
-    let b2 = max(s2 - (max_h - depth), 0.0);
-    let total = max(b0 + b1 + b2, 0.0001);
-    return vec3f(b0, b1, b2) / total;
+    let eligible = w > vec3f(0.001);
+    let score = select(vec3f(-1e6), vec3f(h0,h1,h2) + w, eligible);
+    let peak = max(score.x, max(score.y, score.z));
+    let blend = select(vec3f(0.), max(score - peak + depth, vec3f(0.)), eligible);
+    return blend / max(dot(blend, vec3f(1.)), 1e-6);
 }
 
 fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
@@ -79,6 +78,12 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
         w = vec3f(road, mud, rubble) / sum;
     }
 
+    if terrain_u.macro_params.w > 0. {
+        let p = i.world * 0.49;
+        let breakup = vec3f(lattice_noise(p), lattice_noise(p+12.), lattice_noise(p+24.));
+        w *= max(vec3f(0.01), 1. + (breakup*2.-1.) * terrain_u.macro_params.w);
+        w /= max(dot(w, vec3f(1.)), 1e-6);
+    }
     let depth = max(terrain_u.params.z, 0.02);
     let pom_strength = select(terrain_u.params.x, f.extra.z, f.extra.z >= 0.0);
     let puddle_level = select(terrain_u.params.y, f.extra.w, f.extra.w >= 0.0);
@@ -138,6 +143,13 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
     let a2 = textureSampleGrad(layer_albedo, surf_sampler, uv2, 2, ddx2, ddy2).rgb;
     var base = (a0 * bw.x + a1 * bw.y + a2 * bw.z) * terrain_u.tint.rgb;
 
+    let ratio = terrain_u.macro_params.x;
+    if ratio > 0.001 && cam_dist > terrain_u.macro_params.y {
+        let far_color = bw.x * textureSampleGrad(layer_albedo, surf_sampler, uv0*ratio, 0, ddx0*ratio, ddy0*ratio).rgb
+            + bw.y * textureSampleGrad(layer_albedo, surf_sampler, uv1*ratio, 1, ddx1*ratio, ddy1*ratio).rgb
+            + bw.z * textureSampleGrad(layer_albedo, surf_sampler, uv2*ratio, 2, ddx2*ratio, ddy2*ratio).rgb;
+        base = mix(base, far_color * terrain_u.tint.rgb, smoothstep(terrain_u.macro_params.y, max(terrain_u.macro_params.z, terrain_u.macro_params.y+0.01), cam_dist));
+    }
     let n0 = textureSampleGrad(layer_normal, surf_sampler, uv0, 0, ddx0, ddy0).xyz * 2.0 - 1.0;
     let n1 = textureSampleGrad(layer_normal, surf_sampler, uv1, 1, ddx1, ddy1).xyz * 2.0 - 1.0;
     let n2 = textureSampleGrad(layer_normal, surf_sampler, uv2, 2, ddx2, ddy2).xyz * 2.0 - 1.0;
@@ -153,17 +165,17 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
     var rough = clamp(arm.g, 0.045, 1.0);
     var metal = clamp(arm.b, 0.0, 1.0);
 
-    // Subtle macro variation so large terrain planes never look repetitive.
-    let macro_var = 0.88 + 0.24 * lattice_fbm(vec3f(i.world.x * 0.08, 0.0, i.world.z * 0.08));
-    base *= macro_var * mix(0.65, 1.0, i.ao);
-
-    // Wet Puddle Cavity Pooling: water gathers smoothly inside lowest height-map depressions.
-    let effective_wet = clamp(f.weather.w, 0.0, 1.0);
+    if terrain_u.macro_low.a > 0. {
+        let tint = mix(terrain_u.macro_low.rgb, terrain_u.macro_high.rgb, lattice_fbm(i.world * 0.047));
+        base *= mix(vec3f(1.), tint, terrain_u.macro_low.a);
+    }
+    let g = ground_at(i.world);
+    let effective_wet = max(clamp(f.weather.w, 0., 1.), g.cover * 0.85);
     let puddle_noise = lattice_fbm(vec3f(i.world.x * 0.09, 0.25, i.world.z * 0.09));
     let puddle_thresh = puddle_level * effective_wet * (0.50 + 0.85 * puddle_noise) + (1.0 - i.ao) * 0.22 * effective_wet;
-    let dampness = clamp(smoothstep(puddle_thresh + 0.20, puddle_thresh - 0.05, blended_h) * effective_wet, 0.0, 1.0);
+    let dampness = clamp((1.-smoothstep(puddle_thresh - 0.05, puddle_thresh + 0.20, blended_h)) * effective_wet, 0.0, 1.0);
     let flat_slope = smoothstep(0.78, 0.95, ns.y);
-    let puddle_mask = smoothstep(puddle_thresh + 0.075, puddle_thresh - 0.065, blended_h)
+    let puddle_mask = (1.-smoothstep(puddle_thresh - 0.065, puddle_thresh + 0.075, blended_h))
         * smoothstep(0.08, 0.30, effective_wet)
         * flat_slope;
 
@@ -182,6 +194,7 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
         return output(albedo_calibration_color(base, metal), 0.0, z, 1.0);
     }
 
+    rough = specular_aa(n, rough);
     let nv = max(dot(n, v), 0.001);
     let l = f.sun_dir.xyz;
     let nl_sun = max(dot(n, l), 0.0);
@@ -197,7 +210,7 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
     let spec = textureSampleLevel(env, clamp_sampler, reflect(-v, n), rough * 5.0).rgb;
     let brdf = textureSampleLevel(lut, clamp_sampler, vec2f(nv, rough), 0.0).rg;
     let indirect_ao = vec3f(ao) * gtao_multibounce(ss_ao_contact.x, base);
-    color += f.landscape.z * indirect_ao * (base * (1.0 - metal) * irradiance(n) / 3.14159 + spec * (mix(vec3f(0.04), base, metal) * brdf.x + brdf.y));
+    color += indirect_ao * (base * (1.0 - metal) * ambient_irradiance(n, g) / 3.14159 + f.landscape.z * mix(g.sky_vis, 1., 0.22) * spec * (mix(vec3f(0.04), base, metal) * brdf.x + brdf.y));
 
     var ssr_weight = 0.0;
     if puddle_mask > 0.001 {
@@ -208,14 +221,13 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
             let ripple = vec2f(r1, r2) * 0.002 * puddle_mask;
             color = mix(color, textureSampleLevel(planar, clamp_sampler, i.pos.xy / f.viewport.xy + ripple + n.xz * 0.025, 0.0).rgb * refl_occ, refl_w);
         } else {
-            let puddle_refl = puddle_ibl_reflection(i.world, n, v, 0.06, puddle_mask) * refl_occ;
+            let puddle_refl = puddle_ibl_reflection(i.world, n, v, 0.06, puddle_mask) * mix(g.sky_vis, 1., 0.22) * refl_occ;
             color = mix(color, puddle_refl, refl_w);
             ssr_weight = refl_w;
         }
     }
 
-    color *= mix(0.72, 1.0, ao);
-    color = apply_atmosphere_fog(i.world, color, z);
+    color = surface_media(i.world, color, g.height);
     let dryness = (1.0 - dampness) * (0.72 + 0.36 * blended_h);
     let base_heat = max(terrain_u.tint.a, 0.115);
     let dry_heat = base_heat * thermal_emissivity(n, v, rough, metal, ao) * (0.76 + 0.52 * dryness);

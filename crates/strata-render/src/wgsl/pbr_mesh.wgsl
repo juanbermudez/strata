@@ -1,9 +1,44 @@
+fn wind_offset(v: Vertex, origin: vec3f) -> vec3f {
+    if all(mat.natural.zw == vec2f(0.)) || f.landscape.w == 0. { return vec3f(0.); }
+    let phase = dot(origin.xz, vec2f(0.17, 0.11)) + v.surface.w * 6.28318;
+    let gust = 1. + f.wind.z * sin(f.wind.w * 0.37 + phase);
+    let bend = mat.natural.z * max(v.pos.y, 0.) * sin(f.wind.w + phase);
+    let flutter = mat.natural.w * v.surface.z * sin(3.7*f.wind.w + 2.3*phase + v.pos.y);
+    let offset = f.wind.xy * (bend + flutter) * gust;
+    return vec3f(offset.x, flutter * gust * 0.2, offset.y);
+}
+
+fn wind_position(v: Vertex, i: u32) -> vec3f {
+    let p = poses[i];
+    return transform(p, v.pos) + wind_offset(v, vec3f(p.r0.w, p.r1.w, p.r2.w));
+}
+
+@vertex fn mesh_wind(v: Vertex, @builtin(instance_index) i: u32) -> Vary {
+    return mesh_at(v, i, wind_position(v, i));
+}
+@vertex fn depth_alpha_vertex_wind(v: Vertex, @builtin(instance_index) i: u32) -> Vary {
+    return mesh_at(v, i, wind_position(v, i));
+}
+@vertex fn shadow_alpha_vertex_wind(v: Vertex, @builtin(instance_index) i: u32) -> ShadowAlphaVary {
+    return shadow_alpha_at(v, vec4f(wind_position(v, i), 1.));
+}
+
 fn water_surface(i: Vary) -> Output {
     let to_eye = f.eye.xyz - i.world;
     let dist = length(to_eye);
     let v = to_eye / max(dist, 0.0001);
     let z = distance_z(i.world);
-    let n = water_wave_normal(i.world.xz, f.eye.w, dist, mat.water.x, mat.water.y);
+    let g = ground_at(i.world);
+    var n = water_wave_normal(i.world.xz, f.eye.w, dist, mat.water.x, mat.water.y);
+    let flow = mat.water_flow;
+    let depth_m = clamp(i.uv.y, 0., 1.) * flow.y;
+    if flow.y > 0.001 && flow.x > 0.001 {
+        let phase = fract(f.eye.w * flow.x);
+        let tangent = normalize(i.t.xz + vec2f(1e-6, 0.));
+        let a = water_wave_normal(i.world.xz - tangent*phase, f.eye.w, dist, mat.water.x, mat.water.y);
+        let b = water_wave_normal(i.world.xz - tangent*fract(phase+0.5), f.eye.w, dist, mat.water.x, mat.water.y);
+        n = normalize(mix(a, b, abs(2.*phase-1.)));
+    }
     let fresnel = 0.0204 + 0.9796 * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 5.0);
     // An absent depth channel (constant zero UV) represents open water.
     let depth = select(1.0, clamp(i.uv.y, 0.0, 1.0), i.uv.y > 0.0 || fwidth(i.uv.y) > 0.0);
@@ -25,7 +60,7 @@ fn water_surface(i: Vary) -> Output {
     }
     let sun = f.sun_dir.xyz;
     // Skip expensive 16-tap CSM PCF beyond the far shadow cascade radius where open fjord water is unshadowed.
-    var shadow = 1.0;
+    var shadow = cloud_shadow(i.world);
     if z < f.shadow_splits.z * 0.95 {
         shadow = visibility(i.world, vec3f(0., 1., 0.), max(sun.y, 0.), z, i.pos.xy);
     }
@@ -40,8 +75,18 @@ fn water_surface(i: Vary) -> Output {
     let chop_crest = smoothstep(0.12, 0.28, length(n.xz)) * (1.0 - smoothstep(55.0, 260.0, dist)) * 0.20;
     let trough_ao = 0.58 + 0.42 * clamp(n.y, 0.0, 1.0);
     let wave_slope_shade = clamp(0.76 + 0.48 * dot(n.xz, normalize(sun.xz + vec2f(0.001))), 0.45, 1.35);
-    let illumination = (f.landscape.z * irradiance(n) / 3.14159 + f.sun.rgb * max(dot(n, sun), 0.0) * shadow) * trough_ao * wave_slope_shade;
-    let water_body = mix(body, vec3f(0.62, 0.70, 0.72), clamp(foam * 0.58 + chop_crest, 0.0, 0.68));
+    var ambient = f.landscape.z * irradiance(n);
+    if flow.y > 0.001 { ambient = ambient_irradiance(n, g); }
+    let illumination = (ambient / 3.14159 + f.sun.rgb * max(dot(n, sun), 0.0) * shadow) * trough_ao * wave_slope_shade;
+    var water_body = mix(body, vec3f(0.62, 0.70, 0.72), clamp(foam * 0.58 + chop_crest, 0.0, 0.68));
+    if flow.y > 0.001 {
+        let transmission = exp(-vec3f(0.45, 0.09, 0.06) * max(mat.water.z, 0.05) * depth_m * 2.);
+        let deep = vec3f(0.009, 0.026, 0.052) * mat.color.rgb * 2.;
+        water_body = mix(deep, mat.water_bed.rgb * flow.z, transmission);
+        let foam_noise = smoothstep(0.28, 0.72, lattice_noise(i.world * 3.2 + vec3f(f.eye.w*0.4)));
+        water_body = mix(water_body, vec3f(0.8), clamp(flow.w * (1.-smoothstep(0.02, 0.16, depth_m)) * foam_noise, 0., 1.));
+        reflection *= mix(g.sky_vis, 1., 0.25);
+    }
     var color = mix(water_body * illumination, reflection * trough_ao * 0.92, fresnel * 0.88)
               + direct_glint * max(mat.water.w, 0.0) * 1.55;
     if celestial_enabled() {
@@ -71,8 +116,7 @@ fn water_surface(i: Vary) -> Output {
     let dist_fade = clamp(1.0 - exp(-max(dist - 190.0, 0.0) * 0.0018), 0.0, 0.90) * mix(0.24, 1.0, pow(1.0 - clamp(v.y, 0.0, 1.0), 2.5));
     let edge_fade = smoothstep(560.0, 1320.0, dist);
     let horizon_fade = clamp(max(dist_fade, edge_fade), 0.0, 1.0);
-    let fogged = apply_atmosphere_fog(i.world, color, min(z, 260.0));
-    color = mix(fogged, horizon_col, horizon_fade);
+    color = surface_media(i.world, mix(color, horizon_col, horizon_fade), g.height);
     let wave_th = (n.x * 0.016 + n.z * 0.009) * (1.0 - smoothstep(45.0, 320.0, dist));
     let water_heat = mix(0.098 - 0.014 * depth + wave_th, 0.062, fresnel * 0.55);
     let heat = mix(water_heat, 0.072, horizon_fade);
@@ -81,6 +125,7 @@ fn water_surface(i: Vary) -> Output {
 
 fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
     let p = poses[i.index];
+    let g = ground_at(i.world);
     let world_tri = mat.factors.w < 0. || ground;
     let space = select(i.local, i.world, world_tri);
     let uv = i.uv;
@@ -162,7 +207,7 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
         let broad = lattice_fbm(i.world*0.33);
         wet = smoothstep(0.3, 0.66, broad)*f.weather.w;
         let cracks = smoothstep(0.015, 0.085, abs(broad-0.52));
-        base*=mix(0.36, 1.0, cracks)*(0.6+0.4*grain)*i.ao;
+        base*=mix(0.36, 1.0, cracks)*(0.6+0.4*grain);
         rough = mix(0.62, 0.10, wet);
     }
 
@@ -234,6 +279,21 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
     if !ground && mat.maps.w > 0.0 && dot(n, v) < 0.0 {
         n = -n;
     }
+    if mat.natural.y > 0.001 {
+        let seed = fract(sin(dot(vec2f(p.r0.w, p.r2.w), vec2f(12.9898, 78.233))) * 43758.55) * 2.-1.;
+        base *= 1. + seed * mat.natural.y * vec3f(0.14, 0.12, 0.09);
+    }
+    if mat.natural.x > 0.001 && g.height > -5000. {
+        let blend = 1.-smoothstep(0., mat.natural.x, i.world.y - g.height);
+        base = mix(base, f.ground_tint.rgb, blend);
+        n = normalize(mix(n, vec3f(0.,1.,0.), blend) + vec3f(1e-6,0.,0.));
+    }
+    if mat.top_cover.a > 0.001 {
+        let amount = smoothstep(0.52, 0.84, n.y) * mix(0.55, 1., g.cover) * mat.top_cover.a;
+        base = mix(base, mat.top_cover.rgb, amount);
+        rough = mix(rough, 0.90, amount);
+    }
+    rough = specular_aa(n, rough);
     let nv = max(dot(n, v), 0.001);
     let l = f.sun_dir.xyz;
     let nl_sun = max(dot(n, l), 0.0);
@@ -246,22 +306,20 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
     let sun_vis = csm_vis * ss_ao_contact.y;
     var color = direct(n, v, l, base, metal, rough) * f.sun.rgb * sun_vis;
 
-    // Foliage / Thin-Surface Subsurface Scattering (Wrap Diffuse + View-Dependent Backlit Transmission).
+    var ambient = ambient_irradiance(n, g);
     if sss > 0.001 {
-        let wrap = 0.45 * sss;
-        let nl_raw = dot(n, l);
-        let wrap_nl = clamp((nl_raw + wrap) / ((1.0 + wrap) * (1.0 + wrap)), 0.0, 1.0);
-        let wrap_diffuse = (1.0 - metal) * base / 3.14159 * max(wrap_nl - max(nl_raw, 0.0), 0.0) * sss * 0.65;
-        let back_dir = normalize(l + n * 0.35);
-        let back_trans = (pow(clamp(dot(-l, v), 0.0, 1.0), 3.0) * 0.75 + pow(clamp(dot(-back_dir, v), 0.0, 1.0), 3.0) * 0.25) * sss * base;
-        color += (wrap_diffuse + back_trans) * f.sun.rgb * mix(0.28, 1.0, sun_vis);
+        let thin = sss * mix(0.35, 1., clamp(i.ao, 0., 1.));
+        let lt_dir = normalize(l + n * 0.35);
+        let lt = pow(clamp(dot(v, -lt_dir), 0., 1.), 4.) * 1.6 + 0.14;
+        color += base * vec3f(1.85, 1.70, 0.58) * f.sun.rgb * sun_vis * lt * thin / 3.14159;
+        ambient = 0.5 * (ambient + ambient_irradiance(-n, g) * clamp(thin, 0., 1.));
     }
 
     color += local_lighting(i.world, n, v, base, metal, rough, i.pos.xy);
     let spec = textureSampleLevel(env, clamp_sampler, reflect(-v, n), rough*5.).rgb;
     let brdf = textureSampleLevel(lut, clamp_sampler, vec2f(nv, rough), 0.0).rg;
     let indirect_ao = vec3f(ao) * gtao_multibounce(ss_ao_contact.x, base);
-    color += f.landscape.z * indirect_ao * (base*(1.-metal)*irradiance(n)/3.14159 + spec*(mix(vec3f(0.04), base, metal)*brdf.x+brdf.y));
+    color += indirect_ao * (base*(1.-metal)*ambient/3.14159 + f.landscape.z * mix(g.sky_vis, 1., 0.22)*spec*(mix(vec3f(0.04), base, metal)*brdf.x+brdf.y));
     var ssr_weight = 0.0;
     if ground {
         let refl_weight = wet*(0.14+0.78*pow(1.-nv, 3.));
@@ -270,7 +328,7 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
             color = mix(color, textureSampleLevel(planar, clamp_sampler, i.pos.xy/f.viewport.xy+ripple+n.xz*0.025, 0.0).rgb, refl_weight);
         } else {
             let puddle_refl = puddle_ibl_reflection(i.world, n, v, rough, wet);
-            color = mix(color, puddle_refl, refl_weight * 0.85);
+            color = mix(color, puddle_refl * mix(g.sky_vis, 1., 0.22), refl_weight * 0.85);
             ssr_weight = clamp(refl_weight * 0.85, 0.0, 0.92);
         }
     } else if f.misc.x == 0.0 && rough < 0.28 {
@@ -285,7 +343,6 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
     let accent_tint = select(base, mat.emission.rgb, any(mat.emission.rgb>vec3f(0)));
     let inst_emit = accent_tint * emission_map * max(p.m1.w, 0.) * i.accent;
     color += inst_emit;
-    color *= mix(0.72, 1., clamp(ao, 0., 1.));
     let slag_col = mix(vec3f(8.2, 1.05, 0.08), vec3f(14.5, 5.2, 0.85), clamp(scar_glow, 0.0, 1.0));
     color += slag_col * scar_glow;
     let ambient_base = select(mat.factors.z, max(mat.factors.z, 0.115), mat.factors.z > 0.04);
@@ -294,7 +351,7 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
     let emit_heat = clamp(emit_luma * 0.18, 0.0, 0.42);
     let surf_heat = max(ambient_base, p.m0.z) * thermal_emissivity(n, v, rough, metal, ao) * panel_mod;
     let heat = clamp(max(scar_heat, surf_heat + emit_heat), 0.0, 1.0);
-    color = apply_atmosphere_fog(i.world, color, z);
+    color = surface_media(i.world, color, g.height);
     return output_ssr(color, heat, z, ssr_weight, 1.);
 }
 

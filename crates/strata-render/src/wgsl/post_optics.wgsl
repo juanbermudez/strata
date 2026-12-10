@@ -193,20 +193,44 @@ fn edge_luma(uv: vec2f) -> f32 {
     return sqrt(max(luma(sample_src(uv)), 0.));
 }
 
+fn perceptual(c: vec3f) -> vec3f {
+    return c / (1. + luma(c));
+}
+
+fn cas(center: vec3f, n: vec3f, s: vec3f, w: vec3f, e: vec3f) -> vec3f {
+    if f.optics.x >= 0.5 || f.grade.z <= 0.001 { return center; }
+    let m = perceptual(center);
+    let a = perceptual(n);
+    let b = perceptual(s);
+    let c = perceptual(w);
+    let d = perceptual(e);
+    let low = min(luma(m), min(min(luma(a), luma(b)), min(luma(c), luma(d))));
+    let high = max(luma(m), max(max(luma(a), luma(b)), max(luma(c), luma(d))));
+    let gain = -sqrt(clamp(min(low, 1.-high) / max(high, 1e-5), 0., 1.))
+        * clamp(f.grade.z, 0., 1.) / 5.;
+    let sharp = max((m + gain * (a+b+c+d)) / (1.+4.*gain), vec3f(0.));
+    return sharp / max(1.-min(luma(sharp), high), 1e-5);
+}
+
 fn filtered(uv: vec2f) -> vec3f {
     let px = 1./vec2f(textureDimensions(source));
     let dx = vec2f(px.x, 0);
     let dy = vec2f(0, px.y);
-    let m = edge_luma(uv);
-    let n = edge_luma(uv-dy);
-    let s = edge_luma(uv+dy);
-    let w = edge_luma(uv-dx);
-    let e = edge_luma(uv+dx);
+    let m_rgb = sample_src(uv);
+    let m = sqrt(max(luma(m_rgb), 0.));
+    let n_rgb = sample_src(uv-dy);
+    let n = sqrt(max(luma(n_rgb), 0.));
+    let s_rgb = sample_src(uv+dy);
+    let s = sqrt(max(luma(s_rgb), 0.));
+    let w_rgb = sample_src(uv-dx);
+    let w = sqrt(max(luma(w_rgb), 0.));
+    let e_rgb = sample_src(uv+dx);
+    let e = sqrt(max(luma(e_rgb), 0.));
     let hi = max(m, max(max(n, s), max(w, e)));
     let lo = min(m, min(min(n, s), min(w, e)));
     let contrast = hi-lo;
     if contrast<max(0.0312, hi*0.125) {
-        return sample_src(uv);
+        return cas(m_rgb, n_rgb, s_rgb, w_rgb, e_rgb);
     }
     let nw = edge_luma(uv-dx-dy);
     let ne = edge_luma(uv+dx-dy);
@@ -246,7 +270,7 @@ fn filtered(uv: vec2f) -> vec3f {
     let edge = select(0., 0.5-min(left, right)/(left+right), (residual<0.)!=(m-average<0.));
     let local = (2.*(n+s+w+e)+nw+ne+sw+se)/12.;
     let fraction = smoothstep(0., 1., abs(local-m)/contrast);
-    return sample_src(uv+normal*max(edge, 0.75*fraction*fraction));
+    return cas(sample_src(uv+normal*max(edge, 0.75*fraction*fraction)), n_rgb, s_rgb, w_rgb, e_rgb);
 }
 
 // Combines progressive Dual-Kawase upsampled bloom (`source`) with subtle anamorphic
@@ -290,6 +314,12 @@ fn filtered(uv: vec2f) -> vec3f {
     c = (c + textureSampleLevel(filtered_glare, linear, uv, 0.0).rgb) * f.optics.y * adapted_exp;
 
     if f.optics.x < 0.5 {
+        if f.grade.w > 0.5 {
+            let y = max(luma(c), 1e-6);
+            let pivot = 0.18 * pow(y / 0.18, max(f.grade.x, 0.01));
+            c = max(mix(vec3f(y), c, f.grade.y), vec3f(0.)) * (pivot / y);
+            c *= mix(f.shadow_tint.rgb, f.highlight_tint.rgb, smoothstep(-2., 2., log2(y/0.18)));
+        }
         return vec4f(tonemap_filmic(c) * vignette, 1.0);
     }
 

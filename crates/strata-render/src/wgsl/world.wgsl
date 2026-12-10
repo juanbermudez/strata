@@ -7,6 +7,10 @@ struct Mat {
     // x: detail_scale, y: detail_strength, z: subsurface, w: detail_slot (0..3)
     detail: vec4f,
     water: vec4f,
+    natural: vec4f,
+    top_cover: vec4f,
+    water_flow: vec4f,
+    water_bed: vec4f,
 }
 
 @group(1) @binding(0) var<uniform> mat: Mat;

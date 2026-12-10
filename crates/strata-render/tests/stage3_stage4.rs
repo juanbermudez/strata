@@ -1394,3 +1394,175 @@ fn grazing_spotlight_illuminates_flat_floor_without_shadow_acne() {
         "grazing spotlight must illuminate flat floor cleanly and cast pillar shadow (dark={dark:.2}, lit={lit:.2}, shadowed={shadowed:.2})"
     );
 }
+
+#[test]
+fn spatial_media_natural_surfaces_and_hdr_grade() {
+    let mut gpu = WgpuRenderer::open().unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(gpu.adapter.backend, wgpu::Backend::Metal);
+    gpu.validated(|gpu| {
+        let field = gpu.register_float_texture(2, 1, &[-2., 0.18, 0.95, 1., -0.1, 1., 0.05, 1.])?;
+        let natural = gpu.register_material(MaterialDesc {
+            ground_blend_height: 1.,
+            top_cover: [0.45, 0.42, 0.3, 0.6],
+            instance_variation: 0.8,
+            wind_response: [0.25, 0.1],
+            subsurface: 0.7,
+            alpha_cutoff: 0.4,
+            ..Default::default()
+        })?;
+        let water = gpu.register_material(MaterialDesc {
+            surface_kind: SurfaceKind::Water,
+            water_flow: [0.7, 3., 0.8, 0.5],
+            water_bed: [0.18, 0.14, 0.09],
+            ..Default::default()
+        })?;
+        let mut shape = MeshBuilder::default();
+        shape.add_icosphere(1., 2);
+        for v in &mut shape.vertices {
+            v.surface[2] = 175;
+            v.surface[3] = 40;
+        }
+        let prop = gpu.register_mesh(shape, natural)?;
+        let plane =
+            TerrainMeshBuilder::build([2, 2], Vec2::splat(-12.), Vec2::splat(24.), &[0.; 4], &[])?;
+        let floor = gpu.register_mesh(plane.clone(), natural)?;
+        gpu.set_terrain_layers_with_macro(
+            floor,
+            Some(TerrainLayersDesc::default()),
+            TerrainMacroParams {
+                macro_uv_ratio: 0.19,
+                macro_distance: [3., 10.],
+                macro_variation: 0.8,
+                macro_tints: [[0.75, 0.7, 0.8], [1.1, 1., 0.9]],
+                weight_breakup: 0.5,
+            },
+        )?;
+        let pool = gpu.register_mesh(plane, water)?;
+        let terrain = TerrainRenderData {
+            dirty: None,
+            mesh: floor,
+            wetness: 0.1,
+        };
+        let poses = [
+            pose(Mat4::from_translation(Vec3::Y)),
+            pose(Mat4::from_scale_rotation_translation(
+                Vec3::splat(0.15),
+                glam::Quat::IDENTITY,
+                Vec3::new(2., 0.1, 1.),
+            )),
+        ];
+        let ranges = [(prop, 0, 1), (pool, 1, 1)];
+        let mut frame = FramePacket::scene(CameraDesc::perspective(
+            Vec3::new(0., 2.4, 7.),
+            Vec3::Y,
+            0.8,
+            16. / 9.,
+            0.1,
+            180.,
+        ));
+        frame.poses = &poses;
+        frame.mesh_ranges = &ranges;
+        frame.terrain = Some(&terrain);
+        frame.ground_field = Some(GroundFieldDesc {
+            texture: field,
+            origin: [-8.; 2],
+            size: [16.; 2],
+            mean_albedo: [0.18, 0.14, 0.1],
+            occluder_height: 5.,
+            occluder_scatter: [0.05, 0.12, 0.04],
+            eye_ground_height: -1.,
+        });
+        frame.sky.media = Some(AtmosphereMedia {
+            haze_extinction: [0.008, 0.012, 0.015],
+            mist_extinction: 0.06,
+            mist_falloff_height: 4.,
+            mist_start_distance: 1.,
+            mist_ramp_distance: 4.,
+            mist_patchiness: 0.35,
+            ..Default::default()
+        });
+        frame.sky.cloud_shadow = CloudShadowParams {
+            strength: 0.6,
+            ..Default::default()
+        };
+        frame.sky.wind = WindParams {
+            direction: [1., 0.2],
+            speed: 3.,
+            gust: 0.4,
+        };
+        let grade = GradeParams {
+            contrast: 1.18,
+            saturation: 0.6,
+            sharpen: 0.6,
+            shadow_tint: [0.85, 0.93, 1.1],
+            highlight_tint: [1.1, 1., 0.85],
+        };
+        let render = |f: &FramePacket| gpu.render_offscreen_rgba(f, 192, 108);
+        let cold = render(&frame)?;
+        let cold_draws = gpu.telemetry().draw_calls;
+        render(&frame)?;
+        let warm_draws = gpu.telemetry().draw_calls;
+        assert!(cold_draws > warm_draws);
+        frame.sky.time = 2.7;
+        frame.sky.cloud_shadow.coverage = 0.68;
+        frame.sky.wind.speed = 4.;
+        let moved = render(&frame)?;
+        assert_eq!(gpu.telemetry().draw_calls, warm_draws);
+        assert!(diff_pixels(&cold, &moved, 2) > 100);
+        for mode in [
+            OpticsMode::Standard,
+            OpticsMode::NightVision,
+            OpticsMode::ThermalWhiteHot,
+            OpticsMode::ThermalIronbow,
+        ] {
+            frame.optics.mode = mode;
+            frame.optics.grade = GradeParams::default();
+            let before = render(&frame)?;
+            frame.optics.grade = grade;
+            let after = render(&frame)?;
+            if mode == OpticsMode::Standard {
+                assert!(diff_pixels(&before, &after, 2) > 500);
+            } else {
+                assert_eq!(before, after);
+            }
+        }
+        if std::env::var_os("STRATA_TIME_ENVIRONMENT").is_some() {
+            frame.optics.mode = OpticsMode::Standard;
+            for (w, h, native) in [(1920, 1080, false), (3456, 2234, false), (3456, 2234, true)] {
+                if native {
+                    gpu.set_render_scale_config(RenderScaleConfig {
+                        max_internal_width: 0,
+                        max_internal_height: 0,
+                        ..Default::default()
+                    });
+                }
+                let target = gpu.create_frame_target(w, h)?;
+                for i in 0..16 {
+                    frame.sky.time = i as f32 / 90.;
+                    gpu.wait_frame(gpu.submit_frame(&frame, &target)?);
+                }
+                let start = Instant::now();
+                let mut pending = std::collections::VecDeque::new();
+                for i in 0..120 {
+                    frame.sky.time = (16 + i) as f32 / 90.;
+                    pending.push_back(gpu.submit_frame(&frame, &target)?);
+                    if pending.len() == 3 {
+                        gpu.wait_frame(pending.pop_front().unwrap());
+                    }
+                }
+                gpu.wait_frame(pending.pop_back().unwrap());
+                let secs = start.elapsed().as_secs_f64();
+                println!(
+                    "{} {w}x{h} scene {:?} 120 completed frames in {:.4} s, {:.2} FPS",
+                    gpu.adapter.name,
+                    gpu.telemetry().scene_size,
+                    secs,
+                    120. / secs
+                );
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
