@@ -301,7 +301,7 @@ impl Asset {
                 }
                 style.push_str("display:none!important;");
             } else if visible == Some(true) {
-                style.push_str("display:inline!important;visibility:visible!important;");
+                style.push_str("display:inline!important;visibility:visible!important;opacity:1!important;");
             }
             if let Some(color) = color {
                 match element.paint {
@@ -447,4 +447,37 @@ fn tag_end(source: &str, start: usize) -> usize {
         }
     }
     unreachable!("validated XML element has no opening tag")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SchematicState, SvgSchematicEngine};
+
+    #[test]
+    fn set_layer_visible_true_reveals_opacity_zero_callout_and_false_hides_it() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+            <style>.badge { opacity: 0; }</style>
+            <g id="callout" class="badge"><rect x="4" y="4" width="24" height="24" fill="#ff3322"/></g>
+        </svg>"##;
+        let mut engine = SvgSchematicEngine::default();
+        engine.insert("test", svg).unwrap();
+
+        let hidden = engine
+            .rasterize("test", &SchematicState::default(), 32, 32)
+            .unwrap();
+        assert_eq!(hidden.pixel(16, 16).unwrap().alpha(), 0);
+
+        let mut shown_state = SchematicState::default();
+        shown_state.set_layer_visible("callout", true);
+        let shown = engine.rasterize("test", &shown_state, 32, 32).unwrap();
+        assert!(
+            shown.pixel(16, 16).unwrap().red() > 200 && shown.pixel(16, 16).unwrap().alpha() > 200,
+            "expected opacity:0 callout to become visible"
+        );
+
+        let mut off_state = SchematicState::default();
+        off_state.set_layer_visible("callout", false);
+        let off = engine.rasterize("test", &off_state, 32, 32).unwrap();
+        assert_eq!(off.pixel(16, 16).unwrap().alpha(), 0);
+    }
 }

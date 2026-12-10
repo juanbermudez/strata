@@ -69,10 +69,11 @@ struct HitRegion {
     enabled: bool,
 }
 
-/// Draw and hit-test in physical pixels. Scale coordinates before drawing
-/// when the caller uses logical units.
+/// Draw and hit-test in logical coordinates, rasterizing at `pixel_scale`
+/// physical pixels per logical unit (default `1.0`).
 pub struct VectorCanvas {
     pixmap: Pixmap,
+    pixel_scale: f32,
     hit_regions: Vec<HitRegion>,
     pressed: Option<u32>,
 }
@@ -89,11 +90,48 @@ impl SingleUiSurface for VectorCanvas {
 
 impl VectorCanvas {
     pub fn new(width_px: u32, height_px: u32) -> Result<Self, String> {
+        Self::new_scaled(width_px, height_px, 1.0)
+    }
+
+    /// Create a high-DPI canvas whose drawing and hit-testing API operates in
+    /// `(logical_width, logical_height)` while backing pixels are rasterized at
+    /// `pixel_scale` physical pixels per logical unit.
+    pub fn new_scaled(
+        logical_width: u32,
+        logical_height: u32,
+        pixel_scale: f32,
+    ) -> Result<Self, String> {
+        if !pixel_scale.is_finite() || pixel_scale <= 0.0 {
+            return Err("invalid canvas pixel scale".into());
+        }
+        let phys_w = ((logical_width as f32) * pixel_scale).round() as u32;
+        let phys_h = ((logical_height as f32) * pixel_scale).round() as u32;
         Ok(Self {
-            pixmap: Pixmap::new(width_px, height_px).ok_or("invalid canvas dimensions")?,
+            pixmap: Pixmap::new(phys_w, phys_h).ok_or("invalid canvas dimensions")?,
+            pixel_scale,
             hit_regions: Vec::new(),
             pressed: None,
         })
+    }
+
+    pub fn pixel_scale(&self) -> f32 {
+        self.pixel_scale
+    }
+
+    pub fn logical_dimensions(&self) -> (f32, f32) {
+        (
+            self.pixmap.width() as f32 / self.pixel_scale,
+            self.pixmap.height() as f32 / self.pixel_scale,
+        )
+    }
+
+    #[inline]
+    fn draw_transform(&self) -> Transform {
+        if (self.pixel_scale - 1.0).abs() <= f32::EPSILON {
+            Transform::identity()
+        } else {
+            Transform::from_scale(self.pixel_scale, self.pixel_scale)
+        }
     }
 
     pub fn pixmap(&self) -> &Pixmap {
@@ -107,6 +145,7 @@ impl VectorCanvas {
         self.hit_regions.clear();
     }
 
+    /// Blit a pre-rasterized pixmap at physical pixel coordinates `(x, y)`.
     pub fn blit(&mut self, pixmap: &Pixmap, x: i32, y: i32) {
         self.pixmap.draw_pixmap(
             x,
@@ -118,9 +157,16 @@ impl VectorCanvas {
         );
     }
 
+    /// Blit a pre-rasterized native-DPI pixmap at logical coordinates `(x, y)`.
+    pub fn blit_logical(&mut self, pixmap: &Pixmap, x: f32, y: f32) {
+        let px = (x * self.pixel_scale).round() as i32;
+        let py = (y * self.pixel_scale).round() as i32;
+        self.blit(pixmap, px, py);
+    }
+
     pub fn fill_rect(&mut self, rect: Rect, color: Rgba) {
-        self.pixmap
-            .fill_rect(rect, &paint(color), Transform::identity(), None);
+        let ts = self.draw_transform();
+        self.pixmap.fill_rect(rect, &paint(color), ts, None);
     }
 
     /// Fill `rect` with a vertical linear gradient from `top_color` to `bottom_color`.
@@ -156,13 +202,9 @@ impl VectorCanvas {
     }
 
     pub fn fill_path(&mut self, path: &Path, color: Rgba) {
-        self.pixmap.fill_path(
-            path,
-            &paint(color),
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+        let ts = self.draw_transform();
+        self.pixmap
+            .fill_path(path, &paint(color), FillRule::Winding, ts, None);
     }
 
     fn fill_path_linear_gradient(
@@ -191,8 +233,9 @@ impl VectorCanvas {
                 anti_alias: true,
                 ..Default::default()
             };
+            let ts = self.draw_transform();
             self.pixmap
-                .fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
+                .fill_path(path, &paint, FillRule::Winding, ts, None);
         } else {
             self.fill_path(path, stops[0].1);
         }
@@ -221,8 +264,9 @@ impl VectorCanvas {
                 anti_alias: true,
                 ..Default::default()
             };
+            let ts = self.draw_transform();
             self.pixmap
-                .fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
+                .fill_path(path, &paint, FillRule::Winding, ts, None);
         } else {
             self.fill_path(path, stops[0].1);
         }
@@ -236,13 +280,9 @@ impl VectorCanvas {
             width: style.width_px,
             ..Default::default()
         };
-        self.pixmap.stroke_path(
-            path,
-            &paint(style.color),
-            &stroke,
-            Transform::identity(),
-            None,
-        );
+        let ts = self.draw_transform();
+        self.pixmap
+            .stroke_path(path, &paint(style.color), &stroke, ts, None);
     }
 
     fn stroke_path_rounded(&mut self, path: &Path, style: LineStyle) {
@@ -255,13 +295,9 @@ impl VectorCanvas {
             line_join: LineJoin::Round,
             ..Default::default()
         };
-        self.pixmap.stroke_path(
-            path,
-            &paint(style.color),
-            &stroke,
-            Transform::identity(),
-            None,
-        );
+        let ts = self.draw_transform();
+        self.pixmap
+            .stroke_path(path, &paint(style.color), &stroke, ts, None);
     }
 
     pub fn line(&mut self, from: [f32; 2], to: [f32; 2], style: LineStyle) {
@@ -353,7 +389,7 @@ impl VectorCanvas {
 
     /// Place a whole-pixel border inside the rectangle's snapped bounds.
     pub fn technical_border(&mut self, rect: Rect, style: LineStyle) {
-        if let Some(inset) = inset_rect(rect, style.width_px * 0.5) {
+        if let Some(inset) = inset_rect(rect, style.width_px * 0.5, self.pixel_scale) {
             self.stroke_path(&PathBuilder::from_rect(inset), style);
         }
     }
@@ -983,9 +1019,14 @@ impl VectorCanvas {
             return;
         }
         let val = value_01.clamp(0.0, 1.0);
+        let has_redline = warn_threshold <= 0.999;
         let warn = warn_threshold.clamp(0.0, 1.0);
         let alert: Rgba = [242, 66, 54, 255];
-        let active_col = if val >= warn { alert } else { accent };
+        let active_col = if has_redline && val >= warn {
+            alert
+        } else {
+            accent
+        };
 
         // 240-degree sweep from bottom-left (150°) clockwise through top to bottom-right (390°).
         let start_ang = 5.0 * PI / 6.0;
@@ -1051,7 +1092,7 @@ impl VectorCanvas {
                 width_px: arc_w,
             },
         );
-        if warn < 0.999 {
+        if has_redline {
             let redline = ArcGeometry {
                 center,
                 radius: arc_r,
@@ -1084,10 +1125,10 @@ impl VectorCanvas {
             let major = i % 4 == 0;
             let r_outer = radius * 0.84;
             let r_inner = radius * if major { 0.65 } else { 0.76 };
-            let col = if frac >= warn {
+            let col = if has_redline && frac >= warn {
                 [245, 78, 66, if major { 235 } else { 155 }]
             } else if frac <= val {
-                scale_alpha(brighten(accent, 0.3), if major { 0.92 } else { 0.55 })
+                scale_alpha(brighten(active_col, 0.3), if major { 0.92 } else { 0.55 })
             } else {
                 [145, 168, 184, if major { 170 } else { 85 }]
             };
@@ -1101,32 +1142,19 @@ impl VectorCanvas {
             );
         }
 
-        // Top instrument label.
-        if !label.is_empty() {
-            let label_h = (radius * 0.155).clamp(7.0, 11.5);
-            let lw = Self::text_width(label, FontFace::Display, label_h);
-            self.text(
-                [center[0] - lw * 0.5, center[1] - radius * 0.44],
-                label,
-                FontFace::Display,
-                label_h,
-                [172, 196, 212, 225],
-            );
-        }
-
-        // Glowing tapered needle.
+        // Glowing tapered needle (drawn beneath the center legend contrast plate so labels stay legible).
         let needle_ang = start_ang + sweep_ang * val;
-        let tip = radial(center, radius * 0.76, needle_ang);
-        let tail = radial(center, -radius * 0.17, needle_ang);
+        let tip = radial(center, radius * 0.78, needle_ang);
+        let tail = radial(center, -radius * 0.16, needle_ang);
         self.glow_line(
             center,
             tip,
-            scale_alpha(active_col, 0.85),
-            (radius * 0.045).clamp(1.4, 3.0),
-            (radius * 0.09).clamp(2.5, 6.0),
+            scale_alpha(active_col, 0.82),
+            (radius * 0.040).clamp(1.3, 2.8),
+            (radius * 0.085).clamp(2.2, 5.5),
         );
         let perp_a = needle_ang + FRAC_PI_2;
-        let half_base = (radius * 0.048).clamp(1.5, 3.5);
+        let half_base = (radius * 0.044).clamp(1.4, 3.2);
         let b1 = radial(tail, half_base, perp_a);
         let b2 = radial(tail, -half_base, perp_a);
         let mut needle = PathBuilder::new();
@@ -1146,6 +1174,30 @@ impl VectorCanvas {
             radius * 0.042,
             brighten(active_col, 0.45),
         );
+
+        // Top instrument label drawn above the needle with crisp dark optical contrast backing.
+        if !label.is_empty() {
+            let label_h = (radius * 0.155).clamp(7.0, 11.5);
+            let lw = Self::text_width(label, FontFace::DisplayBold, label_h);
+            let lx = center[0] - lw * 0.5;
+            let ly = center[1] - radius * 0.44;
+            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                self.text(
+                    [lx + dx, ly + dy],
+                    label,
+                    FontFace::DisplayBold,
+                    label_h,
+                    [6, 10, 14, 235],
+                );
+            }
+            self.text(
+                [lx, ly],
+                label,
+                FontFace::DisplayBold,
+                label_h,
+                [214, 230, 240, 245],
+            );
+        }
 
         // Crisp glowing tabular value readout in the bottom dial cutout.
         if !value_text.is_empty() {
@@ -1322,8 +1374,8 @@ impl VectorCanvas {
         {
             return;
         }
-        let scale =
-            (self.pixmap.width().min(self.pixmap.height()) as f32 / 1080.0).clamp(0.75, 2.0);
+        let (log_w, log_h) = self.logical_dimensions();
+        let scale = (log_w.min(log_h) / 1080.0).clamp(0.75, 2.0);
         let spread = inner_r.clamp(8.5 * scale, 26.0 * scale);
         let gauge_r = outer_r.clamp(spread + 4.0 * scale, spread + 7.0 * scale);
         let charge = charge_01.clamp(0.0, 1.0);
@@ -1670,8 +1722,34 @@ impl VectorCanvas {
         }
     }
 
-    fn fill_circle(&mut self, center: [f32; 2], radius: f32, color: Rgba) {
+    pub fn fill_circle(&mut self, center: [f32; 2], radius: f32, color: Rgba) {
         if let Some(path) = circle_path(center, radius) {
+            self.fill_path(&path, color);
+        }
+    }
+
+    /// Fill an angular pie sector defined by `arc` (center, radius, start angle, sweep angle).
+    pub fn fill_sector(&mut self, arc: ArcGeometry, color: Rgba) {
+        if ![arc.center[0], arc.center[1], arc.radius, arc.start, arc.sweep]
+            .into_iter()
+            .all(f32::is_finite)
+            || arc.radius <= 0.0
+            || arc.sweep.abs() < 1e-4
+        {
+            return;
+        }
+        let steps = ((arc.sweep.abs() * arc.radius / 3.0).ceil() as usize).clamp(8, 64);
+        let mut pb = PathBuilder::new();
+        pb.move_to(arc.center[0], arc.center[1]);
+        for i in 0..=steps {
+            let a = arc.start + arc.sweep * (i as f32 / steps as f32);
+            pb.line_to(
+                arc.center[0] + a.cos() * arc.radius,
+                arc.center[1] + a.sin() * arc.radius,
+            );
+        }
+        pb.close();
+        if let Some(path) = pb.finish() {
             self.fill_path(&path, color);
         }
     }
@@ -2085,12 +2163,13 @@ fn build_arc_path(geometry: ArcGeometry) -> Option<Path> {
     builder.finish()
 }
 
-fn inset_rect(rect: Rect, half_stroke: f32) -> Option<Rect> {
+fn inset_rect(rect: Rect, half_stroke: f32, pixel_scale: f32) -> Option<Rect> {
+    let snap = |v: f32| (v * pixel_scale).round() / pixel_scale;
     Rect::from_ltrb(
-        rect.left().round() + half_stroke,
-        rect.top().round() + half_stroke,
-        rect.right().round() - half_stroke,
-        rect.bottom().round() - half_stroke,
+        snap(rect.left()) + half_stroke,
+        snap(rect.top()) + half_stroke,
+        snap(rect.right()) - half_stroke,
+        snap(rect.bottom()) - half_stroke,
     )
 }
 
@@ -2183,5 +2262,70 @@ mod tests {
         assert!(canvas.pixmap().pixel(50, 50).unwrap().alpha() > 180);
         assert_eq!(base.pixel(40, 13).unwrap().alpha(), 0);
         assert!(canvas.pixmap().pixel(40, 13).unwrap().alpha() > 180);
+    }
+
+    #[test]
+    fn scaled_canvas_preserves_logical_geometry_gradients_and_crisp_text() {
+        assert!(VectorCanvas::new_scaled(64, 64, 0.0).is_err());
+        assert!(VectorCanvas::new_scaled(64, 64, -1.0).is_err());
+        assert!(VectorCanvas::new_scaled(64, 64, f32::NAN).is_err());
+
+        let mut c = VectorCanvas::new_scaled(80, 40, 2.0).unwrap();
+        assert_eq!(c.dimensions(), (160, 80));
+        assert_eq!(c.logical_dimensions(), (80.0, 40.0));
+        assert!((c.pixel_scale() - 2.0).abs() < 1e-6);
+
+        // Vertical linear gradient from red (top) to blue (bottom) over logical y=[0..40]
+        // must span the FULL physical height [0..80], not stop halfway at y=40!
+        c.fill_rect_linear_gradient(
+            Rect::from_xywh(0.0, 0.0, 80.0, 40.0).unwrap(),
+            [255, 0, 0, 255],
+            [0, 0, 255, 255],
+        );
+        let top = c.pixmap().pixel(80, 1).unwrap();
+        let mid = c.pixmap().pixel(80, 40).unwrap();
+        let bot = c.pixmap().pixel(80, 78).unwrap();
+        assert!(top.red() > 220 && top.blue() < 35, "top={top:?}");
+        assert!(
+            mid.red() > 90 && mid.blue() > 90,
+            "gradient failed to scale into physical pixels: mid={mid:?}"
+        );
+        assert!(bot.blue() > 220 && bot.red() < 35, "bot={bot:?}");
+
+        // TrueType text at logical [10, 10] height 14 must rasterize around physical [20, 20]..[.., 48].
+        c.clear([0, 0, 0, 255]);
+        c.text([10.0, 10.0], "H", FontFace::DisplayBold, 14.0, [255, 255, 255, 255]);
+        let mut min_y = u32::MAX;
+        let mut max_y = 0u32;
+        for y in 0..80 {
+            for x in 0..160 {
+                if c.pixmap().pixel(x, y).unwrap().red() > 128 {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!((18..=22).contains(&min_y), "min_y={min_y}");
+        assert!((46..=50).contains(&max_y), "max_y={max_y}");
+    }
+
+    #[test]
+    fn analog_gauge_disables_redline_when_threshold_exceeds_one() {
+        let mut c = VectorCanvas::new(120, 120).unwrap();
+        let cyan = [60, 220, 210, 255];
+        c.analog_gauge([60.0, 60.0], 44.0, 1.0, "CAP", "100%", cyan, 1.1);
+        // Active arc pixels must stay cyan (not alert red) at 100% when warn_threshold > 0.999.
+        let red_pixels = c
+            .pixels()
+            .chunks_exact(4)
+            .filter(|p| p[0] > 200 && p[1] < 100 && p[2] < 100)
+            .count();
+        let cyan_pixels = c
+            .pixels()
+            .chunks_exact(4)
+            .filter(|p| p[1] > 160 && p[2] > 160)
+            .count();
+        assert_eq!(red_pixels, 0, "unexpected red alert pixels when redline disabled");
+        assert!(cyan_pixels > 100, "expected nominal cyan arc pixels");
     }
 }

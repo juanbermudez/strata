@@ -83,7 +83,7 @@ impl Graph {
         if let Some(c) = &f.cockpit {
             ranges(c.poses, c.mesh_ranges)?;
             if c.lights.len() > 32
-                || c.displays.len() > 4
+                || c.displays.len() > 8
                 || c.displays
                     .iter()
                     .any(|q| q.texture.0 >= self.textures.len())
@@ -1443,7 +1443,7 @@ impl Graph {
                 let [x, y, w, h] = ui.rect;
                 let m = Mat4::from_translation(Vec3::new(2. * x + w - 1., 1. - 2. * y - h, 0.))
                     * Mat4::from_scale(Vec3::new(w, h, 1.));
-                let group = self.quad_group(d, q, 10 + i, m, ui.tint, ui.texture, f.sky.time);
+                let group = self.quad_group(d, q, 14 + i, m, ui.tint, ui.texture, f.sky.time);
                 p.set_bind_group(0, &group, &[]);
                 counts.simple(&mut p, 6);
             }
@@ -1469,7 +1469,7 @@ impl Graph {
                     Vec4::Z,
                     center.extend(0.).extend(1.),
                 );
-                let slot = 10 + f.ui_overlays.len() + i;
+                let slot = 14 + f.ui_overlays.len() + i;
                 let group = self.quad_group(d, q, slot, matrix, line.tint, TextureHandle(0), 0.);
                 p.set_bind_group(0, &group, &[]);
                 counts.simple(&mut p, 6);

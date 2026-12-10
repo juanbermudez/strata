@@ -379,12 +379,15 @@ impl VectorCanvas {
         if color[3] == 0 || text.is_empty() || !height_px.is_finite() || height_px <= 0.0 {
             return;
         }
+        let s = self.pixel_scale;
+        let phys_origin = [origin[0] * s, origin[1] * s];
+        let phys_height = height_px * s;
         let width = self.pixmap.width() as i32;
         let height = self.pixmap.height() as i32;
         let stride = self.pixmap.width() as usize;
         let data = self.pixmap.data_mut();
         FontRegistry::global().with_font(font, |f| {
-            f.rasterize(origin, text, height_px, &mut |px, py, cov| {
+            f.rasterize(phys_origin, text, phys_height, &mut |px, py, cov| {
                 if px >= 0 && py >= 0 && px < width && py < height {
                     blend_premul_pixel(data, stride, px as usize, py as usize, color, cov);
                 }
@@ -408,9 +411,13 @@ impl VectorCanvas {
             return;
         }
         if glow_radius_px.is_finite() && glow_radius_px > 0.25 && glow_color[3] > 0 {
+            let s = self.pixel_scale;
+            let phys_origin = [origin[0] * s, origin[1] * s];
+            let phys_height = height_px * s;
+            let phys_glow = glow_radius_px * s;
             let canvas_w = self.pixmap.width() as i32;
             let canvas_h = self.pixmap.height() as i32;
-            let (kernel_r, kernel) = gaussian_kernel(glow_radius_px * 0.65);
+            let (kernel_r, kernel) = gaussian_kernel(phys_glow * 0.65);
             let pad = kernel_r as i32 + 2;
 
             let mut min_x = i32::MAX;
@@ -419,7 +426,7 @@ impl VectorCanvas {
             let mut max_y = i32::MIN;
             let mut samples: Vec<(i32, i32, f32)> = Vec::new();
             FontRegistry::global().with_font(font, |f| {
-                f.rasterize(origin, text, height_px, &mut |px, py, cov| {
+                f.rasterize(phys_origin, text, phys_height, &mut |px, py, cov| {
                     if px >= -pad
                         && py >= -pad
                         && px < canvas_w + pad

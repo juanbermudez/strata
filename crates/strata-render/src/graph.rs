@@ -237,7 +237,7 @@ impl OutputPipes {
             post: fullscreen("post"),
             copy: fullscreen("copy_color"),
             upscale: fullscreen("upscale"),
-            display: qp(Some(true)),
+            display: qp(Some(false)),
             ui: qp(None),
         }
     }
