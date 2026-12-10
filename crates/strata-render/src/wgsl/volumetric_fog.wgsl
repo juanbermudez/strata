@@ -25,31 +25,37 @@ fn ray_sphere_interval(o: vec3f, d: vec3f, center: vec3f, radius: f32, max_t: f3
     return vec2f(max(0., tc - half_chord), min(max_t, tc + half_chord));
 }
 
-fn ray_spot_interval(o: vec3f, d: vec3f, max_t: f32) -> vec2f {
-    let apex = f.spot_origin_range.xyz;
-    let length_m = f.spot_origin_range.w;
-    let axis = f.spot_dir_cos.xyz;
-    let cos_outer = f.spot_dir_cos.w;
-    if f.spot_params.w < 0.5 || f.spot_color_int.w <= 0. || length_m <= 0.01 {
-        return vec2f(0., -1.);
+fn ray_cone_clip(
+    o: vec3f,
+    d: vec3f,
+    apex: vec3f,
+    axis: vec3f,
+    cos_outer: f32,
+    t_lo: f32,
+    t_hi: f32,
+) -> vec2f {
+    if cos_outer <= -0.9999 {
+        return vec2f(t_lo, t_hi);
     }
-    if cos_outer <= 0.02 {
-        return ray_sphere_interval(o, d, apex, length_m, max_t);
+    if cos_outer < 0. {
+        return vec2f(t_lo, t_hi);
     }
     let e = o - apex;
     let ea = dot(e, axis);
     let da = dot(d, axis);
-    var t0 = 0.;
-    var t1 = max_t;
-    if abs(da) > 1e-6 {
-        let u0 = -ea / da;
-        let u1 = (length_m - ea) / da;
-        t0 = max(t0, min(u0, u1));
-        t1 = min(t1, max(u0, u1));
-    } else if ea < 0. || ea > length_m {
+    var t0 = t_lo;
+    var t1 = t_hi;
+    if da > 1e-6 {
+        t0 = max(t0, -ea / da);
+    } else if da < -1e-6 {
+        t1 = min(t1, -ea / da);
+    } else if ea < 0. {
         return vec2f(0., -1.);
     }
     if t1 <= t0 { return vec2f(0., -1.); }
+    if cos_outer <= 1e-4 {
+        return vec2f(t0, t1);
+    }
 
     let c2 = cos_outer * cos_outer;
     let qa = da * da - c2;
@@ -85,6 +91,34 @@ fn ray_spot_interval(o: vec3f, d: vec3f, max_t: f32) -> vec2f {
         return vec2f(0., -1.);
     }
     return vec2f(t0, t1);
+}
+
+fn ray_spot_interval(o: vec3f, d: vec3f, max_t: f32) -> vec2f {
+    let apex = f.spot_origin_range.xyz;
+    let length_m = f.spot_origin_range.w;
+    let axis = f.spot_dir_cos.xyz;
+    let cos_outer = f.spot_dir_cos.w;
+    if f.spot_params.w < 0.5 || f.spot_color_int.w <= 0. || length_m <= 0.01 {
+        return vec2f(0., -1.);
+    }
+    if cos_outer <= 0.02 {
+        return ray_sphere_interval(o, d, apex, length_m, max_t);
+    }
+    let e = o - apex;
+    let ea = dot(e, axis);
+    let da = dot(d, axis);
+    var t0 = 0.;
+    var t1 = max_t;
+    if abs(da) > 1e-6 {
+        let u0 = -ea / da;
+        let u1 = (length_m - ea) / da;
+        t0 = max(t0, min(u0, u1));
+        t1 = min(t1, max(u0, u1));
+    } else if ea < 0. || ea > length_m {
+        return vec2f(0., -1.);
+    }
+    if t1 <= t0 { return vec2f(0., -1.); }
+    return ray_cone_clip(o, d, apex, axis, cos_outer, t0, t1);
 }
 
 @fragment fn volumetric_raymarch(i: Screen) -> VolumeOutput {
@@ -132,16 +166,26 @@ fn ray_spot_interval(o: vec3f, d: vec3f, max_t: f32) -> vec2f {
     var local = vec3f(0.);
     let local_scale = f.haze.a * f.stage3.w;
     if f.media_ambient.w > 0.5 && local_scale > 0. {
-        // Integrate the primary spotlight strictly across its convex ray-cone chord so narrow
-        // apex beams and distant shafts never undersample into IGN stippling.
+        // Integrate the primary spotlight strictly across its convex ray-cone chord with
+        // equiangular spacing around the apex so narrow apex peaks and distant shafts never
+        // undersample into IGN stippling.
         let spot_seg = ray_spot_interval(f.eye.xyz, r_ws, limit);
         if spot_seg.y > spot_seg.x + 1e-4 {
             let steps = 16;
+            let oc = f.spot_origin_range.xyz - f.eye.xyz;
+            let tc = dot(oc, r_ws);
+            let h2 = max(dot(oc, oc) - tc * tc, 0.);
+            let d_eq = sqrt(1.0 + h2);
+            let th0 = atan((spot_seg.x - tc) / d_eq);
+            let th1 = atan((spot_seg.y - tc) / d_eq);
+            let d_th = (th1 - th0) / f32(steps);
+            var prev_t = spot_seg.x;
             var prev_tau = media_optical_depth(spot_seg.x, h0, mix(h0, h1, spot_seg.x * inv_dist));
             for (var s = 0; s < steps; s++) {
-                let a = mix(spot_seg.x, spot_seg.y, f32(s) / f32(steps));
-                let b = mix(spot_seg.x, spot_seg.y, f32(s + 1) / f32(steps));
-                let mid = mix(a, b, jitter);
+                let ta = th0 + f32(s) * d_th;
+                let tb = th0 + f32(s + 1) * d_th;
+                let b = select(clamp(tc + d_eq * tan(tb), prev_t, spot_seg.y), spot_seg.y, s == steps - 1);
+                let mid = clamp(tc + d_eq * tan(mix(ta, tb, jitter)), prev_t, b);
                 let pos = f.eye.xyz + r_ws * mid;
                 let tau = media_optical_depth(b, h0, mix(h0, h1, b * inv_dist));
                 let dw = optical_weight(prev_tau, tau);
@@ -153,42 +197,63 @@ fn ray_spot_interval(o: vec3f, d: vec3f, max_t: f32) -> vec2f {
                         * (0.045 + spot_phase * 0.85);
                     local += dw * inscatter * media_noise(pos) * local_scale;
                 }
+                prev_t = b;
                 prev_tau = tau;
             }
         }
 
-        // Integrate each active dynamic lamp/explosion strictly inside its ray-sphere intersection.
+        // Integrate each active dynamic lamp/explosion via exact ray-sphere/ray-cone clipping
+        // and analytic equiangular quadrature (cancels 1/(2.8 + d^2) exactly, eliminating IGN
+        // halftone shimmer directly beneath directional lamp heads).
         for (var j = 0u; j < arrayLength(&lights); j++) {
             let l = lights[j];
             if l.ci.w <= 0.01 || l.pr.w <= 0.01 {
                 continue;
             }
-            let seg = ray_sphere_interval(f.eye.xyz, r_ws, l.pr.xyz, l.pr.w, limit);
-            if seg.y <= seg.x + 1e-4 {
+            let sphere_seg = ray_sphere_interval(f.eye.xyz, r_ws, l.pr.xyz, l.pr.w, limit);
+            if sphere_seg.y <= sphere_seg.x + 1e-4 {
                 continue;
             }
-            let r2 = l.pr.w * l.pr.w;
             let has_dir = dot(l.dc.xyz, l.dc.xyz) > 0.0;
-            let l_steps = 6;
+            var seg = sphere_seg;
+            var axis = vec3f(0.0, -1.0, 0.0);
+            if has_dir {
+                axis = normalize(l.dc.xyz);
+                seg = ray_cone_clip(f.eye.xyz, r_ws, l.pr.xyz, axis, l.dc.w, sphere_seg.x, sphere_seg.y);
+                if seg.y <= seg.x + 1e-4 {
+                    continue;
+                }
+            }
+            let r2 = l.pr.w * l.pr.w;
+            let l_steps = 8;
+            let oc = l.pr.xyz - f.eye.xyz;
+            let tc = dot(oc, r_ws);
+            let h2 = max(dot(oc, oc) - tc * tc, 0.0);
+            let d_eq = sqrt(2.8 + h2);
+            let th0 = atan((seg.x - tc) / d_eq);
+            let th1 = atan((seg.y - tc) / d_eq);
+            let d_th = (th1 - th0) / f32(l_steps);
             let tau0 = media_optical_depth(seg.x, h0, mix(h0, h1, seg.x * inv_dist));
             let tau1 = media_optical_depth(seg.y, h0, mix(h0, h1, seg.y * inv_dist));
-            let step_dw = optical_weight(tau0, tau1) / f32(l_steps);
+            let dw_per_m = optical_weight(tau0, tau1) / max(seg.y - seg.x, 1e-4);
+            var acc = 0.0;
             for (var s = 0; s < l_steps; s++) {
-                let mid = mix(seg.x, seg.y, (f32(s) + jitter) / f32(l_steps));
-                let pos = f.eye.xyz + r_ws * mid;
+                let th = th0 + (f32(s) + 0.5) * d_th;
+                let t = clamp(tc + d_eq * tan(th), seg.x, seg.y);
+                let pos = f.eye.xyz + r_ws * t;
                 let delta = pos - l.pr.xyz;
                 let d2 = dot(delta, delta);
                 if d2 < r2 {
-                    let d = sqrt(max(d2, 0.0001));
-                    let falloff = pow(1.0 - (d2 / r2), 2.0) / (2.8 + d2);
+                    let edge = 1.0 - (d2 / r2);
                     let spot = select(
                         1.0,
-                        smoothstep(l.dc.w, min(1.0, l.dc.w + 0.38), dot(delta / d, l.dc.xyz)),
+                        smoothstep(l.dc.w, min(1.0, l.dc.w + 0.38), dot(delta * inverseSqrt(max(d2, 1e-8)), axis)),
                         has_dir,
                     );
-                    local += step_dw * (l.ci.rgb * l.ci.w * falloff * spot * 0.19) * media_noise(pos) * local_scale;
+                    acc += (edge * edge) * spot * media_noise(pos);
                 }
             }
+            local += dw_per_m * (d_th / d_eq) * acc * (l.ci.rgb * l.ci.w * 0.19) * local_scale;
         }
     }
     return VolumeOutput(vec4f(select(vec2f(1.), ratios / max(weight, 1e-8), weight > 1e-8), 0., 1.), vec4f(local, 1.));

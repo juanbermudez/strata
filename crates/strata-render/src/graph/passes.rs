@@ -39,6 +39,14 @@ struct Groups<'a> {
     scene: &'a g::BindGroup,
     world: &'a g::BindGroup,
 }
+struct WorldViews<'a> {
+    ground: &'a g::TextureView,
+    shadow: &'a g::TextureView,
+    spot_shadow: &'a g::TextureView,
+    refl: &'a g::TextureView,
+    depth: &'a g::TextureView,
+    ao_contact: &'a g::TextureView,
+}
 impl Graph {
     fn validate_packet(&self, f: &FramePacket) -> Result<(), String> {
         let ranges = |poses: &[PoseInstance80B], ranges: &[MeshRange]| -> Result<(), String> {
@@ -250,30 +258,21 @@ impl Graph {
         }
         Ok(pool.group.as_ref().unwrap().clone())
     }
-    fn world(
-        &self,
-        d: &g::Device,
-        ground_view: &g::TextureView,
-        shadow: &g::TextureView,
-        spot_shadow: &g::TextureView,
-        refl: &g::TextureView,
-        depth: &g::TextureView,
-        ao_contact: &g::TextureView,
-    ) -> g::BindGroup {
+    fn world(&self, d: &g::Device, v: WorldViews<'_>) -> g::BindGroup {
         bind(
             d,
             &self.layouts.world,
             &[
-                view(shadow),
+                view(v.shadow),
                 g::BindingResource::Sampler(&self.cmp),
-                view(refl),
+                view(v.refl),
                 g::BindingResource::Sampler(&self.clamp),
-                view(depth),
+                view(v.depth),
                 view(&self.lattice),
                 view(&self.packed_detail),
-                view(ground_view),
-                view(ao_contact),
-                view(spot_shadow),
+                view(v.ground),
+                view(v.ao_contact),
+                view(v.spot_shadow),
             ],
         )
     }
@@ -506,12 +505,14 @@ impl Graph {
         let hdr = matches!(f.optics.mode, OpticsMode::Standard);
         let bindings = self.world(
             d,
-            &self.default_ground,
-            &self.dummy_depth,
-            &self.dummy_spot_depth,
-            exterior,
-            &self.textures[0].view,
-            &self.white_ao,
+            WorldViews {
+                ground: &self.default_ground,
+                shadow: &self.dummy_depth,
+                spot_shadow: &self.dummy_spot_depth,
+                refl: exterior,
+                depth: &self.textures[0].view,
+                ao_contact: &self.white_ao,
+            },
         );
         let mut p = begin(
             e,
@@ -755,12 +756,14 @@ impl Graph {
         // Pass 1: 3-Cascade Stabilized Directional Shadow Maps (3 x 1024x1024) + Spotlight Shadow Map (512x512).
         let shadow_bind = self.world(
             d,
-            ground_view,
-            &self.dummy_depth,
-            &self.dummy_spot_depth,
-            dummy,
-            dummy,
-            &self.white_ao,
+            WorldViews {
+                ground: ground_view,
+                shadow: &self.dummy_depth,
+                spot_shadow: &self.dummy_spot_depth,
+                refl: dummy,
+                depth: dummy,
+                ao_contact: &self.white_ao,
+            },
         );
         let is_water = |mesh: MeshHandle| {
             self.materials[self.meshes[mesh.0].material.0].desc.surface_kind == SurfaceKind::Water
@@ -907,12 +910,14 @@ impl Graph {
             let ao_view: &g::TextureView = if !mirrored {
                 let prepass_world = self.world(
                     d,
-                    ground_view,
-                    &self.dummy_depth,
-                    &self.dummy_spot_depth,
-                    dummy,
-                    dummy,
-                    &self.white_ao,
+                    WorldViews {
+                        ground: ground_view,
+                        shadow: &self.dummy_depth,
+                        spot_shadow: &self.dummy_spot_depth,
+                        refl: dummy,
+                        depth: dummy,
+                        ao_contact: &self.white_ao,
+                    },
                 );
                 {
                     let mut p = begin(
@@ -1003,12 +1008,14 @@ impl Graph {
             if pass_has_vol {
                 let vol_world = self.world(
                     d,
-                    ground_view,
-                    &targets.shadow_array,
-                    spot_depth,
-                    dummy,
-                    &targets.half_gbuf,
-                    &self.white_ao,
+                    WorldViews {
+                        ground: ground_view,
+                        shadow: &targets.shadow_array,
+                        spot_shadow: spot_depth,
+                        refl: dummy,
+                        depth: &targets.half_gbuf,
+                        ao_contact: &self.white_ao,
+                    },
                 );
                 let mut p = begin(
                     e,
@@ -1034,12 +1041,14 @@ impl Graph {
                     self.decal_group(d, q, &env, f.decals)?,
                     self.world(
                         d,
-                        ground_view,
-                        &targets.shadow_array,
-                        spot_depth,
-                        dummy,
-                        &layer.frozen,
-                        ao_view,
+                        WorldViews {
+                            ground: ground_view,
+                            shadow: &targets.shadow_array,
+                            spot_shadow: spot_depth,
+                            refl: dummy,
+                            depth: &layer.frozen,
+                            ao_contact: ao_view,
+                        },
                     ),
                 ))
             } else {
@@ -1069,24 +1078,28 @@ impl Graph {
             let fx_inline_world = (fx_inline && needs_soft_depth).then(|| {
                 self.world(
                     d,
-                    ground_view,
-                    &targets.shadow_array,
-                    spot_depth,
-                    refl,
-                    &layer.frozen,
-                    ao_view,
+                    WorldViews {
+                        ground: ground_view,
+                        shadow: &targets.shadow_array,
+                        spot_shadow: spot_depth,
+                        refl,
+                        depth: &layer.frozen,
+                        ao_contact: ao_view,
+                    },
                 )
             });
 
             // Main Unified Opaque + Decals + Volumetric Upsample + FX HDR pass (Early-Z LessEqual against Depth Prepass when !mirrored).
             let world = self.world(
                 d,
-                ground_view,
-                &targets.shadow_array,
-                spot_depth,
-                refl,
-                dummy,
-                ao_view,
+                WorldViews {
+                    ground: ground_view,
+                    shadow: &targets.shadow_array,
+                    spot_shadow: spot_depth,
+                    refl,
+                    depth: dummy,
+                    ao_contact: ao_view,
+                },
             );
             {
                 let depth_load = if mirrored {
@@ -1199,12 +1212,14 @@ impl Graph {
                 };
                 let fx_world = self.world(
                     d,
-                    ground_view,
-                    &targets.shadow_array,
-                    spot_depth,
-                    fx_bg,
-                    &layer.frozen,
-                    ao_view,
+                    WorldViews {
+                        ground: ground_view,
+                        shadow: &targets.shadow_array,
+                        spot_shadow: spot_depth,
+                        refl: fx_bg,
+                        depth: &layer.frozen,
+                        ao_contact: ao_view,
+                    },
                 );
                 let mut p = begin(
                     e,
@@ -1301,12 +1316,14 @@ impl Graph {
             if matches!(f.optics.mode, OpticsMode::Standard) {
                 let world = self.world(
                     d,
-                    &self.default_ground,
-                    &self.dummy_depth,
-                    &self.dummy_spot_depth,
-                    dummy,
-                    dummy,
-                    &self.white_ao,
+                    WorldViews {
+                        ground: &self.default_ground,
+                        shadow: &self.dummy_depth,
+                        spot_shadow: &self.dummy_spot_depth,
+                        refl: dummy,
+                        depth: dummy,
+                        ao_contact: &self.white_ao,
+                    },
                 );
                 let mut p = begin(
                     e,

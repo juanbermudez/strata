@@ -42,10 +42,14 @@ fn cone(i: FxVary, e: Effect, scene_z: f32) -> vec4f {
             let sd = sqrt(disc);
             let r_lo = (-qb - sd) / qa;
             let r_hi = (-qb + sd) / qa;
-            if dv >= 0.0 {
-                start = max(slab_lo, r_hi);
-            } else {
-                end = min(slab_hi, r_lo);
+            let q0 = (qa * start + 2.0 * qb) * start + qc;
+            let q1 = (qa * end + 2.0 * qb) * end + qc;
+            if q0 >= 0.0 && q1 < 0.0 {
+                end = min(end, r_lo);
+            } else if q0 < 0.0 && q1 >= 0.0 {
+                start = max(start, r_hi);
+            } else if q0 < 0.0 && q1 < 0.0 {
+                return vec4f(0.0);
             }
         }
     } else if abs(qb) > 1e-6 {
@@ -62,12 +66,29 @@ fn cone(i: FxVary, e: Effect, scene_z: f32) -> vec4f {
         return vec4f(0.0);
     }
 
-    let stride = (end - start) / 16.0;
-    let jitter = ign(i.pos.xy);
+    // Equiangular partitioning around the cone apex packs steps tightly across the bright
+    // near-apex core and uses deterministic midpoint quadrature for unshadowed cones to
+    // prevent periodic IGN halftone shimmer.
+    let oc = e.origin.xyz - f.eye.xyz;
+    let tc = dot(oc, rd);
+    let h2 = max(dot(oc, oc) - tc * tc, 0.0);
+    let k = max(reach * 0.065, 1.25);
+    let d_eq = sqrt(h2 + k * k);
+    let th0 = atan((start - tc) / d_eq);
+    let th1 = atan((end - tc) / d_eq);
+    let d_th = (th1 - th0) / 16.0;
+    let shadowed = e.param.w > 0.5 && f.spot_params.w > 0.5;
+    let sample_off = select(0.5, ign(i.pos.xy), shadowed);
     let wet = max(f.sun_dir.w, step(2.0, f.weather.x));
     var optical = 0.0;
+    var prev_t = start;
     for (var j = 0; j < 16; j++) {
-        let t = start + (f32(j) + jitter) * stride;
+        let th_a = th0 + f32(j) * d_th;
+        let th_b = th0 + f32(j + 1) * d_th;
+        let next_t = select(clamp(tc + d_eq * tan(th_b), prev_t, end), end, j == 15);
+        let dt = max(next_t - prev_t, 0.0);
+        let t = clamp(tc + d_eq * tan(mix(th_a, th_b, sample_off)), prev_t, next_t);
+        prev_t = next_t;
         let w = f.eye.xyz + rd * t;
         let rel = w - e.origin.xyz;
         let s = dot(rel, axis);
@@ -75,12 +96,12 @@ fn cone(i: FxVary, e: Effect, scene_z: f32) -> vec4f {
         let cosine = s * inverseSqrt(max(dot(rel, rel), 1e-8));
         if h <= 0.0 || h >= 1.0 || cosine <= e.param.z { continue; }
         var vis = 1.0;
-        if e.param.w > 0.5 && f.spot_params.w > 0.5 { vis = spot_shadow_fast(w); }
+        if shadowed { vis = spot_shadow_fast(w); }
         let air = lattice_noise(w * vec3f(2.2, 1.5, 2.2) + vec3f(0.0, f.eye.w * (0.16 + wet * 1.85), 0.0));
         let media = 0.86 + 0.22 * air + wet * 0.16 * smoothstep(0.62, 0.90, air);
         let profile = eval_spot_ies(cosine, e.param.y, e.param.z);
         let core = 0.85 * (1.0 - smoothstep(0.0, 0.065, h));
-        optical += stride * vis * media * profile * (1.0 + core)
+        optical += dt * vis * media * profile * (1.0 + core)
             * smoothstep(0.0, 1.2, scene_z - t * view_cos)
             * (1.0 - smoothstep(0.76, 1.0, h)) / (1.0 + 0.014 * s * s);
     }

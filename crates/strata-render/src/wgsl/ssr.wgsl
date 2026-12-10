@@ -18,7 +18,7 @@
         let dim = vec2i(textureDimensions(half_gbuf));
         let pixel = i.uv * vec2f(dim) - 0.5;
         let base = vec2i(floor(pixel));
-        let uv = mix(vec2f(0.36), vec2f(0.64), fract(pixel));
+        let uv = fract(pixel);
         ratios = vec2f(0.);
         local = vec3f(0.);
         var total = 0.;

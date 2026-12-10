@@ -1930,4 +1930,133 @@ mod environment_regressions {
             "live update_float_texture must darken ground_field ambient (open={open:.2}, shaded={shaded:.2})"
         );
     }
+
+    #[test]
+    fn directional_lamp_volumetric_cone_is_free_of_ign_shimmer() {
+        let mut gpu = WgpuRenderer::open().unwrap();
+        let mut f = frame(Vec3::new(0., 8., 46.), Vec3::new(0., 10., -5.4), 0.1, 600.);
+        f.sky.ridge_strength = 0.;
+        f.sky.horizon = Vec3::splat(0.004);
+        f.sky.zenith = Vec3::splat(0.002);
+        f.lighting.sun = Vec3::ZERO;
+        f.optics.volumetric_fog = 0.72;
+        f.sky.media = Some(AtmosphereMedia {
+            haze_extinction: [0.008; 3],
+            ..Default::default()
+        });
+        let lamps = [PointLight3D {
+            position_radius: [0., 13.2, -5.4, 30.],
+            color_intensity: [1.0, 0.58, 0.20, 440.],
+            direction_cos: [0., -0.96, 0.28, 0.16],
+        }];
+        f.lights = &lamps;
+        let pixels = render(&mut gpu, &f);
+        let luma_at = |x: u32, y: u32| -> f64 {
+            let o = ((y * W + x) * 4) as usize;
+            0.2126 * f64::from(pixels[o])
+                + 0.7152 * f64::from(pixels[o + 1])
+                + 0.0722 * f64::from(pixels[o + 2])
+        };
+        let (mut sum, mut lap_x, mut lap_y, mut n) = (0.0, 0.0, 0.0, 0.0);
+        for y in 48..66 {
+            for x in 72..88 {
+                let c = luma_at(x, y);
+                sum += c;
+                lap_x += (0.5 * (luma_at(x - 1, y) + luma_at(x + 1, y)) - c).abs();
+                lap_y += (0.5 * (luma_at(x, y - 1) + luma_at(x, y + 1)) - c).abs();
+                n += 1.0;
+            }
+        }
+        let mean = sum / n;
+        let rx = (lap_x / n) / mean.max(1.0);
+        let ry = (lap_y / n) / mean.max(1.0);
+        let above = (72..88)
+            .map(|x| luma_at(x, 26))
+            .sum::<f64>()
+            / 16.0;
+        assert!(
+            mean > 10.0 && rx < 0.025 && ry < 0.025,
+            "directional lamp cone must be bright and smooth without IGN halftone shimmer (mean={mean:.2}, rx={rx:.4}, ry={ry:.4})"
+        );
+        assert!(
+            above < mean * 0.35,
+            "ray-cone clipping must keep sky above directional lamp dark (above={above:.2}, cone={mean:.2})"
+        );
+    }
+
+    #[test]
+    fn volumetric_cone_pass_has_smooth_gradients_for_shadowed_and_unshadowed_spots() {
+        let mut gpu = WgpuRenderer::open().unwrap();
+        let mut f = frame(Vec3::new(0., 3., 20.), Vec3::new(0., 2., 0.), 0.1, 600.);
+        f.sky.ridge_strength = 0.;
+        f.sky.horizon = Vec3::splat(0.004);
+        f.sky.zenith = Vec3::splat(0.002);
+        f.lighting.sun = Vec3::ZERO;
+        f.optics.volumetric_fog = 0.0;
+        let ripple_in = |pixels: &[u8], xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| -> (f64, f64) {
+            let luma_at = |x: u32, y: u32| -> f64 {
+                let o = ((y * W + x) * 4) as usize;
+                0.2126 * f64::from(pixels[o])
+                    + 0.7152 * f64::from(pixels[o + 1])
+                    + 0.0722 * f64::from(pixels[o + 2])
+            };
+            let (mut sum, mut lap, mut n) = (0.0, 0.0, 0.0);
+            for y in ys {
+                for x in xs.clone() {
+                    let c = luma_at(x, y);
+                    sum += c;
+                    lap += (0.5 * (luma_at(x - 1, y) + luma_at(x + 1, y)) - c).abs();
+                    n += 1.0;
+                }
+            }
+            let mean = sum / n;
+            (mean, (lap / n) / mean.max(1.0))
+        };
+
+        let shadowed = [SpotlightDesc {
+            origin: Vec3::new(-9., 2., 0.),
+            direction: Vec3::X,
+            length: 40.,
+            end_radius: 7.5,
+            inner_cone_ratio: 0.42,
+            color: Vec3::new(0.92, 0.96, 1.08),
+            intensity: 8000.,
+            density: 0.18,
+        }];
+        f.spotlights = &shadowed;
+        let (s_mean, s_ripple) = ripple_in(&render(&mut gpu, &f), 64..116, 48..62);
+        assert!(
+            s_mean > 12.0 && s_ripple < 0.03,
+            "shadowed cone_volume pass must be bright and smooth (mean={s_mean:.2}, ripple={s_ripple:.4})"
+        );
+
+        let unshadowed = [
+            SpotlightDesc {
+                origin: Vec3::new(0., -80., -80.),
+                direction: Vec3::NEG_Y,
+                length: 10.,
+                end_radius: 2.,
+                inner_cone_ratio: 0.4,
+                color: Vec3::ONE,
+                intensity: 10.,
+                density: 0.,
+            },
+            SpotlightDesc {
+                origin: Vec3::new(0., 7.5, 0.),
+                direction: Vec3::new(0., -0.96, 0.28).normalize(),
+                length: 18.,
+                end_radius: 8.5,
+                inner_cone_ratio: 0.45,
+                color: Vec3::new(1.0, 0.65, 0.26),
+                intensity: 0.,
+                density: 0.22,
+            },
+        ];
+        f.spotlights = &unshadowed;
+        let (u_mean, u_ripple) = ripple_in(&render(&mut gpu, &f), 68..92, 42..68);
+        assert!(
+            u_mean > 12.0 && u_ripple < 0.025,
+            "unshadowed cone_volume pass must be bright and smooth without IGN shimmer (mean={u_mean:.2}, ripple={u_ripple:.4})"
+        );
+    }
 }
