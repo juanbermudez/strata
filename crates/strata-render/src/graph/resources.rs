@@ -795,6 +795,88 @@ impl Graph {
         Ok(id)
     }
 
+    pub(crate) fn update_hdr_pixels(
+        &mut self,
+        d: &g::Device,
+        q: &g::Queue,
+        id: TextureHandle,
+        width: u32,
+        height: u32,
+        pixels: Vec<[f32; 4]>,
+    ) -> Result<(), String> {
+        let limit = d.limits().max_texture_dimension_2d;
+        if width == 0
+            || height == 0
+            || width > limit
+            || height > limit
+            || pixels.len() != (width as usize) * (height as usize)
+        {
+            return Err("invalid HDR texture dimensions".into());
+        }
+        let slot = self.textures.get_mut(id.0).ok_or("unknown texture handle")?;
+        let half_pixels = crate::ibl::encode_rgba16f(&pixels);
+        let size = g::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        if let TextureData::Hdr {
+            width: cur_w,
+            height: cur_h,
+            pixels: cur_pixels,
+        } = &mut slot.data
+        {
+            if *cur_w == width && *cur_h == height {
+                q.write_texture(
+                    slot.texture.as_image_copy(),
+                    bytemuck::cast_slice(&half_pixels),
+                    g::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 8),
+                        rows_per_image: Some(height),
+                    },
+                    size,
+                );
+                *cur_pixels = pixels;
+                return Ok(());
+            }
+        }
+        let style = slot.ui_style;
+        let backdrop = slot.backdrop;
+        let texture = d.create_texture(&g::TextureDescriptor {
+            label: Some("linear HDR environment"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: g::TextureDimension::D2,
+            format: HDR,
+            usage: g::TextureUsages::TEXTURE_BINDING | g::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        q.write_texture(
+            texture.as_image_copy(),
+            bytemuck::cast_slice(&half_pixels),
+            g::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 8),
+                rows_per_image: Some(height),
+            },
+            size,
+        );
+        *slot = Texture {
+            view: texture.create_view(&Default::default()),
+            texture,
+            data: TextureData::Hdr {
+                width,
+                height,
+                pixels,
+            },
+            ui_style: style,
+            backdrop,
+        };
+        Ok(())
+    }
+
     pub(crate) fn set_sky_backdrop(
         &mut self,
         sky_panorama: TextureHandle,

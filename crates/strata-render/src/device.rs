@@ -284,6 +284,37 @@ impl WgpuRenderer {
         )
     }
 
+    /// Refresh an existing linear RGBA16F texture in place without leaking handles.
+    /// Same-size updates reuse the GPU texture and update the CPU recovery copy.
+    pub fn update_float_texture(
+        &mut self,
+        handle: TextureHandle,
+        width: u32,
+        height: u32,
+        rgba: &[f32],
+    ) -> Result<(), String> {
+        let limit = self.device.limits().max_texture_dimension_2d;
+        if width == 0
+            || height == 0
+            || width > limit
+            || height > limit
+            || u64::from(width) * u64::from(height) * 4 != rgba.len() as u64
+        {
+            return Err("invalid float texture dimensions or component count".into());
+        }
+        if rgba.iter().any(|x| !x.is_finite() || x.abs() > 65504.) {
+            return Err("invalid RGBA16F components".into());
+        }
+        self.graph.update_hdr_pixels(
+            &self.device,
+            &self.queue,
+            handle,
+            width,
+            height,
+            bytemuck::cast_slice(rgba).to_vec(),
+        )
+    }
+
     pub fn register_texture(
         &mut self,
         image: image::RgbaImage,

@@ -152,7 +152,7 @@ fn scenic_backdrop_sky(d: vec3f) -> vec4f {
         atmosphere = scenic_backdrop_sky(d);
     } else {
         var cloud = 0.;
-        if f.cloud.x > 0.001 && d.y > 0.03 && f.eye.y < f.cloud.w {
+        if f.zenith.w <= 0.5 && f.cloud.x > 0.001 && d.y > 0.03 && f.eye.y < f.cloud.w {
             cloud = cloud_density(f.eye.xz + d.xz * ((f.cloud.w - f.eye.y) / d.y));
         }
         atmosphere = sky_color(d, true, cloud);
