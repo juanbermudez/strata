@@ -18,16 +18,23 @@
         let dim = vec2i(textureDimensions(half_gbuf));
         let pixel = i.uv * vec2f(dim) - 0.5;
         let base = vec2i(floor(pixel));
-        let uv = fract(pixel);
+        let uv = mix(vec2f(0.36), vec2f(0.64), fract(pixel));
         ratios = vec2f(0.);
         local = vec3f(0.);
         var total = 0.;
         for (var j = 0; j < 4; j++) {
             let off = vec2i(j & 1, j >> 1);
-            let xy = clamp(base+off, vec2i(0), dim-1);
-            let dz = abs(textureLoad(half_gbuf, xy, 0).r - z) / max(z * 0.06, 0.12);
-            let bilinear = mix(1.-uv, uv, vec2f(off));
-            let w = bilinear.x * bilinear.y / (1.+dz*dz*16.);
+            let xy = clamp(base + off, vec2i(0), dim - 1);
+            let sz = textureLoad(half_gbuf, xy, 0).r;
+            let s_sky = media_sky_depth(sz);
+            let bilinear = mix(1. - uv, uv, vec2f(off));
+            var w = bilinear.x * bilinear.y;
+            if sky != s_sky {
+                w *= 1e-5;
+            } else if !sky {
+                let dz = abs(sz - z) / max(z * 0.08, 0.20);
+                w /= 1. + dz * dz * 12.;
+            }
             ratios += w * textureLoad(src_tex, xy, 0).rg;
             local += w * textureLoad(extra_tex, xy, 0).rgb;
             total += w;

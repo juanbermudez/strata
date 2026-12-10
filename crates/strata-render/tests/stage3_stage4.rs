@@ -1824,4 +1824,110 @@ mod environment_regressions {
             "highlight pixel counts={area:?}"
         );
     }
+
+    #[test]
+    fn volumetric_spotlight_and_lamp_beams_have_smooth_spatial_gradients() {
+        let mut gpu = WgpuRenderer::open().unwrap();
+        let eye = Vec3::new(0., 3., 16.);
+        let mut f = frame(eye, Vec3::new(0., 2., 0.), 0.1, 600.);
+        f.sky.ridge_strength = 0.;
+        f.sky.horizon = Vec3::splat(0.004);
+        f.sky.zenith = Vec3::splat(0.002);
+        f.lighting.sun = Vec3::ZERO;
+        f.optics.volumetric_fog = 0.65;
+        f.sky.media = Some(AtmosphereMedia {
+            haze_extinction: [0.008; 3],
+            ..Default::default()
+        });
+        let spots = [SpotlightDesc {
+            origin: Vec3::new(-7., 2., 0.),
+            direction: Vec3::X,
+            length: 28.,
+            end_radius: 4.5,
+            inner_cone_ratio: 0.42,
+            color: Vec3::new(0.92, 0.96, 1.05),
+            intensity: 2400.,
+            density: 0.,
+        }];
+        let points = [PointLight3D {
+            position_radius: [0., 2., 0., 12.],
+            color_intensity: [1.0, 0.72, 0.35, 320.],
+            ..Default::default()
+        }];
+        let ripple_ratio = |pixels: &[u8]| -> (f64, f64) {
+            let luma_at = |x: u32, y: u32| -> f64 {
+                let o = ((y * W + x) * 4) as usize;
+                0.2126 * f64::from(pixels[o])
+                    + 0.7152 * f64::from(pixels[o + 1])
+                    + 0.0722 * f64::from(pixels[o + 2])
+            };
+            let (mut sum, mut second_diff, mut n) = (0.0, 0.0, 0.0);
+            for y in 46..62 {
+                for x in 70..122 {
+                    let c = luma_at(x, y);
+                    let lap = (0.5 * (luma_at(x - 1, y) + luma_at(x + 1, y)) - c).abs();
+                    sum += c;
+                    second_diff += lap;
+                    n += 1.0;
+                }
+            }
+            let mean = sum / n;
+            (mean, (second_diff / n) / mean.max(1.0))
+        };
+        f.spotlights = &spots;
+        let (spot_mean, spot_ripple) = ripple_ratio(&render(&mut gpu, &f));
+        assert!(
+            spot_mean > 15.0 && spot_ripple < 0.045,
+            "spotlight beam must be bright and free of IGN stippling (mean={spot_mean:.2}, ripple={spot_ripple:.4})"
+        );
+        f.spotlights = &[];
+        f.lights = &points;
+        let (pt_mean, pt_ripple) = ripple_ratio(&render(&mut gpu, &f));
+        assert!(
+            pt_mean > 12.0 && pt_ripple < 0.04,
+            "point light halo must be bright and free of IGN stippling (mean={pt_mean:.2}, ripple={pt_ripple:.4})"
+        );
+    }
+
+    #[test]
+    fn update_float_texture_refreshes_ground_field_live() {
+        let mut gpu = WgpuRenderer::open().unwrap();
+        let floor = box_mesh(
+            &mut gpu,
+            MaterialDesc {
+                color: [0.55, 0.55, 0.55, 1.],
+                roughness: 0.9,
+                ..Default::default()
+            },
+        );
+        let field = gpu
+            .register_float_texture(2, 2, &[0., 1., 0., 1.].repeat(4))
+            .unwrap();
+        let poses = [pose(Mat4::from_scale(Vec3::new(12., 0.2, 12.)))];
+        let ranges = [(floor, 0, 1)];
+        let mut f = frame(Vec3::new(0., 4., 6.), Vec3::ZERO, 0.1, 80.);
+        f.poses = &poses;
+        f.mesh_ranges = &ranges;
+        f.lighting.sun = Vec3::ZERO;
+        f.sky.horizon = Vec3::splat(0.45);
+        f.sky.zenith = Vec3::splat(0.35);
+        f.sky.ambient_scale = 1.5;
+        f.ground_field = Some(GroundFieldDesc {
+            texture: field,
+            origin: [-6., -6.],
+            size: [12., 12.],
+            mean_albedo: [0.1; 3],
+            occluder_height: 8.,
+            occluder_scatter: [0.; 3],
+            eye_ground_height: 0.,
+        });
+        let open = center(&render(&mut gpu, &f));
+        gpu.update_float_texture(field, 2, 2, &[0., 0.12, 0., 1.].repeat(4))
+            .unwrap();
+        let shaded = center(&render(&mut gpu, &f));
+        assert!(
+            open > shaded + 20.0,
+            "live update_float_texture must darken ground_field ambient (open={open:.2}, shaded={shaded:.2})"
+        );
+    }
 }

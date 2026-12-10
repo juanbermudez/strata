@@ -838,6 +838,7 @@ impl Graph {
                     size,
                 );
                 *cur_pixels = pixels;
+                self.invalidate_panorama(id);
                 return Ok(());
             }
         }
@@ -874,6 +875,7 @@ impl Graph {
             ui_style: style,
             backdrop,
         };
+        self.invalidate_panorama(id);
         Ok(())
     }
 

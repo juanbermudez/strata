@@ -222,6 +222,13 @@ impl Pipeline<'_> {
                     g::CompareFunction::Always
                 } else if self.fragment == Some("decal_fs") {
                     g::CompareFunction::GreaterEqual
+                } else if !write
+                    && matches!(
+                        self.fragment,
+                        Some("pbr_opaque" | "terrain" | "terrain_layered")
+                    )
+                {
+                    g::CompareFunction::Equal
                 } else {
                     g::CompareFunction::LessEqual
                 },

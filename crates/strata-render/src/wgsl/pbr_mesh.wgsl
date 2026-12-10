@@ -16,9 +16,6 @@ fn wind_position(v: Vertex, i: u32) -> vec3f {
 @vertex fn mesh_wind(v: Vertex, @builtin(instance_index) i: u32) -> Vary {
     return mesh_at(v, i, wind_position(v, i));
 }
-@vertex fn depth_alpha_vertex_wind(v: Vertex, @builtin(instance_index) i: u32) -> Vary {
-    return mesh_at(v, i, wind_position(v, i));
-}
 @vertex fn shadow_alpha_vertex_wind(v: Vertex, @builtin(instance_index) i: u32) -> ShadowAlphaVary {
     return shadow_alpha_at(v, vec4f(wind_position(v, i), 1.));
 }
@@ -358,14 +355,6 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
 
 @fragment fn pbr_opaque(i: Vary) -> Output {
     let tex = textureSample(albedo, surf_sampler, i.uv);
-    return shade_core(i, false, tex);
-}
-
-@fragment fn pbr_cutout(i: Vary) -> Output {
-    let tex = textureSample(albedo, surf_sampler, i.uv);
-    if mat.maps.w > 0.0 && tex.a < mat.maps.w {
-        discard;
-    }
     return shade_core(i, false, tex);
 }
 

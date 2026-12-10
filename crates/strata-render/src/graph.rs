@@ -371,12 +371,12 @@ impl Pipes {
                 )
             };
             let opaque_fs = if mirror { "pbr_mirror" } else { "pbr_opaque" };
-            let cutout_fs = if mirror { "pbr_mirror" } else { "pbr_cutout" };
+            let cutout_fs = if mirror { "pbr_mirror" } else { "pbr_opaque" };
             let write_depth = mirror;
             WorldPipes {
                 depth_prepass: build("mesh", None, &[], s, Some(true), Some(b), None),
                 depth_prepass_cutout: build(
-                    "depth_alpha_vertex_wind",
+                    "mesh_wind",
                     Some("depth_alpha_fs"),
                     &[],
                     s,
