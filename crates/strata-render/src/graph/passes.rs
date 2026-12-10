@@ -1416,7 +1416,7 @@ impl Graph {
                         &camera,
                         &local,
                         &targets.exterior,
-                        &targets.exterior,
+                        dummy,
                         &targets.near,
                         srgb_pipes,
                         &mut counts,
@@ -1440,9 +1440,13 @@ impl Graph {
             let mut p = begin(e, "UI", &color(out, g::LoadOp::Load), None);
             p.set_pipeline(&dest_pipes.ui);
             for (i, ui) in f.ui_overlays.iter().enumerate() {
-                let [x, y, w, h] = ui.rect;
-                let m = Mat4::from_translation(Vec3::new(2. * x + w - 1., 1. - 2. * y - h, 0.))
-                    * Mat4::from_scale(Vec3::new(w, h, 1.));
+                let m = if let Some(corners) = ui.corners {
+                    quad_homography_matrix(corners)
+                } else {
+                    let [x, y, w, h] = ui.rect;
+                    Mat4::from_translation(Vec3::new(2. * x + w - 1., 1. - 2. * y - h, 0.))
+                        * Mat4::from_scale(Vec3::new(w, h, 1.))
+                };
                 let group = self.quad_group(d, q, 14 + i, m, ui.tint, ui.texture, f.sky.time);
                 p.set_bind_group(0, &group, &[]);
                 counts.simple(&mut p, 6);
@@ -1505,3 +1509,50 @@ const IDENTITY: PoseInstance80B = PoseInstance80B {
     meta0: [0.; 4],
     meta1: [0.; 4],
 };
+
+/// Closed-form 2D projective homography mapping `ui_compose.wgsl`'s unit quad `[-1, 1]^2`
+/// (`uv=(0,0)->TL, (1,0)->TR, (1,1)->BR, (0,1)->BL`) onto arbitrary convex normalized screen
+/// corners `[TL, TR, BR, BL]` with hardware perspective-correct UV interpolation.
+fn quad_homography_matrix(corners: [[f32; 2]; 4]) -> Mat4 {
+    let to_ndc = |p: [f32; 2]| (2.0 * p[0] - 1.0, 1.0 - 2.0 * p[1]);
+    let (x3, y3) = to_ndc(corners[0]); // TL -> p = (-1,  1) -> (u=0, v=1)
+    let (x2, y2) = to_ndc(corners[1]); // TR -> p = ( 1,  1) -> (u=1, v=1)
+    let (x1, y1) = to_ndc(corners[2]); // BR -> p = ( 1, -1) -> (u=1, v=0)
+    let (x0, y0) = to_ndc(corners[3]); // BL -> p = (-1, -1) -> (u=0, v=0)
+
+    let dx1 = x1 - x2;
+    let dx2 = x3 - x2;
+    let dx3 = x0 - x1 + x2 - x3;
+    let dy1 = y1 - y2;
+    let dy2 = y3 - y2;
+    let dy3 = y0 - y1 + y2 - y3;
+    let det = dx1 * dy2 - dx2 * dy1;
+    let (g, h) = if det.abs() > 1e-8 {
+        (
+            (dx3 * dy2 - dx2 * dy3) / det,
+            (dx1 * dy3 - dx3 * dy1) / det,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let a = x1 - x0 + g * x1;
+    let b = x3 - x0 + h * x3;
+    let c = x0;
+    let d = y1 - y0 + g * y1;
+    let e = y3 - y0 + h * y3;
+    let f = y0;
+
+    let m_uv = Mat4::from_cols(
+        Vec4::new(a, d, 0.0, g),
+        Vec4::new(b, e, 0.0, h),
+        Vec4::Z,
+        Vec4::new(c, f, 0.0, 1.0),
+    );
+    let m_ndc_to_uv = Mat4::from_cols(
+        Vec4::new(0.5, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, 0.5, 0.0, 0.0),
+        Vec4::Z,
+        Vec4::new(0.5, 0.5, 0.0, 1.0),
+    );
+    m_uv * m_ndc_to_uv
+}

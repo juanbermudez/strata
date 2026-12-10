@@ -140,11 +140,7 @@ fn retina_scale_upscaling_preserves_native_ui_sharpness_and_msaa_modes() {
     );
     let poses = [pose(Mat4::IDENTITY)];
     let ranges = [(mesh, 0, 1)];
-    let ui = [UiOverlayQuad {
-        rect: [0.0, 0.0, 1.0, 1.0],
-        texture: hud_tex,
-        tint: [1.0; 4],
-    }];
+    let ui = [UiOverlayQuad::new([0.0, 0.0, 1.0, 1.0], hud_tex, [1.0; 4])];
 
     // 1. Upscaled 3D scene (no cockpit) + native HUD with 1x MSAA & 0 GPU validation errors.
     let mut frame = FramePacket::scene(cam);

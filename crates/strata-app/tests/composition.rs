@@ -68,11 +68,7 @@ fn svg_displays_and_canvas_blend_over_a_pbr_frame() {
 
     let mut hud = VectorCanvas::new(W, H).unwrap();
     let handle = gpu.upload_ui_rgba_texture(W, H, hud.pixels()).unwrap();
-    let overlays = [UiOverlayQuad {
-        texture: handle,
-        rect: [0., 0., 1., 1.],
-        tint: [1.; 4],
-    }];
+    let overlays = [UiOverlayQuad::new([0., 0., 1., 1.], handle, [1.; 4])];
     frame.ui_overlays = &overlays;
     hud.fill_rect(
         Rect::from_xywh(0., 32., W as f32, 1.).unwrap(),
@@ -123,11 +119,7 @@ fn gpu_ui_surface_styles_shade_crt_holographic_and_metallic_overlays() {
 
     let tex = gpu.upload_ui_rgba_texture(W, H, canvas.pixels()).unwrap();
     assert_eq!(gpu.ui_texture_style(tex).unwrap(), UiSurfaceStyle::Standard);
-    let overlays = [UiOverlayQuad {
-        texture: tex,
-        rect: [0., 0., 1., 1.],
-        tint: [1.; 4],
-    }];
+    let overlays = [UiOverlayQuad::new([0., 0., 1., 1.], tex, [1.; 4])];
     frame.ui_overlays = &overlays;
     let standard_frame = gpu.render_offscreen_rgba(&frame, W, H).unwrap();
 
@@ -162,4 +154,35 @@ fn gpu_ui_surface_styles_shade_crt_holographic_and_metallic_overlays() {
     let holo_frame = gpu.render_offscreen_rgba(&frame, W, H).unwrap();
     assert_ne!(pixel(&holo_frame, 2, 2), pixel(&base_sky, 2, 2));
     assert_ne!(holo_frame, metallic_frame);
+
+    // FlatLcd shades opaque matte LCD panels cleanly without distorting transparent borders.
+    gpu.set_ui_texture_style(tex, UiSurfaceStyle::FlatLcd).unwrap();
+    let lcd_frame = gpu.render_offscreen_rgba(&frame, W, H).unwrap();
+    assert_eq!(pixel(&lcd_frame, 2, 2), pixel(&base_sky, 2, 2));
+    assert_ne!(pixel(&lcd_frame, 64, 32), pixel(&base_sky, 64, 32));
+    assert_ne!(lcd_frame, metallic_frame);
+
+    // LightBloom emits pure additive blurred light (alpha=0) without darkening unlit sky pixels.
+    gpu.set_ui_texture_style(tex, UiSurfaceStyle::LightBloom).unwrap();
+    let bloom_frame = gpu.render_offscreen_rgba(&frame, W, H).unwrap();
+    assert_eq!(pixel(&bloom_frame, 2, 2), pixel(&base_sky, 2, 2));
+    let lit = pixel(&bloom_frame, 64, 32);
+    let sky = pixel(&base_sky, 64, 32);
+    assert!(
+        lit[0] >= sky[0] && lit[1] >= sky[1] && lit[2] >= sky[2] && lit != sky,
+        "LightBloom should additively brighten center: lit={lit:?} sky={sky:?}"
+    );
+
+    // Perspective 4-corner homography maps quad strictly inside its target trapezoid.
+    gpu.set_ui_texture_style(tex, UiSurfaceStyle::FlatLcd).unwrap();
+    gpu.update_rgba_texture(tex, W, H, canvas.pixels()).unwrap();
+    let trap = [UiOverlayQuad::perspective(
+        [[0.30, 0.25], [0.70, 0.25], [0.85, 0.85], [0.15, 0.85]],
+        tex,
+        [1.0; 4],
+    )];
+    frame.ui_overlays = &trap;
+    let trap_frame = gpu.render_offscreen_rgba(&frame, W, H).unwrap();
+    assert_eq!(pixel(&trap_frame, 4, 4), pixel(&base_sky, 4, 4));
+    assert_ne!(pixel(&trap_frame, 64, 36), pixel(&base_sky, 64, 36));
 }

@@ -419,11 +419,7 @@ fn neutral_probe_station() {
         ),
         texture: crt,
     }];
-    let ui = [UiOverlayQuad {
-        rect: [0.82, 0.92, 0.13, 0.045],
-        texture: hud,
-        tint: [1.; 4],
-    }];
+    let ui = [UiOverlayQuad::new([0.82, 0.92, 0.13, 0.045], hud, [1.; 4])];
     let atmosphere = RgbaImage::from_fn(896, 500, |x, y| {
         let u = x as f32 / 896.;
         let v = y as f32 / 500.;

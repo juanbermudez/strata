@@ -14,6 +14,12 @@ pub enum UiSurfaceStyle {
     HolographicGlass = 2,
     /// Brushed armored metallic surface with subtle diagonal sheen and edge crispness.
     MetallicBezel = 3,
+    /// Flat recessed matte industrial LCD/LED matrix display with subtle dot-matrix pitch,
+    /// inner bezel shadow, tight LED halation, and anti-glare diffuse sheen (zero barrel warp).
+    FlatLcd = 4,
+    /// Soft Gaussian-blurred additive light projection (`alpha = 0` premultiplied additive)
+    /// for backlit indicator lamps, switch halos, bezel bounce light, and interior flash spill.
+    LightBloom = 5,
 }
 
 impl UiSurfaceStyle {
@@ -43,6 +49,18 @@ impl UiSurfaceStyle {
                 intensity: 0.75,
                 curvature: 0.0,
                 glow: 0.85,
+            },
+            Self::FlatLcd => UiSurfaceParams {
+                style: Self::FlatLcd,
+                intensity: 0.72,
+                curvature: 0.55,
+                glow: 0.88,
+            },
+            Self::LightBloom => UiSurfaceParams {
+                style: Self::LightBloom,
+                intensity: 1.0,
+                curvature: 1.0,
+                glow: 1.15,
             },
         }
     }

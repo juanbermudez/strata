@@ -142,24 +142,95 @@ fn sample_clamped(uv: vec2f) -> vec4f {
     }
 
     // 3: MetallicBezel — brushed diagonal sheen & subtle edge crispness preserving silhouette alpha.
-    if (base.a <= 0.001) {
-        return vec4f(0.0);
-    }
-    let avg4 = 0.25 * (
-        sample_clamped(v.uv + vec2f(texel.x, 0.0))
-        + sample_clamped(v.uv - vec2f(texel.x, 0.0))
-        + sample_clamped(v.uv + vec2f(0.0, texel.y))
-        + sample_clamped(v.uv - vec2f(0.0, texel.y))
-    );
-    let alpha_coherence = smoothstep(0.65, 0.98, avg4.a);
-    let sharpen = (base.rgb - avg4.rgb) * (0.16 * intensity * alpha_coherence);
+    if (style_id < 3.5) {
+        if (base.a <= 0.001) {
+            return vec4f(0.0);
+        }
+        let avg4 = 0.25 * (
+            sample_clamped(v.uv + vec2f(texel.x, 0.0))
+            + sample_clamped(v.uv - vec2f(texel.x, 0.0))
+            + sample_clamped(v.uv + vec2f(0.0, texel.y))
+            + sample_clamped(v.uv - vec2f(0.0, texel.y))
+        );
+        let alpha_coherence = smoothstep(0.65, 0.98, avg4.a);
+        let sharpen = (base.rgb - avg4.rgb) * (0.16 * intensity * alpha_coherence);
 
-    let brush = sin(v.uv.x * dims.x * 0.55 + v.uv.y * dims.y * 2.1) * 0.0035 * intensity;
-    let diag_band = clamp(1.0 - abs((v.uv.x * 0.65 + v.uv.y * 0.35) - 0.38) * 2.1, 0.0, 1.0);
-    let sheen = pow(diag_band, 2.4) * 0.028 * glow_boost;
-    let out_rgb = max(
-        base.rgb + sharpen + vec3f(0.76, 0.85, 0.94) * (sheen + brush) * base.a,
-        vec3f(0.0),
+        let brush = sin(v.uv.x * dims.x * 0.55 + v.uv.y * dims.y * 2.1) * 0.0035 * intensity;
+        let diag_band = clamp(1.0 - abs((v.uv.x * 0.65 + v.uv.y * 0.35) - 0.38) * 2.1, 0.0, 1.0);
+        let sheen = pow(diag_band, 2.4) * 0.028 * glow_boost;
+        let out_rgb = max(
+            base.rgb + sharpen + vec3f(0.76, 0.85, 0.94) * (sheen + brush) * base.a,
+            vec3f(0.0),
+        );
+        return vec4f(out_rgb, base.a) * quad.tint;
+    }
+
+    // 4: FlatLcd — physically flat recessed matte industrial LCD/LED matrix display.
+    //    Zero barrel curvature, fine pixel dot-matrix lattice, recessed inner bezel shadow,
+    //    tight luminous LED halation, and subtle matte anti-glare diffuse sheen.
+    if (style_id < 4.5) {
+        if (base.a <= 0.001) {
+            return vec4f(0.0);
+        }
+        let d1 = texel * 1.15;
+        let d2 = texel * 2.25;
+        let near = 0.25 * (
+            sample_clamped(v.uv + vec2f(d1.x, 0.0))
+            + sample_clamped(v.uv - vec2f(d1.x, 0.0))
+            + sample_clamped(v.uv + vec2f(0.0, d1.y))
+            + sample_clamped(v.uv - vec2f(0.0, d1.y))
+        );
+        let far = 0.25 * (
+            sample_clamped(v.uv + vec2f(d2.x, d2.y))
+            + sample_clamped(v.uv + vec2f(-d2.x, d2.y))
+            + sample_clamped(v.uv + vec2f(d2.x, -d2.y))
+            + sample_clamped(v.uv + vec2f(-d2.x, -d2.y))
+        );
+        let halo_tap = near * 0.68 + far * 0.32;
+        let halo_lum = dot(halo_tap.rgb, vec3f(0.2126, 0.7152, 0.0722));
+        let halo_gain = 0.26 * glow_boost * smoothstep(0.03, 0.36, halo_lum);
+
+        // Crisp subtle 2D LCD subpixel dot-matrix pitch (stays clean at Retina & 1080p).
+        let px_freq_x = clamp(dims.x * 0.50, 96.0, 260.0);
+        let px_freq_y = clamp(dims.y * 0.50, 64.0, 220.0);
+        let grid_x = 0.945 + 0.055 * (0.5 + 0.5 * cos(v.uv.x * px_freq_x * 6.2831853));
+        let grid_y = 0.935 + 0.065 * (0.5 + 0.5 * cos(v.uv.y * px_freq_y * 6.2831853));
+        let matrix = mix(1.0, grid_x * grid_y, intensity);
+
+        // Recessed 4-edge inner bezel depth shadow (stronger on top & left walls).
+        let edge_l = smoothstep(0.0, 0.038, v.uv.x);
+        let edge_r = smoothstep(0.0, 0.028, 1.0 - v.uv.x);
+        let edge_t = smoothstep(0.0, 0.052, v.uv.y);
+        let edge_b = smoothstep(0.0, 0.030, 1.0 - v.uv.y);
+        let bezel_ao = mix(1.0, 0.62 + 0.38 * (edge_l * edge_r * edge_t * edge_b), intensity);
+
+        // Broad matte anti-glare diffused ambient reflection across flat glass.
+        let glare_band = clamp(1.0 - abs((v.uv.x * 0.52 + v.uv.y * 0.85) - 0.30) * 1.45, 0.0, 1.0);
+        let matte_sheen = glare_band * glare_band * 0.014 * param_z;
+
+        // Faint physical backlight glow floor so off-pixels read as dark recessed LCD substrate.
+        let lcd_floor = vec3f(0.0035, 0.0055, 0.0062) * intensity;
+        let lit = (base.rgb + halo_tap.rgb * halo_gain + lcd_floor * base.a) * matrix;
+        let out_rgb = (lit + vec3f(0.72, 0.84, 0.90) * matte_sheen * base.a) * bezel_ao;
+        return vec4f(out_rgb, base.a) * quad.tint;
+    }
+
+    // 5: LightBloom — multi-tap Gaussian-blurred pure additive light projection (alpha = 0).
+    let r1 = texel * (1.6 + 1.8 * param_z);
+    let r2 = texel * (3.4 + 3.6 * param_z);
+    let c_mid = base.rgb * 0.24;
+    let ring1 = 0.11 * (
+        sample_clamped(v.uv + vec2f(r1.x, 0.0)).rgb
+        + sample_clamped(v.uv - vec2f(r1.x, 0.0)).rgb
+        + sample_clamped(v.uv + vec2f(0.0, r1.y)).rgb
+        + sample_clamped(v.uv - vec2f(0.0, r1.y)).rgb
     );
-    return vec4f(out_rgb, base.a) * quad.tint;
+    let ring2 = 0.08 * (
+        sample_clamped(v.uv + vec2f(r2.x, r2.y)).rgb
+        + sample_clamped(v.uv + vec2f(-r2.x, r2.y)).rgb
+        + sample_clamped(v.uv + vec2f(r2.x, -r2.y)).rgb
+        + sample_clamped(v.uv + vec2f(-r2.x, -r2.y)).rgb
+    );
+    let blurred = (c_mid + ring1 + ring2) * intensity * glow_boost;
+    return vec4f(blurred * quad.tint.rgb, 0.0);
 }

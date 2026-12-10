@@ -162,11 +162,39 @@ pub struct CockpitPassDesc<'a> {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct UiOverlayQuad {
-    /// Top-left origin, normalized x, y, width, height.
+    /// Top-left origin, normalized x, y, width, height (used when `corners` is `None`).
     pub rect: [f32; 4],
+    /// Optional 4-corner normalized screen coordinates `[TL, TR, BR, BL]` for exact GPU
+    /// projective perspective homography compositing onto angled surfaces/bezels.
+    pub corners: Option<[[f32; 2]; 4]>,
     pub texture: TextureHandle,
     /// Linear premultiplied tint; texture RGB must also be premultiplied in linear space.
     pub tint: [f32; 4],
+}
+impl UiOverlayQuad {
+    /// Axis-aligned screen-space overlay quad from normalized `[x, y, w, h]`.
+    pub const fn new(rect: [f32; 4], texture: TextureHandle, tint: [f32; 4]) -> Self {
+        Self {
+            rect,
+            corners: None,
+            texture,
+            tint,
+        }
+    }
+
+    /// Projective 4-corner overlay quad from normalized top-left screen `[TL, TR, BR, BL]`.
+    pub const fn perspective(
+        corners: [[f32; 2]; 4],
+        texture: TextureHandle,
+        tint: [f32; 4],
+    ) -> Self {
+        Self {
+            rect: [0.0; 4],
+            corners: Some(corners),
+            texture,
+            tint,
+        }
+    }
 }
 pub type UiQuadDraw = UiOverlayQuad;
 

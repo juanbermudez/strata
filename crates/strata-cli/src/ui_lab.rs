@@ -303,67 +303,63 @@ fn render_showcase(
 
     let overlays = [
         // Top floating gunmetal compass header
-        UiOverlayQuad {
-            rect: [0.0, 0.0, 1.0, 82.0 / BASE_H],
-            texture: header_tex,
-            tint: [1.0; 4],
-        },
+        UiOverlayQuad::new([0.0, 0.0, 1.0, 82.0 / BASE_H], header_tex, [1.0; 4]),
         // Left holographic telemetry + keycap card
-        UiOverlayQuad {
-            rect: [24.0 / BASE_W, 96.0 / BASE_H, 286.0 / BASE_W, 326.0 / BASE_H],
-            texture: left_holo_tex,
-            tint: [1.0; 4],
-        },
+        UiOverlayQuad::new(
+            [24.0 / BASE_W, 96.0 / BASE_H, 286.0 / BASE_W, 326.0 / BASE_H],
+            left_holo_tex,
+            [1.0; 4],
+        ),
         // Right holographic M-PAD + 3-tier node graph
-        UiOverlayQuad {
-            rect: [
+        UiOverlayQuad::new(
+            [
                 942.0 / BASE_W,
                 96.0 / BASE_H,
                 314.0 / BASE_W,
                 326.0 / BASE_H,
             ],
-            texture: right_holo_tex,
-            tint: [1.0; 4],
-        },
+            right_holo_tex,
+            [1.0; 4],
+        ),
         // Center dynamic aiming reticle
-        UiOverlayQuad {
-            rect: [
+        UiOverlayQuad::new(
+            [
                 448.0 / BASE_W,
                 148.0 / BASE_H,
                 384.0 / BASE_W,
                 268.0 / BASE_H,
             ],
-            texture: reticle_tex,
-            tint: [1.0; 4],
-        },
+            reticle_tex,
+            [1.0; 4],
+        ),
         // Lower 3-bay armored beveled console
-        UiOverlayQuad {
-            rect: [0.0, 436.0 / BASE_H, 1.0, 284.0 / BASE_H],
-            texture: console_tex,
-            tint: [1.0; 4],
-        },
+        UiOverlayQuad::new(
+            [0.0, 436.0 / BASE_H, 1.0, 284.0 / BASE_H],
+            console_tex,
+            [1.0; 4],
+        ),
         // Left Bay CRT schematic (GPU CrtPhosphor)
-        UiOverlayQuad {
-            rect: [
+        UiOverlayQuad::new(
+            [
                 30.0 / BASE_W,
                 (436.0 + 40.0) / BASE_H,
                 368.0 / BASE_W,
                 156.0 / BASE_H,
             ],
-            texture: crt_left_tex,
-            tint: [1.0; 4],
-        },
+            crt_left_tex,
+            [1.0; 4],
+        ),
         // Right Bay CRT tactical radar (GPU CrtPhosphor)
-        UiOverlayQuad {
-            rect: [
+        UiOverlayQuad::new(
+            [
                 882.0 / BASE_W,
                 (436.0 + 40.0) / BASE_H,
                 368.0 / BASE_W,
                 188.0 / BASE_H,
             ],
-            texture: crt_right_tex,
-            tint: [1.0; 4],
-        },
+            crt_right_tex,
+            [1.0; 4],
+        ),
     ];
 
     let aspect = width as f32 / height as f32;

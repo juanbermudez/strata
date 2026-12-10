@@ -1028,11 +1028,7 @@ fn ui_lines_keep_pixel_width_after_upscale_and_draw_over_quads() {
         0.1,
         10.,
     ));
-    let quad = [UiOverlayQuad {
-        rect: [0., 0., 1., 1.],
-        texture: black,
-        tint: [1.; 4],
-    }];
+    let quad = [UiOverlayQuad::new([0., 0., 1., 1.], black, [1.; 4])];
     f.ui_overlays = &quad;
     let lines = [
         UiLine2D {
