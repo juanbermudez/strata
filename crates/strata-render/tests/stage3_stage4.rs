@@ -2059,4 +2059,246 @@ mod environment_regressions {
             "unshadowed cone_volume pass must be bright and smooth without IGN shimmer (mean={u_mean:.2}, ripple={u_ripple:.4})"
         );
     }
+
+    #[test]
+    fn chase_flashlight_beam_has_no_ign_checkerboard_over_ground() {
+        let mut gpu = WgpuRenderer::open().unwrap();
+        let floor = box_mesh(
+            &mut gpu,
+            MaterialDesc {
+                color: [0.08, 0.09, 0.08, 1.0],
+                roughness: 0.92,
+                ..Default::default()
+            },
+        );
+        let poses = [pose(
+            Mat4::from_translation(Vec3::new(0., -0.5, -35.))
+                * Mat4::from_scale(Vec3::new(160., 1., 160.)),
+        )];
+        let ranges = [(floor, 0, 1)];
+        let mut f = frame(Vec3::new(-3.2, 6.2, 8.0), Vec3::new(2.0, 1.2, -32.0), 0.1, 600.);
+        f.poses = &poses;
+        f.mesh_ranges = &ranges;
+        f.sky.ridge_strength = 0.;
+        f.sky.horizon = Vec3::splat(0.004);
+        f.sky.zenith = Vec3::splat(0.002);
+        f.lighting.sun = Vec3::ZERO;
+        f.sky.weather.rain_intensity = 0.8;
+        f.optics.volumetric_fog = 0.72;
+        f.sky.media = Some(AtmosphereMedia {
+            haze_extinction: [0.008; 3],
+            ..Default::default()
+        });
+        let beam = [SpotlightDesc {
+            origin: Vec3::new(-0.8, 3.6, 1.5),
+            direction: Vec3::new(0.14, -0.09, -0.985).normalize(),
+            length: 80.,
+            end_radius: 15.0,
+            inner_cone_ratio: 0.42,
+            color: Vec3::new(0.92, 0.97, 1.12),
+            intensity: 16500.,
+            density: 0.16,
+        }];
+        f.spotlights = &beam;
+        let pixels = render(&mut gpu, &f);
+
+        let ign = |x: f64, y: f64| -> f64 {
+            let a = (0.06711056 * x + 0.00583715 * y).fract();
+            (52.9829189 * a).fract()
+        };
+        let luma_at = |x: u32, y: u32| -> f64 {
+            let o = ((y * W + x) * 4) as usize;
+            0.2126 * f64::from(pixels[o])
+                + 0.7152 * f64::from(pixels[o + 1])
+                + 0.0722 * f64::from(pixels[o + 2])
+        };
+
+        let (mut sum, mut lap, mut n) = (0.0, 0.0, 0.0);
+        let mut res = Vec::new();
+        let mut ign_full = Vec::new();
+        let mut ign_half = Vec::new();
+        for y in 42..72 {
+            for x in 68..126 {
+                let c = luma_at(x, y);
+                let hp = c
+                    - 0.25
+                        * (luma_at(x - 1, y)
+                            + luma_at(x + 1, y)
+                            + luma_at(x, y - 1)
+                            + luma_at(x, y + 1));
+                sum += c;
+                lap += (0.5 * (luma_at(x - 1, y) + luma_at(x + 1, y)) - c).abs();
+                n += 1.0;
+                res.push(hp);
+                ign_full.push(ign(f64::from(x) + 0.5, f64::from(y) + 0.5) - 0.5);
+                ign_half.push(ign(f64::from(x / 2) + 0.5, f64::from(y / 2) + 0.5) - 0.5);
+            }
+        }
+        let corr = |a: &[f64], b: &[f64]| -> f64 {
+            let ma = a.iter().sum::<f64>() / a.len() as f64;
+            let mb = b.iter().sum::<f64>() / b.len() as f64;
+            let num: f64 = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| (x - ma) * (y - mb))
+                .sum();
+            let da = a.iter().map(|x| (x - ma).powi(2)).sum::<f64>().sqrt();
+            let db = b.iter().map(|y| (y - mb).powi(2)).sum::<f64>().sqrt();
+            num / (da * db).max(1e-12)
+        };
+        let mean = sum / n;
+        let ripple = (lap / n) / mean.max(1.0);
+        let c_full = corr(&res, &ign_full);
+        let c_half = corr(&res, &ign_half);
+        assert!(
+            mean > 25.0 && ripple < 0.025,
+            "chase flashlight beam over ground must be bright and smooth (mean={mean:.2}, ripple={ripple:.4})"
+        );
+        assert!(
+            c_full.abs() < 0.15 && c_half.abs() < 0.15,
+            "unbiased equiangular quadrature must prevent IGN checkerboard along chase beam (corr_full={c_full:+.4}, corr_half={c_half:+.4})"
+        );
+    }
+
+    #[test]
+    fn camera_inside_directional_lamp_and_spotlight_cones_stays_finite_and_smooth() {
+        let mut gpu = WgpuRenderer::open().unwrap();
+        let lamps = [
+            PointLight3D {
+                position_radius: [0., 10., 0., 30.],
+                color_intensity: [1.0, 0.62, 0.24, 420.],
+                direction_cos: [0., -1., 0., 0.55],
+            },
+            // Obtuse directional lamp (>180 deg) and degenerate cos_outer=1.0 edge case.
+            PointLight3D {
+                position_radius: [8., 6., -12., 18.],
+                color_intensity: [0.4, 0.7, 1.0, 120.],
+                direction_cos: [0., -1., 0., -0.35],
+            },
+            PointLight3D {
+                position_radius: [-8., 6., -12., 18.],
+                color_intensity: [1.0, 0.2, 0.2, 200.],
+                direction_cos: [0., -1., 0., 1.0],
+            },
+        ];
+        let spot = [SpotlightDesc {
+            origin: Vec3::new(0., 3., 0.),
+            direction: -Vec3::Z,
+            length: 40.,
+            end_radius: 10.,
+            inner_cone_ratio: 0.45,
+            color: Vec3::new(0.92, 0.96, 1.08),
+            intensity: 6000.,
+            density: 0.16,
+        }];
+        let check_view = |gpu: &mut WgpuRenderer, eye: Vec3, target: Vec3, label: &str| {
+            let mut f = frame(eye, target, 0.1, 600.);
+            f.sky.ridge_strength = 0.;
+            f.sky.horizon = Vec3::splat(0.004);
+            f.sky.zenith = Vec3::splat(0.002);
+            f.lighting.sun = Vec3::ZERO;
+            f.optics.volumetric_fog = 0.72;
+            f.sky.media = Some(AtmosphereMedia {
+                haze_extinction: [0.008; 3],
+                ..Default::default()
+            });
+            f.lights = &lamps;
+            f.spotlights = &spot;
+            let pixels = render(gpu, &f);
+            let center_luma = region_luma(&pixels, W, 64, 34, 96, 56);
+            let luma_at = |x: u32, y: u32| -> f64 {
+                let o = ((y * W + x) * 4) as usize;
+                0.2126 * f64::from(pixels[o])
+                    + 0.7152 * f64::from(pixels[o + 1])
+                    + 0.0722 * f64::from(pixels[o + 2])
+            };
+            let (mut lap, mut n) = (0.0, 0.0);
+            for y in 36..54 {
+                for x in 66..94 {
+                    let c = luma_at(x, y);
+                    lap += (0.5 * (luma_at(x - 1, y) + luma_at(x + 1, y)) - c).abs();
+                    n += 1.0;
+                }
+            }
+            let ripple = (lap / n) / center_luma.max(1.0);
+            assert!(
+                center_luma > 5.0 && center_luma < 254.0 && ripple < 0.04,
+                "{label}: camera inside cone must render bright, finite, and smooth (luma={center_luma:.2}, ripple={ripple:.4})"
+            );
+        };
+        // Inside spotlight cone looking forward along +axis (qa > 0, t0 = 0, near-apex h ≈ 0).
+        check_view(&mut gpu, Vec3::new(0.05, 3.05, -2.0), Vec3::new(0., 3., -25.), "inside_spot_fwd");
+        // Inside spotlight cone looking backward straight at apex (qa > 0, da < 0).
+        check_view(&mut gpu, Vec3::new(0.15, 3.1, -6.0), Vec3::new(0., 3., 0.), "inside_spot_rev");
+        // Inside directional lamp cone looking straight up at apex and straight down along +axis.
+        check_view(&mut gpu, Vec3::new(0.1, 6.0, 0.1), Vec3::new(0., 10., 0.), "inside_lamp_up");
+        check_view(&mut gpu, Vec3::new(0.1, 8.5, 0.1), Vec3::new(0., 0., 0.1), "inside_lamp_down");
+    }
+
+    #[test]
+    fn shadowed_spotlight_pillar_occluder_casts_volumetric_shadow_without_banding() {
+        let mut gpu = WgpuRenderer::open().unwrap();
+        let pillar = box_mesh(
+            &mut gpu,
+            MaterialDesc {
+                color: [0.02, 0.02, 0.02, 1.0],
+                roughness: 0.95,
+                ..Default::default()
+            },
+        );
+        // Thin vertical pillar slicing across the center of the beam at x = 2.
+        let poses = [pose(
+            Mat4::from_translation(Vec3::new(2., 2., 0.)) * Mat4::from_scale(Vec3::new(0.6, 12., 1.8)),
+        )];
+        let ranges = [(pillar, 0, 1)];
+        let mut f = frame(Vec3::new(0., 2.5, 22.), Vec3::new(2., 2.0, 0.), 0.1, 600.);
+        f.poses = &poses;
+        f.mesh_ranges = &ranges;
+        f.sky.ridge_strength = 0.;
+        f.sky.horizon = Vec3::splat(0.004);
+        f.sky.zenith = Vec3::splat(0.002);
+        f.lighting.sun = Vec3::ZERO;
+        f.optics.volumetric_fog = 0.72;
+        f.sky.media = Some(AtmosphereMedia {
+            haze_extinction: [0.008; 3],
+            ..Default::default()
+        });
+        let spots = [SpotlightDesc {
+            origin: Vec3::new(-10., 2., 0.),
+            direction: Vec3::X,
+            length: 42.,
+            end_radius: 7.5,
+            inner_cone_ratio: 0.42,
+            color: Vec3::new(0.92, 0.96, 1.08),
+            intensity: 10000.,
+            density: 0.18,
+        }];
+        f.spotlights = &spots;
+        let pixels = render(&mut gpu, &f);
+        let ahead = region_luma(&pixels, W, 38, 40, 72, 54);
+        let behind_shadow = region_luma(&pixels, W, 92, 42, 128, 52);
+        let luma_at = |x: u32, y: u32| -> f64 {
+            let o = ((y * W + x) * 4) as usize;
+            0.2126 * f64::from(pixels[o])
+                + 0.7152 * f64::from(pixels[o + 1])
+                + 0.0722 * f64::from(pixels[o + 2])
+        };
+        let (mut lap, mut n) = (0.0, 0.0);
+        for y in 40..54 {
+            for x in 40..70 {
+                let c = luma_at(x, y);
+                lap += (0.5 * (luma_at(x - 1, y) + luma_at(x + 1, y)) - c).abs();
+                n += 1.0;
+            }
+        }
+        let lit_ripple = (lap / n) / ahead.max(1.0);
+        assert!(
+            ahead > behind_shadow + 15.0 && ahead > 25.0,
+            "pillar occluder must carve a clear volumetric shadow behind it (ahead={ahead:.2}, behind={behind_shadow:.2})"
+        );
+        assert!(
+            lit_ripple < 0.03,
+            "shadowed beam ahead of pillar must remain smooth (ripple={lit_ripple:.4})"
+        );
+    }
 }

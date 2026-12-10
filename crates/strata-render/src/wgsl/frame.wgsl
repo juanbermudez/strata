@@ -568,6 +568,16 @@ fn media_optical_depth(distance: f32, eye_height: f32, hit_height: f32) -> vec3f
         + height_segment(eye, slope, end, d, ramp, false));
 }
 
+fn media_extinction(distance: f32, height: f32) -> vec3f {
+    if f.misc.x == 2. || f.optics.x >= 1.5 { return vec3f(0.); }
+    let haze = max(f.haze.rgb, vec3f(0.));
+    if f.mist.x <= 0. { return haze; }
+    let d = max(distance, 0.);
+    let ramp = select(step(f.mist.z, d), clamp((d - f.mist.z) / f.mist.w, 0., 1.), f.mist.w > 1e-6);
+    let mist = f.mist.x * ramp * exp(-max(height, 0.) / max(f.mist.y, 0.01));
+    return haze + vec3f(mist);
+}
+
 fn media_transmittance(world: vec3f, dist: f32, ground_height: f32) -> vec3f {
     let ground = select(f.horizon.w, ground_height, f.ground_field.z > 0.);
     return exp(-media_optical_depth(dist, f.eye.y - f.ground_tint.w, world.y - ground));
