@@ -37,7 +37,7 @@ struct Frame {
     haze: vec4f,
     mist: vec4f,
     phase: vec4f,
-    media_ambient: vec4f,
+    media_ambient: vec4f, // RGB incident sky light, W enables local light volumes.
     ground_field: vec4f,
     ground_tint: vec4f,
     ground_bounce: vec4f,
@@ -58,16 +58,8 @@ struct Screen {
 }
 
 @vertex fn screen(@builtin(vertex_index) i: u32) -> Screen {
-    return screen_at(i, 0.999999);
-}
-
-@vertex fn media_screen(@builtin(vertex_index) i: u32) -> Screen {
-    return screen_at(i, 1.);
-}
-
-fn screen_at(i: u32, z: f32) -> Screen {
     let uv = vec2f(f32((i<<1u)&2u), f32(i&2u));
-    return Screen(vec4f(uv*vec2f(2, -2)+vec2f(-1, 1), z, 1), uv);
+    return Screen(vec4f(uv*vec2f(2, -2)+vec2f(-1, 1), 0.999999, 1), uv);
 }
 
 fn ray(uv: vec2f) -> vec3f {
@@ -523,6 +515,17 @@ fn sky_color(d: vec3f, screen_filter: bool, cloud: f32) -> vec4f {
     sky = vec4f(mix(sky.rgb, haze, 0.56 * veil), sky.a);
     sky = mix(sky, water, 1.0 - smoothstep(-0.055, -0.006, d.y));
     return mix(original, sky, f.landscape.x);
+}
+
+// Hardware depth is perspective-compressed near the far plane. Resolve it before classifying sky.
+fn linear_view_depth(d: f32) -> f32 {
+    let near = f.viewport.z;
+    let far = f.viewport.w;
+    return near * far / (near + (1. - d) * (far - near));
+}
+
+fn media_sky_depth(z: f32) -> bool {
+    return z >= 0.9985 * f.viewport.w;
 }
 
 fn ground_uv(world: vec3f) -> vec2f {

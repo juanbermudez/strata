@@ -34,7 +34,7 @@ fn view_pos_at(xy: vec2i, max_xy: vec2i, inv_dim: vec2f, d: f32) -> vec3f {
     if d01 < best_d { best_d = d01; best_xy = base + vec2i(0, 1); }
     if d11 < best_d { best_d = d11; best_xy = base + vec2i(1, 1); }
 
-    if best_d >= 0.99999 {
+    if best_d >= 1. {
         return vec4f(f.viewport.w, 0.0, 0.0, 1.0);
     }
 
@@ -63,18 +63,21 @@ fn view_pos_at(xy: vec2i, max_xy: vec2i, inv_dim: vec2f, d: f32) -> vec3f {
     if dot(n, -pc) < 0.0 {
         n = -n;
     }
-    return vec4f(max(-pc.z, f.viewport.z), n);
+    return vec4f(linear_view_depth(best_d), n);
 }
 
 @fragment fn nearest_depth(i: Screen) -> @location(0) vec4f {
     let dim = vec2i(textureDimensions(hw_depth));
     let max_xy = max(dim - vec2i(1), vec2i(0));
-    let d = load_hw_depth(vec2i(i.pos.xy), max_xy);
-    if d >= 0.99999 {
-        return vec4f(0.0, f.viewport.w, 0.0, 1.0);
+    let xy = clamp(vec2i(i.pos.xy), vec2i(0), max_xy);
+    let samples = i32(textureNumSamples(hw_depth));
+    var nearest = 1.;
+    var covered = 0.;
+    for (var s = 0; s < samples; s++) {
+        let d = textureLoad(hw_depth, xy, s);
+        nearest = min(nearest, d);
+        covered += select(0., 1., d < 1.);
     }
-    let near = f.viewport.z;
-    let far = f.viewport.w;
-    let z = (near * far) / max(far - d * (far - near), 1e-6);
-    return vec4f(0.0, clamp(z, near, far), 0.0, 1.0);
+    // Weight additive surface haze by coverage at geometry silhouettes.
+    return vec4f(covered / f32(samples), linear_view_depth(nearest), 0., 1.);
 }

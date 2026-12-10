@@ -312,7 +312,8 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
         let lt_dir = normalize(l + n * 0.35);
         let lt = pow(clamp(dot(v, -lt_dir), 0., 1.), 4.) * 1.6 + 0.14;
         color += base * vec3f(1.85, 1.70, 0.58) * f.sun.rgb * sun_vis * lt * thin / 3.14159;
-        ambient = 0.5 * (ambient + ambient_irradiance(-n, g) * clamp(thin, 0., 1.));
+        let back_weight = 0.45 * clamp(thin, 0., 1.);
+        ambient = mix(ambient, 0.5 * (ambient + ambient_irradiance(-n, g)), back_weight);
     }
 
     color += local_lighting(i.world, n, v, base, metal, rough, i.pos.xy);

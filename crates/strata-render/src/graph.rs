@@ -433,7 +433,7 @@ impl Pipes {
                 }
                 .build(d, &dl, &m.decal),
                 volumetric_upsample: Pipeline {
-                    vertex: "media_screen",
+                    vertex: "screen",
                     fragment: Some("volumetric_upsample"),
                     targets: &pair,
                     samples: s,

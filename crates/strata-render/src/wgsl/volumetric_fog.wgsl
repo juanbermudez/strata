@@ -11,7 +11,8 @@ fn media_noise(pos: vec3f) -> f32 {
 
 @fragment fn volumetric_raymarch(i: Screen) -> VolumeOutput {
     let scene_z = textureLoad(depths, vec2i(i.pos.xy), 0).r;
-    if scene_z >= f.viewport.w * 0.999 {
+    let sky = media_sky_depth(scene_z);
+    if sky && f.media_ambient.w == 0. {
         return VolumeOutput(vec4f(1., 1., 0., 1.), vec4f(0., 0., 0., 1.));
     }
     let r_ws = ray(i.uv);
@@ -36,8 +37,10 @@ fn media_noise(pos: vec3f) -> f32 {
         let dw = max(prev_tr - tr, vec3f(0.));
         let w = dot(dw, vec3f(0.33333333));
         let noise_factor = media_noise(pos);
-        ratios += w * noise_factor * vec2f(shadow_visibility_fast(pos, mid*cos_ray), ground_at(pos).sky_vis);
-        weight += w;
+        if !sky {
+            ratios += w * noise_factor * vec2f(shadow_visibility_fast(pos, mid*cos_ray), ground_at(pos).sky_vis);
+            weight += w;
+        }
         var inscatter = vec3f(0.);
         let lamp = primary_spot_sample(pos);
         if lamp.w > 0.0 {
@@ -72,7 +75,7 @@ fn media_noise(pos: vec3f) -> f32 {
         prev_t = end;
         prev_tr = tr;
     }
-    if dist > limit {
+    if !sky && dist > limit {
         let tr = exp(-media_optical_depth(dist, h0, h1));
         let w = dot(max(prev_tr - tr, vec3f(0.)), vec3f(0.33333333));
         let pos = f.eye.xyz + r_ws * ((limit+dist)*0.5);

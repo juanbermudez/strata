@@ -693,7 +693,11 @@ impl Graph {
             bloom_levels,
             has_shockwave,
         );
-        uniform.media_ambient = (env.ambient_dc * uniform.landscape[2]).extend(0.).into();
+        let local_volumes = f.optics.volumetric_fog > 0.001
+            && (!f.lights.is_empty() || uniform.spot.color_int[3] > 0.);
+        uniform.media_ambient = (env.ambient_dc * uniform.landscape[2])
+            .extend(f32::from(local_volumes))
+            .into();
         if let Some(g) = f.ground_field {
             let sun_horizontal = f.lighting.sun * uniform.sun_dir[1].max(0.);
             uniform.ground_bounce = (Vec3::from(g.mean_albedo)
@@ -1284,6 +1288,7 @@ impl Graph {
                 .transform_vector3(f.lighting.direction)
                 .normalize_or(Vec3::Y);
             cabin_frame.sun_dir = sun.extend(0.).into();
+            cabin_frame.ground_field = [0.; 4];
             let camera = self.frame_binding(
                 d,
                 q,
@@ -1296,7 +1301,7 @@ impl Graph {
             if matches!(f.optics.mode, OpticsMode::Standard) {
                 let world = self.world(
                     d,
-                    ground_view,
+                    &self.default_ground,
                     &self.dummy_depth,
                     &self.dummy_spot_depth,
                     dummy,

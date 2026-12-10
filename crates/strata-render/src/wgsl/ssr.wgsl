@@ -7,16 +7,11 @@
 @group(3) @binding(5) var extra_tex2: texture_2d<f32>;
 
 @fragment fn volumetric_upsample(i: Screen) -> @location(0) vec4f {
-    let z = textureLoad(aux_full, vec2i(i.pos.xy), 0).g;
-    if z >= f.viewport.w * 0.999 || f.optics.x >= 1.5 { discard; }
-    let dir = ray(i.uv);
-    let dist = z / max(-(f.view * vec4f(dir, 0.)).z, 0.0001);
-    let world = f.eye.xyz + dir * dist;
-    var height = f.horizon.w;
-    if f.ground_field.z > 0. && f.mist.x > 0. {
-        height = textureSampleLevel(extra_tex2, lin_sampler, ground_uv(world), 0.).r;
-    }
-    let tr = media_transmittance(world, dist, height);
+    if f.optics.x >= 1.5 { discard; }
+    let depth = textureLoad(aux_full, vec2i(i.pos.xy), 0).rg;
+    let z = depth.g;
+    let sky = media_sky_depth(z) && depth.r == 0.;
+    if sky && f.media_ambient.w == 0. { return vec4f(0.); }
     var ratios: vec2f;
     var local: vec3f;
     if f.stage3.w > 0.001 {
@@ -43,8 +38,17 @@
         ratios = textureLoad(src_tex, vec2i(0), 0).rg;
         local = textureLoad(extra_tex, vec2i(0), 0).rgb;
     }
+    if sky { return vec4f(local, 0.); }
+    let dir = ray(i.uv);
+    let dist = z / max(-(f.view * vec4f(dir, 0.)).z, 0.0001);
+    let world = f.eye.xyz + dir * dist;
+    var height = f.horizon.w;
+    if f.ground_field.z > 0. && f.mist.x > 0. {
+        height = textureSampleLevel(extra_tex2, lin_sampler, ground_uv(world), 0.).r;
+    }
+    let tr = media_transmittance(world, dist, height);
     let sun = f.sun.rgb * media_phase(dot(dir, f.sun_dir.xyz)) * ratios.x;
-    return vec4f((1.-tr) * f.haze.a * (sun + f.media_ambient.rgb * ratios.y) + local, 0.);
+    return vec4f(depth.r * (1.-tr) * f.haze.a * (sun + f.media_ambient.rgb * ratios.y) + local, 0.);
 }
 
 // Half-Res Fast 12-step linear + 3-step binary Screen-Space Reflections (SSR) for wet puddles & glossy surfaces.

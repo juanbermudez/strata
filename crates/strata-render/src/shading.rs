@@ -199,7 +199,7 @@ impl Pipeline<'_> {
                 module: m,
                 entry_point: Some(self.vertex),
                 compilation_options: Default::default(),
-                buffers: if matches!(self.vertex, "screen" | "media_screen" | "vs") {
+                buffers: if matches!(self.vertex, "screen" | "vs") {
                     &[]
                 } else {
                     &buffers
@@ -218,9 +218,7 @@ impl Pipeline<'_> {
             depth_stencil: self.depth.map(|write| g::DepthStencilState {
                 format: DEPTH,
                 depth_write_enabled: write,
-                depth_compare: if self.fragment == Some("volumetric_upsample") {
-                    g::CompareFunction::Greater
-                } else if self.fragment == Some("cone_volume") {
+                depth_compare: if matches!(self.fragment, Some("volumetric_upsample" | "cone_volume")) {
                     g::CompareFunction::Always
                 } else if self.fragment == Some("decal_fs") {
                     g::CompareFunction::GreaterEqual

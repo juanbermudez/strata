@@ -229,13 +229,11 @@ fn cascade_fast(w: vec3f, view_z: f32) -> f32 {
 
 // 3-Cascade Stabilized Shadow Map visibility with 15% smooth cascade transition blending.
 fn visibility(w: vec3f, n: vec3f, nl: f32, view_z: f32, screen_pos: vec2f) -> f32 {
+    if f.misc.x == 2.0 { return 1.; }
     return cloud_shadow(w) * cascade_visibility(w, n, nl, view_z, screen_pos);
 }
 
 fn cascade_visibility(w: vec3f, n: vec3f, nl: f32, view_z: f32, screen_pos: vec2f) -> f32 {
-    if f.misc.x == 2.0 {
-        return 1.0;
-    }
     let s0 = f.shadow_splits.x;
     let s1 = f.shadow_splits.y;
     let s2 = f.shadow_splits.z;
@@ -467,7 +465,7 @@ fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
 struct GroundSample { height: f32, sky_vis: f32, cover: f32 }
 
 fn ground_at(world: vec3f) -> GroundSample {
-    if f.ground_field.z <= 0. { return GroundSample(-10000., 1., 0.); }
+    if f.misc.x == 2.0 || f.ground_field.z <= 0. { return GroundSample(-10000., 1., 0.); }
     let t = textureSampleLevel(ground_tex, clamp_sampler, ground_uv(world), 0.);
     let above = (world.y - t.r) / max(f.sky_occluder.a, 0.01);
     return GroundSample(t.r, mix(t.g, 1., smoothstep(0.6, 1., above)), t.b);
@@ -493,6 +491,6 @@ fn surface_media(world: vec3f, color: vec3f, ground_height: f32) -> vec3f {
 fn specular_aa(n: vec3f, rough: f32) -> f32 {
     let dn = dpdx(n);
     let dm = dpdy(n);
-    let a2 = clamp(rough*rough*rough*rough + min(0.30 * (dot(dn,dn) + dot(dm,dm)), 0.20), 0.0001, 1.);
+    let a2 = clamp(rough*rough*rough*rough + min(0.30 * (dot(dn,dn) + dot(dm,dm)), 0.20), 1e-6, 1.);
     return sqrt(sqrt(a2));
 }

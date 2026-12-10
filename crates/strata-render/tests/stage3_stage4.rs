@@ -1566,3 +1566,262 @@ fn spatial_media_natural_surfaces_and_hdr_grade() {
     })
     .unwrap();
 }
+
+mod environment_regressions {
+    use super::*;
+
+    const W: u32 = 192;
+    const H: u32 = 108;
+
+    fn frame<'a>(eye: Vec3, target: Vec3, near: f32, far: f32) -> FramePacket<'a> {
+        let camera = CameraDesc::perspective(eye, target, 0.8, W as f32 / H as f32, near, far);
+        let mut f = FramePacket::scene(camera);
+        f.optics.bloom = 0.;
+        f.optics.anamorphic = 0.;
+        f.optics.aberration = 0.;
+        f.optics.vignette = 0.;
+        f.optics.gtao_strength = 0.;
+        f.optics.ssr_strength = 0.;
+        f
+    }
+
+    fn render(gpu: &mut WgpuRenderer, f: &FramePacket) -> Vec<u8> {
+        gpu.validated(|g| g.render_offscreen_rgba(f, W, H)).unwrap()
+    }
+
+    fn center(pixels: &[u8]) -> f64 {
+        region_luma(pixels, W, 88, 46, 104, 62)
+    }
+
+    fn box_mesh(gpu: &mut WgpuRenderer, material: MaterialDesc) -> MeshHandle {
+        let mut shape = MeshBuilder::default();
+        shape.add_beveled_box(Vec3::ONE, 0.02);
+        let mat = gpu.register_material(material).unwrap();
+        gpu.register_mesh(shape, mat).unwrap()
+    }
+
+    #[test]
+    fn distant_geometry_keeps_inscatter_in_single_and_multisampled_depth() {
+        let mut gpu = WgpuRenderer::open().unwrap();
+        let wall = box_mesh(
+            &mut gpu,
+            MaterialDesc {
+                color: [0., 0., 0., 1.],
+                ..Default::default()
+            },
+        );
+        let ranges = [(wall, 0, 1)];
+        for samples in [1, 4] {
+            gpu.set_render_scale_config(RenderScaleConfig {
+                msaa_samples: samples,
+                ..Default::default()
+            });
+            for (near, far) in [(0.08, 900.), (0.15, 1400.)] {
+                for fraction in [0.95, 0.998] {
+                    let poses = [pose(
+                        Mat4::from_translation(Vec3::new(0., 0., -fraction * far - 1.))
+                            * Mat4::from_scale(Vec3::new(far, far, 1.)),
+                    )];
+                    let mut f = frame(Vec3::ZERO, -Vec3::Z, near, far);
+                    f.poses = &poses;
+                    f.mesh_ranges = &ranges;
+                    let media = AtmosphereMedia {
+                        haze_extinction: [0.004; 3],
+                        ..Default::default()
+                    };
+                    f.sky.media = Some(AtmosphereMedia {
+                        scatter_albedo: 0.,
+                        ..media
+                    });
+                    let absorbed = center(&render(&mut gpu, &f));
+                    f.sky.media = Some(media);
+                    for volume in [0., 1.] {
+                        f.optics.volumetric_fog = volume;
+                        let luma = center(&render(&mut gpu, &f));
+                        assert!(
+                            luma > absorbed + 50.,
+                            "{samples}x MSAA, z/far={fraction}, far={far}, volume={volume}: absorbing={absorbed}, scattering={luma}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cabin_lighting_ignores_exterior_ground_and_cloud_occlusion() {
+        let mut gpu = WgpuRenderer::open().unwrap();
+        let cabin_mesh = box_mesh(&mut gpu, MaterialDesc::default());
+        let poses = [pose(Mat4::from_translation(-3. * Vec3::Z))];
+        let ranges = [(cabin_mesh, 0, 1)];
+        let eye = Vec3::new(60., 3., 60.);
+        let mut f = frame(eye, eye - Vec3::Z, 0.1, 900.);
+        f.cockpit = Some(CockpitPassDesc {
+            camera: CameraDesc::perspective(
+                Vec3::ZERO,
+                -Vec3::Z,
+                0.8,
+                W as f32 / H as f32,
+                0.05,
+                10.,
+            ),
+            poses: &poses,
+            mesh_ranges: &ranges,
+            lights: &[],
+            canopy: None,
+            canopy_rain: 0.,
+            displays: &[],
+        });
+        f.lighting.sun = Vec3::ZERO;
+        let baseline = center(&render(&mut gpu, &f));
+        assert!(baseline > 10.);
+        let field = gpu
+            .register_float_texture(2, 1, &[0., 0., 0., 1., 0., 1., 0., 1.])
+            .unwrap();
+        f.ground_field = Some(GroundFieldDesc {
+            texture: field,
+            origin: [0., 0.],
+            size: [60., 60.],
+            mean_albedo: [0.; 3],
+            occluder_height: 10.,
+            occluder_scatter: [0.; 3],
+            eye_ground_height: 0.,
+        });
+        let under_cover = center(&render(&mut gpu, &f));
+        assert!(
+            (under_cover - baseline).abs() < 1.,
+            "open={baseline}, ground field={under_cover}"
+        );
+
+        f.lighting.direction = Vec3::new(0.1, 0.5, 1.).normalize();
+        f.lighting.sun = Vec3::splat(3.);
+        let lit = center(&render(&mut gpu, &f));
+        assert!(lit > baseline + 10.);
+        f.sky.cloud_shadow = CloudShadowParams {
+            strength: 1.,
+            coverage: 1.,
+            ..Default::default()
+        };
+        let cloudy = center(&render(&mut gpu, &f));
+        assert!((cloudy - lit).abs() < 1., "clear={lit}, cloudy={cloudy}");
+    }
+
+    #[test]
+    fn local_volumes_cross_the_skyline_without_applying_surface_haze_to_sky() {
+        let mut gpu = WgpuRenderer::open().unwrap();
+        let wall = box_mesh(&mut gpu, MaterialDesc::default());
+        let poses = [pose(
+            Mat4::from_translation(Vec3::new(40., 2., -40.))
+                * Mat4::from_scale(Vec3::new(40., 60., 1.)),
+        )];
+        let ranges = [(wall, 0, 1)];
+        let eye = Vec3::Y * 2.;
+        let mut f = frame(eye, eye - Vec3::Z, 0.1, 500.);
+        f.poses = &poses;
+        f.mesh_ranges = &ranges;
+        f.sky.ridge_strength = 0.;
+        f.sky.horizon = Vec3::splat(0.004);
+        f.sky.zenith = Vec3::splat(0.002);
+        // Explicit media leaves sky-procedural weather inputs fixed in both renders.
+        let clear = render(&mut gpu, &f);
+        f.sky.media = Some(AtmosphereMedia {
+            haze_extinction: [0.03; 3],
+            ..Default::default()
+        });
+        let fog = render(&mut gpu, &f);
+        let sky = |p: &[u8]| region_luma(p, W, 60, 44, 90, 64);
+        let surface = |p: &[u8]| region_luma(p, W, 102, 44, 132, 64);
+        assert!((sky(&fog) - sky(&clear)).abs() < 1.);
+        f.lighting.sun = Vec3::ZERO;
+        let unlit = render(&mut gpu, &f);
+        let points = [PointLight3D {
+            position_radius: [0., 2., -12., 14.],
+            color_intensity: [1., 0.6, 0.3, 80.],
+            ..Default::default()
+        }];
+        let spots = [SpotlightDesc {
+            origin: Vec3::new(-12., 2., -12.),
+            direction: Vec3::X,
+            length: 24.,
+            end_radius: 4.,
+            color: Vec3::ONE,
+            intensity: 320.,
+            density: 0.,
+            inner_cone_ratio: 0.4,
+        }];
+        f.lights = &points;
+        let point = render(&mut gpu, &f);
+        f.lights = &[];
+        f.spotlights = &spots;
+        let spot = render(&mut gpu, &f);
+        for (kind, image) in [("point", point), ("spot", spot)] {
+            let sky_gain = sky(&image) - sky(&unlit);
+            let surface_gain = surface(&image) - surface(&unlit);
+            assert!(
+                sky_gain > 2. && surface_gain > 2.,
+                "{kind}: sky gain={sky_gain}, wall gain={surface_gain}"
+            );
+        }
+    }
+
+    #[test]
+    fn small_subsurface_values_preserve_ambient_brightness() {
+        let mut gpu = WgpuRenderer::open().unwrap();
+        let mut shape = MeshBuilder::default();
+        shape.add_icosphere(1., 3);
+        let poses = [pose(Mat4::IDENTITY)];
+        let brightness = [0., 0.002].map(|subsurface| {
+            let mat = gpu
+                .register_material(MaterialDesc {
+                    subsurface,
+                    roughness: 0.9,
+                    ..Default::default()
+                })
+                .unwrap();
+            let ranges = [(gpu.register_mesh(shape.clone(), mat).unwrap(), 0, 1)];
+            let mut f = frame(4. * Vec3::Z, Vec3::ZERO, 0.1, 50.);
+            f.lighting.sun = Vec3::ZERO;
+            f.poses = &poses;
+            f.mesh_ranges = &ranges;
+            center(&render(&mut gpu, &f))
+        });
+        assert!(
+            brightness[0] > 10. && (brightness[0] - brightness[1]).abs() < 1.,
+            "ambient luma={brightness:?}"
+        );
+    }
+
+    #[test]
+    fn flat_polished_material_has_a_narrower_sun_highlight() {
+        let mut gpu = WgpuRenderer::open().unwrap();
+        let light = Vec3::new(-0.45, 0.75, 0.48).normalize();
+        let viewer = Vec3::new(-light.x, -light.y, light.z);
+        let target = Vec3::Z * 0.2;
+        let poses = [pose(Mat4::from_scale(Vec3::new(6., 6., 0.2)))];
+        let area = [0.045, 0.10].map(|roughness| {
+            let plate = box_mesh(
+                &mut gpu,
+                MaterialDesc {
+                    color: [0.9, 0.9, 0.9, 1.],
+                    roughness,
+                    metallic: 1.,
+                    ..Default::default()
+                },
+            );
+            let ranges = [(plate, 0, 1)];
+            let mut f = frame(target + 8. * viewer, target, 0.1, 50.);
+            f.lighting.direction = light;
+            f.optics.exposure = 0.02;
+            f.poses = &poses;
+            f.mesh_ranges = &ranges;
+            render(&mut gpu, &f)
+                .chunks_exact(4)
+                .filter(|p| p[0] > 128)
+                .count()
+        });
+        assert!(
+            area[0] > 0 && area[0] * 2 < area[1],
+            "highlight pixel counts={area:?}"
+        );
+    }
+}
