@@ -9,7 +9,12 @@ const H: u32 = 120;
 fn open() -> WgpuRenderer {
     let gpu = WgpuRenderer::open().expect("renderer must open for the pixel proof");
     #[cfg(target_os = "macos")]
-    assert_eq!(gpu.adapter.backend, wgpu::Backend::Metal, "{:?}", gpu.adapter);
+    assert_eq!(
+        gpu.adapter.backend,
+        wgpu::Backend::Metal,
+        "{:?}",
+        gpu.adapter
+    );
     gpu
 }
 
@@ -86,7 +91,9 @@ const RIGHT_X: std::ops::Range<u32> = 98..126;
 
 fn handle_index(h: impl std::fmt::Debug) -> usize {
     let s = format!("{h:?}");
-    s.trim_matches(|c: char| !c.is_ascii_digit()).parse().unwrap()
+    s.trim_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .unwrap()
 }
 
 fn substrate() -> SurfaceResponseDesc {
@@ -138,10 +145,7 @@ fn split_mask(gpu: &mut WgpuRenderer) -> TextureHandle {
     gpu.register_response_texture(img, false).unwrap()
 }
 
-fn scene<'a>(
-    poses: &'a [PoseInstance80B],
-    ranges: &'a [MeshRange],
-) -> FramePacket<'a> {
+fn scene<'a>(poses: &'a [PoseInstance80B], ranges: &'a [MeshRange]) -> FramePacket<'a> {
     let mut f = FramePacket::scene(camera());
     f.poses = poses;
     f.mesh_ranges = ranges;
@@ -215,7 +219,9 @@ fn registration_validates_before_insertion_and_keeps_purpose() {
         assert!(gpu
             .update_texture(t, RgbaImage::from_pixel(8, 8, Rgba([1; 4])))
             .is_err());
-        assert!(gpu.update_texture(t, RgbaImage::from_pixel(1, 1, Rgba([1; 4]))).is_err());
+        assert!(gpu
+            .update_texture(t, RgbaImage::from_pixel(1, 1, Rgba([1; 4])))
+            .is_err());
         assert!(gpu.update_rgba_texture(t, 1, 1, &[0, 0, 0, 255]).is_err());
         assert!(gpu.update_float_texture(t, 1, 1, &[0.; 4]).is_err());
     }
@@ -264,14 +270,21 @@ fn endpoints_match_separately_authored_legacy_materials() {
     let meshes = [resp_full, resp_none, legacy_intact, legacy_sub, legacy_mid]
         .map(|m| mesh_for(&mut gpu, m));
     let shot = |gpu: &mut WgpuRenderer, mesh, damage: f32, wear: f32| {
-        let poses = [pose(Mat4::IDENTITY, [0., damage, 0., 0.], [wear, 0., 0., 0.])];
+        let poses = [pose(
+            Mat4::IDENTITY,
+            [0., damage, 0., 0.],
+            [wear, 0., 0., 0.],
+        )];
         let ranges = [(mesh, 0, 1)];
         render(gpu, &scene(&poses, &ranges))
     };
     let intact_ref = shot(&mut gpu, meshes[2], 0., 0.);
     let sub_ref = shot(&mut gpu, meshes[3], 0., 0.);
     let mid_ref = shot(&mut gpu, meshes[4], 0., 0.);
-    assert!(max_diff(&intact_ref, &sub_ref, CENTER_X, CENTER_Y) > 20, "references distinct");
+    assert!(
+        max_diff(&intact_ref, &sub_ref, CENTER_X, CENTER_Y) > 20,
+        "references distinct"
+    );
     let cases = [
         ("A=1 (0,0)", meshes[0], 0., 0., &intact_ref),
         ("A=1 (1,0)", meshes[0], 1., 0., &sub_ref),
@@ -282,7 +295,11 @@ fn endpoints_match_separately_authored_legacy_materials() {
     for (label, mesh, damage, wear, expected) in cases {
         let got = shot(&mut gpu, mesh, damage, wear);
         let diff = max_diff(&got, expected, CENTER_X, CENTER_Y);
-        assert!(diff <= 2, "{label}: {diff} codes (adapter {:?})", gpu.adapter.name);
+        assert!(
+            diff <= 2,
+            "{label}: {diff} codes (adapter {:?})",
+            gpu.adapter.name
+        );
     }
 }
 
@@ -293,7 +310,9 @@ fn mirrored_cutouts_keep_silhouette_prepass_and_shadow() {
     // Vertical stripes of zero/full albedo alpha.
     let stripes = gpu
         .register_texture(
-            RgbaImage::from_fn(32, 32, |x, _| Rgba([255, 255, 255, if (x / 4) % 2 == 0 { 255 } else { 0 }])),
+            RgbaImage::from_fn(32, 32, |x, _| {
+                Rgba([255, 255, 255, if (x / 4) % 2 == 0 { 255 } else { 0 }])
+            }),
             true,
         )
         .unwrap();
@@ -313,9 +332,13 @@ fn mirrored_cutouts_keep_silhouette_prepass_and_shadow() {
         .unwrap();
     let legacy = gpu.register_material(cut(pbr_mix(1.))).unwrap();
     let wall_mat = gpu.register_material(MaterialDesc::default()).unwrap();
-    let wall = gpu.register_mesh(plane(-3., 3., 0., 1., 0), wall_mat).unwrap();
+    let wall = gpu
+        .register_mesh(plane(-3., 3., 0., 1., 0), wall_mat)
+        .unwrap();
     let a = gpu.register_mesh(plane(-1., 1., 0., 1., 0), resp).unwrap();
-    let b = gpu.register_mesh(plane(-1., 1., 0., 1., 0), legacy).unwrap();
+    let b = gpu
+        .register_mesh(plane(-1., 1., 0., 1., 0), legacy)
+        .unwrap();
     let mirror = Mat4::from_scale(Vec3::new(-0.8, 0.8, 0.8));
     let shot = |gpu: &mut WgpuRenderer, mesh| {
         let poses = [
@@ -358,7 +381,12 @@ fn composition_with_natural_cover_scars_flash_and_mode_zero_invariance() {
     let i = intact();
     let legacy_cover = gpu
         .register_material(MaterialDesc {
-            color: [tint(i.color[0], 0.9), tint(i.color[1], 0.9), tint(i.color[2], 0.85), 1.],
+            color: [
+                tint(i.color[0], 0.9),
+                tint(i.color[1], 0.9),
+                tint(i.color[2], 0.85),
+                1.,
+            ],
             ..i
         })
         .unwrap();
@@ -397,9 +425,21 @@ fn composition_with_natural_cover_scars_flash_and_mode_zero_invariance() {
     // Calibration bins: tinted intact, exposed substrate (cover applied before the blend is
     // fully replaced), and a scar drawn over the exposed substrate.
     for (label, got, want) in [
-        ("intact", shot(&mut gpu, meshes[0], 0., true, false), shot(&mut gpu, meshes[1], 0., true, false)),
-        ("exposed", shot(&mut gpu, meshes[0], 1., true, false), shot(&mut gpu, meshes[2], 0., true, false)),
-        ("scar", shot(&mut gpu, meshes[0], 1., true, true), shot(&mut gpu, meshes[2], 0., true, true)),
+        (
+            "intact",
+            shot(&mut gpu, meshes[0], 0., true, false),
+            shot(&mut gpu, meshes[1], 0., true, false),
+        ),
+        (
+            "exposed",
+            shot(&mut gpu, meshes[0], 1., true, false),
+            shot(&mut gpu, meshes[2], 0., true, false),
+        ),
+        (
+            "scar",
+            shot(&mut gpu, meshes[0], 1., true, true),
+            shot(&mut gpu, meshes[2], 0., true, true),
+        ),
     ] {
         let diff = max_diff(&got, &want, 0..W, 0..H);
         assert!(diff <= 2, "{label} debug-albedo bin differs by {diff}");
@@ -423,15 +463,23 @@ fn composition_with_natural_cover_scars_flash_and_mode_zero_invariance() {
             },
         )
         .unwrap();
-    let flash_mesh = gpu.register_mesh(plane(-1.2, 1.2, 0., 1., 0), flash_mat).unwrap();
+    let flash_mesh = gpu
+        .register_mesh(plane(-1.2, 1.2, 0., 1., 0), flash_mat)
+        .unwrap();
     let flash = |gpu: &mut WgpuRenderer, hit: f32| {
         let poses = [pose(Mat4::IDENTITY, [0., 0., 0.4, hit], [0.; 4])];
         let ranges = [(flash_mesh, 0, 1)];
         render(gpu, &scene(&poses, &ranges))
     };
     let (dark, lit) = (flash(&mut gpu, 0.), flash(&mut gpu, 1.));
-    assert!(max_diff(&dark, &lit, LEFT_X, CENTER_Y) <= 1, "unmasked half changed");
-    assert!(max_diff(&dark, &lit, RIGHT_X, CENTER_Y) > 40, "masked half did not flash");
+    assert!(
+        max_diff(&dark, &lit, LEFT_X, CENTER_Y) <= 1,
+        "unmasked half changed"
+    );
+    assert!(
+        max_diff(&dark, &lit, RIGHT_X, CENTER_Y) > 40,
+        "masked half did not flash"
+    );
 
     // Mode 0: damage, wear and flash lanes have no effect, with accent and scar controls live.
     let accent_mat = gpu
@@ -440,7 +488,9 @@ fn composition_with_natural_cover_scars_flash_and_mode_zero_invariance() {
             ..intact()
         })
         .unwrap();
-    let accent_mesh = gpu.register_mesh(plane(-1.2, 1.2, 0., 1., 255), accent_mat).unwrap();
+    let accent_mesh = gpu
+        .register_mesh(plane(-1.2, 1.2, 0., 1., 255), accent_mat)
+        .unwrap();
     let legacy = |gpu: &mut WgpuRenderer, m0: [f32; 4], m1: [f32; 4], scarred: bool| {
         let poses = [pose(Mat4::IDENTITY, m0, m1)];
         let ranges = [(accent_mesh, 0, 1)];
@@ -453,8 +503,16 @@ fn composition_with_natural_cover_scars_flash_and_mode_zero_invariance() {
     let base = legacy(&mut gpu, [0., 0., 0.3, 0.], [0., 0., 0., 0.5], true);
     let changed = legacy(&mut gpu, [0., 1., 0.3, 1.], [1., 0., 0., 0.5], true);
     assert_eq!(base, changed, "mode 0 must ignore damage, wear and flash");
-    assert_ne!(base, legacy(&mut gpu, [0., 0., 0.3, 0.], [0.; 4], true), "accent control");
-    assert_ne!(base, legacy(&mut gpu, [0., 0., 0.3, 0.], [0., 0., 0., 0.5], false), "scar control");
+    assert_ne!(
+        base,
+        legacy(&mut gpu, [0., 0., 0.3, 0.], [0.; 4], true),
+        "accent control"
+    );
+    assert_ne!(
+        base,
+        legacy(&mut gpu, [0., 0., 0.3, 0.], [0., 0., 0., 0.5], false),
+        "scar control"
+    );
 }
 
 #[test]
@@ -494,8 +552,12 @@ fn thermal_heat_separates_mask_excess_and_substrate_gain() {
     let no_gain = resp(&mut gpu, 0.);
     let with_gain = resp(&mut gpu, 0.5);
     let legacy = gpu.register_material(base).unwrap();
-    let left = gpu.register_mesh(plane(-1.2, 0., 0., 0.5, 0), legacy).unwrap();
-    let right = gpu.register_mesh(plane(0., 1.2, 0.5, 1., 0), legacy).unwrap();
+    let left = gpu
+        .register_mesh(plane(-1.2, 0., 0., 0.5, 0), legacy)
+        .unwrap();
+    let right = gpu
+        .register_mesh(plane(0., 1.2, 0.5, 1., 0), legacy)
+        .unwrap();
     // Fixed low/high patches keep the sensor range anchored.
     let patch_mat = |gpu: &mut WgpuRenderer, heat| {
         let m = gpu
@@ -512,8 +574,16 @@ fn thermal_heat_separates_mask_excess_and_substrate_gain() {
     let hot_patch = patch_mat(&mut gpu, 0.95);
     let hot = 0.85;
     let patches = [
-        pose(Mat4::from_translation(Vec3::new(-1.55, 0.9, 0.2)), [0.; 4], [0.; 4]),
-        pose(Mat4::from_translation(Vec3::new(1.55, 0.9, 0.2)), [0.; 4], [0.; 4]),
+        pose(
+            Mat4::from_translation(Vec3::new(-1.55, 0.9, 0.2)),
+            [0.; 4],
+            [0.; 4],
+        ),
+        pose(
+            Mat4::from_translation(Vec3::new(1.55, 0.9, 0.2)),
+            [0.; 4],
+            [0.; 4],
+        ),
     ];
     for mode in [OpticsMode::ThermalWhiteHot, OpticsMode::ThermalIronbow] {
         let shot = |gpu: &mut WgpuRenderer, ranges: &[MeshRange], poses: &[PoseInstance80B]| {
@@ -526,7 +596,8 @@ fn thermal_heat_separates_mask_excess_and_substrate_gain() {
             f.optics.nuc_wipe = 0.;
             render(gpu, &f)
         };
-        let split_pose = |damage: f32, flash: f32| pose(Mat4::IDENTITY, [0., damage, hot, flash], [0.; 4]);
+        let split_pose =
+            |damage: f32, flash: f32| pose(Mat4::IDENTITY, [0., damage, hot, flash], [0.; 4]);
         let mode1 = shot(&mut gpu, &[(no_gain, 0, 1)], &[split_pose(0., 0.)]);
         // Reference: baseline-only left half, uniform expected heat on the right half.
         let reference = shot(
@@ -541,22 +612,39 @@ fn thermal_heat_separates_mask_excess_and_substrate_gain() {
             let d = max_diff(&mode1, &reference, x, CENTER_Y);
             assert!(d <= 2, "{mode:?} {label} differs from reference by {d}");
         }
-        let (cold, warm) = (mean(&mode1, LEFT_X, CENTER_Y), mean(&mode1, RIGHT_X, CENTER_Y));
+        let (cold, warm) = (
+            mean(&mode1, LEFT_X, CENTER_Y),
+            mean(&mode1, RIGHT_X, CENTER_Y),
+        );
         let distance = (0..3).map(|c| (warm[c] - cold[c]).abs()).fold(0., f64::max);
         assert!(distance >= 8., "{mode:?} hot/cold separation {distance:.1}");
         if mode == OpticsMode::ThermalWhiteHot {
             let luma = |c: [f64; 3]| (c[0] + c[1] + c[2]) / 3.;
-            assert!(luma(warm) >= luma(cold) + 8., "WHOT hot mean must exceed cold");
+            assert!(
+                luma(warm) >= luma(cold) + 8.,
+                "WHOT hot mean must exceed cold"
+            );
         }
         // Flash never feeds heat; with zero gain, damage changes nothing.
-        assert_eq!(mode1, shot(&mut gpu, &[(no_gain, 0, 1)], &[split_pose(0., 1.)]));
-        assert_eq!(mode1, shot(&mut gpu, &[(no_gain, 0, 1)], &[split_pose(1., 0.)]));
+        assert_eq!(
+            mode1,
+            shot(&mut gpu, &[(no_gain, 0, 1)], &[split_pose(0., 1.)])
+        );
+        assert_eq!(
+            mode1,
+            shot(&mut gpu, &[(no_gain, 0, 1)], &[split_pose(1., 0.)])
+        );
         // Thermal gain adds heat only through exposed substrate.
         let gain_off = shot(&mut gpu, &[(with_gain, 0, 1)], &[split_pose(0., 0.)]);
         let gain_on = shot(&mut gpu, &[(with_gain, 0, 1)], &[split_pose(1., 0.)]);
         assert_eq!(gain_off, mode1, "gain without exposure is inert");
-        let (before, after) = (mean(&gain_off, RIGHT_X, CENTER_Y), mean(&gain_on, RIGHT_X, CENTER_Y));
-        let shift = (0..3).map(|c| (after[c] - before[c]).abs()).fold(0., f64::max);
+        let (before, after) = (
+            mean(&gain_off, RIGHT_X, CENTER_Y),
+            mean(&gain_on, RIGHT_X, CENTER_Y),
+        );
+        let shift = (0..3)
+            .map(|c| (after[c] - before[c]).abs())
+            .fold(0., f64::max);
         assert!(shift >= 4., "{mode:?} thermal gain shift {shift:.1}");
     }
 }
@@ -565,7 +653,9 @@ fn thermal_heat_separates_mask_excess_and_substrate_gain() {
 fn replacing_a_different_referenced_texture_keeps_the_response() {
     let mut gpu = open();
     let full = solid_mask(&mut gpu, [255; 4]);
-    let albedo = gpu.upload_ui_rgba_texture(1, 1, &[255, 255, 255, 255]).unwrap();
+    let albedo = gpu
+        .upload_ui_rgba_texture(1, 1, &[255, 255, 255, 255])
+        .unwrap();
     let mat = gpu
         .register_material_with_response(
             MaterialDesc {

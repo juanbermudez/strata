@@ -210,7 +210,12 @@ fn check_rect(rect: [f32; 4], radius: f32) -> Result<(), String> {
 fn check_circle(center: [f32; 2], radius: f32, width: f32) -> Result<(), String> {
     let reach = radius + 0.5 * width;
     if !finite(&[center[0], center[1], radius, width])
-        || !finite(&[center[0] - reach, center[0] + reach, center[1] - reach, center[1] + reach])
+        || !finite(&[
+            center[0] - reach,
+            center[0] + reach,
+            center[1] - reach,
+            center[1] + reach,
+        ])
         || radius < 0.
         || width < 0.
     {
@@ -340,14 +345,16 @@ impl Graph {
             match ui.screen(i) {
                 ScreenRef::Overlay(o) => {
                     let corners_ok = o.corners.is_none_or(|c| c.iter().all(|p| finite(p)));
-                    if o.texture.0 >= textures || !finite(&o.rect) || !finite(&o.tint) || !corners_ok
+                    if o.texture.0 >= textures
+                        || !finite(&o.rect)
+                        || !finite(&o.tint)
+                        || !corners_ok
                     {
                         return Err("invalid UI overlay".into());
                     }
                 }
                 ScreenRef::Line(l) => {
-                    if !finite(&[l.start[0], l.start[1], l.end[0], l.end[1]]) || !finite(&l.tint)
-                    {
+                    if !finite(&[l.start[0], l.start[1], l.end[0], l.end[1]]) || !finite(&l.tint) {
                         return Err("invalid UI line".into());
                     }
                 }
@@ -489,7 +496,13 @@ pub(super) fn pack_cmd(cmd: &UiSdfCmd, canvas: CanvasInfo, out: &mut Vec<UiSdfIn
             if start >= TAU {
                 start = 0.;
             }
-            emit(KIND_ARC, cap_tag(cap), geom, [*width, start, sweep, 0.], paint);
+            emit(
+                KIND_ARC,
+                cap_tag(cap),
+                geom,
+                [*width, start, sweep, 0.],
+                paint,
+            );
         }
         UiSdfCmd::Bar {
             rect,
@@ -734,7 +747,10 @@ impl UiSdfGpu {
                 changed = true;
             }
         }
-        let (inst, canvas) = (self.instances.as_ref().unwrap(), self.canvases.as_ref().unwrap());
+        let (inst, canvas) = (
+            self.instances.as_ref().unwrap(),
+            self.canvases.as_ref().unwrap(),
+        );
         q.write_buffer(inst, 0, bytemuck::cast_slice(&plan.instances));
         q.write_buffer(canvas, 0, bytemuck::cast_slice(&plan.canvases));
         if changed || self.group.is_none() {
@@ -757,7 +773,11 @@ impl UiSdfGpu {
         format: g::TextureFormat,
         pass: UiSdfPass,
     ) -> g::RenderPipeline {
-        if let Some((_, _, p)) = self.pipes.iter().find(|(f, k, _)| *f == format && *k == pass) {
+        if let Some((_, _, p)) = self
+            .pipes
+            .iter()
+            .find(|(f, k, _)| *f == format && *k == pass)
+        {
             return p.clone();
         }
         let blend = match pass {
@@ -863,7 +883,10 @@ mod tests {
             ..Default::default()
         };
         let bytes: &[u8] = bytemuck::bytes_of(&inst);
-        assert_eq!(&bytes[64..80], bytemuck::cast_slice::<u32, u8>(&[3, 1, 2, 0]));
+        assert_eq!(
+            &bytes[64..80],
+            bytemuck::cast_slice::<u32, u8>(&[3, 1, 2, 0])
+        );
     }
 
     #[test]
@@ -946,7 +969,10 @@ mod tests {
         assert_eq!(zero[0].color, [0.1, 0.1, 0.1, 1.]);
         let full = pack(bar(3.));
         assert_eq!(full.len(), 2);
-        assert_eq!((full[1].tags[0], full[1].geom, full[1].param), (KIND_QUAD, full[0].geom, full[0].param));
+        assert_eq!(
+            (full[1].tags[0], full[1].geom, full[1].param),
+            (KIND_QUAD, full[0].geom, full[0].param)
+        );
         let half = pack(bar(0.5));
         assert_eq!(half[1].tags[0], KIND_BAR);
         assert_eq!(half[1].param, [3., 0.5, 0., 0.]);
@@ -963,7 +989,10 @@ mod tests {
                 clip,
             },
         };
-        assert_eq!(pack(quad(Some([-5., 5., 50., 100.])))[0].clip, [0., 5., 45., 50.]);
+        assert_eq!(
+            pack(quad(Some([-5., 5., 50., 100.])))[0].clip,
+            [0., 5., 45., 50.]
+        );
         assert!(pack(quad(Some([10., 10., 0., 5.]))).is_empty());
         assert!(pack(quad(Some([200., 0., 10., 10.]))).is_empty());
         // Clip far from the shape plus its one-pixel fringe culls the record.
@@ -1053,6 +1082,9 @@ mod tests {
         push_run(&mut steps, 2, 5);
         steps.push(PlanStep::Op(1));
         push_run(&mut steps, 5, 6);
-        assert_eq!(steps, [PlanStep::Sdf(0..5), PlanStep::Op(1), PlanStep::Sdf(5..6)]);
+        assert_eq!(
+            steps,
+            [PlanStep::Sdf(0..5), PlanStep::Op(1), PlanStep::Sdf(5..6)]
+        );
     }
 }

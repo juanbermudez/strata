@@ -1352,4 +1352,71 @@ mod tests {
             expected
         );
     }
+
+    #[test]
+    fn lost_device_restores_response_materials_and_ordered_ui() {
+        let mut gpu = WgpuRenderer::open().unwrap();
+        let mask = gpu
+            .register_response_texture(
+                image::RgbaImage::from_fn(32, 32, |x, _| {
+                    image::Rgba([40, 10, 0, if x < 16 { 0 } else { 255 }])
+                }),
+                false,
+            )
+            .unwrap();
+        let mat = gpu
+            .register_material_with_response(
+                MaterialDesc {
+                    color: [0.6, 0.2, 0.1, 1.],
+                    emissive: Some(mask),
+                    ..Default::default()
+                },
+                SurfaceResponseDesc {
+                    substrate_rgb: [0.1, 0.3, 0.5],
+                    substrate_roughness: 0.3,
+                    substrate_metallic: 0.8,
+                    damage_scale: 1.,
+                    wear_scale: 1.,
+                    thermal_gain: 2.,
+                    flash_rgb: [0.5, 0.4, 0.3],
+                },
+            )
+            .unwrap();
+        let mut builder = MeshBuilder::default();
+        builder.add_beveled_box(glam::Vec3::new(1., 1., 0.1), 0.02);
+        let mesh = gpu.register_mesh(builder, mat).unwrap();
+        let glyph = gpu.upload_ui_rgba_texture(1, 1, &[200, 100, 50, 255]).unwrap();
+        let camera =
+            CameraDesc::perspective(glam::Vec3::Z * 3., glam::Vec3::ZERO, 0.85, 1., 0.1, 12.);
+        let poses = [PoseInstance80B {
+            row0: [1., 0., 0., 0.],
+            row1: [0., 1., 0., 0.],
+            row2: [0., 0., 1., 0.],
+            meta0: [0., 0.7, 0.3, 0.5],
+            meta1: [0.4, 0., 0., 0.],
+        }];
+        let ranges = [(mesh, 0, 1)];
+        let paint = |rgba| UiPaint { rgba, clip: None };
+        let mut list = UiDisplayList::default();
+        let shapes = list
+            .push_commands(&[
+                UiSdfCmd::Quad { rect: [4., 4., 20., 12.], radius: 3., paint: paint([0.2, 0., 0., 0.5]) },
+                UiSdfCmd::Ring { center: [40., 40.], radius: 10., width: 3., paint: paint([0., 0.4, 0., 0.4]) },
+            ])
+            .unwrap();
+        list.push_screen(UiScreenOp::Shapes(shapes.clone())).unwrap();
+        list.push_screen(UiScreenOp::Overlay(UiOverlayQuad::new([0.5, 0.5, 0.2, 0.2], glyph, [0.5; 4])))
+            .unwrap();
+        list.push_screen(UiScreenOp::Shapes(shapes)).unwrap();
+        let mut packet = FramePacket::scene(camera);
+        packet.poses = &poses;
+        packet.mesh_ranges = &ranges;
+        packet.ui = Some(&list);
+        let expected = gpu.render_offscreen_rgba(&packet, 64, 64).unwrap();
+        gpu.device.destroy();
+        gpu.device.poll(gpu::Maintain::Wait);
+        assert_eq!(gpu.recovery_state(), GpuRecoveryState::Lost);
+        gpu.recover().unwrap();
+        assert_eq!(gpu.render_offscreen_rgba(&packet, 64, 64).unwrap(), expected);
+    }
 }

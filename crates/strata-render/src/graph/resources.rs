@@ -118,6 +118,7 @@ pub(super) struct Mat {
 }
 
 impl Mat {
+    #[cfg(test)]
     pub(super) fn response_lanes(&self) -> [[f32; 4]; 3] {
         [self.substrate, self.response, self.response_emission]
     }
