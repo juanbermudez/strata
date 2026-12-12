@@ -11,6 +11,10 @@ struct Mat {
     top_cover: vec4f,
     water_flow: vec4f,
     water_bed: vec4f,
+    // Surface response (mode 1 only; all zero in mode 0).
+    substrate: vec4f,         // linear substrate RGB, roughness
+    response: vec4f,          // metallic, damage_scale, wear_scale, thermal_gain
+    response_emission: vec4f, // linear HDR flash RGB, mode (0 or 1)
 }
 
 @group(1) @binding(0) var<uniform> mat: Mat;

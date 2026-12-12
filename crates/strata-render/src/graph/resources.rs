@@ -38,6 +38,8 @@ pub(super) struct Texture {
     pub data: TextureData,
     pub ui_style: UiSurfaceParams,
     pub backdrop: Option<TextureHandle>,
+    /// Registered through `register_response_texture`: immutable, independent-channel mips.
+    pub response: bool,
 }
 
 impl Texture {
@@ -107,11 +109,24 @@ pub(super) struct Mat {
     top_cover: [f32; 4],
     water_flow: [f32; 4],
     water_bed: [f32; 4],
+    /// Linear substrate RGB and roughness.
+    substrate: [f32; 4],
+    /// Metallic, damage scale, wear scale, thermal gain.
+    response: [f32; 4],
+    /// Linear HDR flash RGB and mode (0 legacy, 1 surface response).
+    response_emission: [f32; 4],
+}
+
+impl Mat {
+    pub(super) fn response_lanes(&self) -> [[f32; 4]; 3] {
+        [self.substrate, self.response, self.response_emission]
+    }
 }
 
 pub(super) struct Material {
     pub binding: g::BindGroup,
     pub desc: MaterialDesc,
+    pub response: Option<SurfaceResponseDesc>,
 }
 
 pub(super) const SHADOW_MAP_SIZE: u32 = 1024;
@@ -464,6 +479,42 @@ impl Targets {
     }
 }
 
+/// Lazily allocated float targets for transmission diagnostic frames only.
+pub(super) struct DiagTargets {
+    pub scene: [u32; 2],
+    pub surface: [u32; 2],
+    pub comp: g::Texture,
+    pub comp_view: g::TextureView,
+    pub frozen: g::Texture,
+    pub frozen_view: g::TextureView,
+    pub depth: g::TextureView,
+    /// Separate native-size target when the scene is scaled; otherwise `comp` is native.
+    pub native: Option<(g::Texture, g::TextureView)>,
+}
+
+impl DiagTargets {
+    pub fn new(d: &g::Device, scene: [u32; 2], surface: [u32; 2]) -> Self {
+        let make = |label, size, format| image_target(d, label, size, format, 1, 1, 1);
+        let comp = make("diagnostic composition", scene, HDR);
+        let frozen = make("diagnostic frozen exterior", scene, HDR);
+        let native = (scene != surface).then(|| {
+            let t = make("diagnostic native", surface, HDR);
+            let v = t.create_view(&Default::default());
+            (t, v)
+        });
+        Self {
+            scene,
+            surface,
+            comp_view: comp.create_view(&Default::default()),
+            comp,
+            frozen_view: frozen.create_view(&Default::default()),
+            frozen,
+            depth: make("diagnostic near depth", scene, DEPTH).create_view(&Default::default()),
+            native,
+        }
+    }
+}
+
 pub(super) struct Environment {
     pub cube: g::Texture,
     pub cube_view: g::TextureView,
@@ -606,6 +657,81 @@ fn downsample_rgba(src: &RgbaImage, mode: MipMode) -> RgbaImage {
                 ])
             }
         }
+    })
+}
+
+/// Full mip chain down to 1x1 where each destination texel integrates its exact source
+/// rectangle (area-weighted box, odd edges included). Channels stay independent: RGB is
+/// averaged in linear light for sRGB input, alpha is always averaged directly.
+pub(super) fn response_mip_chain(base: RgbaImage, srgb: bool) -> Vec<RgbaImage> {
+    let mut levels = vec![base];
+    while levels.last().unwrap().dimensions() != (1, 1) {
+        let next = box_downsample(levels.last().unwrap(), srgb);
+        levels.push(next);
+    }
+    levels
+}
+
+/// Source texels and integer overlap weights (in units of 1/dst source texels) for one
+/// destination texel. The weights for a destination texel sum to `src`.
+fn box_taps(src: u32, dst: u32, i: u32) -> impl Iterator<Item = (u32, u64)> {
+    let (lo, hi) = (u64::from(i) * u64::from(src), u64::from(i + 1) * u64::from(src));
+    let dst = u64::from(dst);
+    ((lo / dst) as u32..hi.div_ceil(dst) as u32).filter_map(move |j| {
+        let overlap = hi.min((u64::from(j) + 1) * dst) - lo.max(u64::from(j) * dst);
+        (overlap > 0).then_some((j, overlap))
+    })
+}
+
+fn srgb_decode(u: u8) -> f64 {
+    let s = f64::from(u) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn srgb_encode(l: f64) -> u8 {
+    let l = l.clamp(0.0, 1.0);
+    let s = if l <= 0.003_130_8 {
+        12.92 * l
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
+}
+
+fn box_downsample(src: &RgbaImage, srgb: bool) -> RgbaImage {
+    let (sw, sh) = src.dimensions();
+    let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
+    let total = u64::from(sw) * u64::from(sh);
+    RgbaImage::from_fn(dw, dh, |x, y| {
+        let mut sums = [0u64; 4];
+        let mut lin = [0f64; 3];
+        for (sy, wy) in box_taps(sh, dh, y) {
+            for (sx, wx) in box_taps(sw, dw, x) {
+                let w = wx * wy;
+                let p = src.get_pixel(sx, sy).0;
+                for c in 0..4 {
+                    sums[c] += w * u64::from(p[c]);
+                }
+                if srgb {
+                    for c in 0..3 {
+                        lin[c] += w as f64 * srgb_decode(p[c]);
+                    }
+                }
+            }
+        }
+        // Round to nearest, ties up, in exact integer arithmetic.
+        let round = |sum: u64| ((2 * sum + total) / (2 * total)).min(255) as u8;
+        let mut out = sums.map(round);
+        if srgb {
+            for c in 0..3 {
+                out[c] = srgb_encode(lin[c] / total as f64);
+            }
+        }
+        Rgba(out)
     })
 }
 
@@ -791,6 +917,7 @@ impl Graph {
             },
             ui_style: UiSurfaceParams::default(),
             backdrop: None,
+            response: false,
         });
         Ok(id)
     }
@@ -814,6 +941,9 @@ impl Graph {
             return Err("invalid HDR texture dimensions".into());
         }
         let slot = self.textures.get_mut(id.0).ok_or("unknown texture handle")?;
+        if slot.response {
+            return Err("surface response textures are immutable".into());
+        }
         let half_pixels = crate::ibl::encode_rgba16f(&pixels);
         let size = g::Extent3d {
             width,
@@ -874,6 +1004,7 @@ impl Graph {
             },
             ui_style: style,
             backdrop,
+            response: false,
         };
         self.invalidate_panorama(id);
         Ok(())
@@ -1205,6 +1336,7 @@ impl Graph {
             data: TextureData::Rgba8 { levels, srgb },
             ui_style: UiSurfaceParams::default(),
             backdrop: None,
+            response: false,
         })
     }
 
@@ -1215,6 +1347,9 @@ impl Graph {
         id: TextureHandle,
         image: RgbaImage,
     ) -> Result<(), String> {
+        if self.textures[id.0].response {
+            return Err("surface response textures are immutable".into());
+        }
         let style = self.textures[id.0].ui_style;
         let backdrop = self.textures[id.0].backdrop;
         let mut replacement = Self::make_texture(d, q, vec![image], true)?;
@@ -1223,9 +1358,9 @@ impl Graph {
         self.textures[id.0] = replacement;
         // Material bind groups capture a view of the previous allocation.
         for i in 0..self.materials.len() {
-            let m = self.materials[i].desc;
+            let (m, response) = (self.materials[i].desc, self.materials[i].response);
             if [m.albedo, m.normal, m.metal_rough, m.occlusion, m.emissive].contains(&Some(id)) {
-                self.materials[i] = self.make_material(d, m)?;
+                self.materials[i] = self.make_material(d, m, response)?;
             }
         }
         Ok(())
@@ -1261,6 +1396,9 @@ impl Graph {
         premul_rgba: &[u8],
     ) -> Result<(), String> {
         let t = self.textures.get_mut(handle.0).ok_or("unknown texture")?;
+        if t.response {
+            return Err("surface response textures are immutable".into());
+        }
         let same_size = match &mut t.data {
             TextureData::Rgba8 { levels, srgb } if *srgb && levels.len() == 1 => {
                 if levels[0].dimensions() == (width, height) {
@@ -1319,6 +1457,9 @@ impl Graph {
         src: RgbaImage,
     ) -> Result<(), String> {
         let t = self.textures.get_mut(id.0).ok_or("unknown texture")?;
+        if t.response {
+            return Err("surface response textures are immutable".into());
+        }
         match &mut t.data {
             TextureData::Rgba8 { levels, .. }
                 if levels.len() == 1 && levels[0].dimensions() == src.dimensions() =>
@@ -1358,14 +1499,80 @@ impl Graph {
         d: &g::Device,
         desc: MaterialDesc,
     ) -> Result<MaterialHandle, String> {
-        let material = self.make_material(d, desc)?;
+        self.push_material(d, desc, None)
+    }
+
+    /// Mode 1 registration: `desc.emissive` must name a response texture.
+    pub(crate) fn register_material_with_response(
+        &mut self,
+        d: &g::Device,
+        desc: MaterialDesc,
+        response: SurfaceResponseDesc,
+    ) -> Result<MaterialHandle, String> {
+        if desc.surface_kind != SurfaceKind::Standard {
+            return Err("surface response requires a standard surface".into());
+        }
+        let mask = desc
+            .emissive
+            .ok_or("surface response requires an emissive response mask")?;
+        match self.textures.get(mask.0) {
+            None => return Err("unknown surface response texture".into()),
+            Some(t) if !t.response => {
+                return Err("emissive map was not registered as a response texture".into())
+            }
+            Some(_) => {}
+        }
+        response.validate()?;
+        self.push_material(d, desc, Some(response))
+    }
+
+    pub(crate) fn push_material(
+        &mut self,
+        d: &g::Device,
+        desc: MaterialDesc,
+        response: Option<SurfaceResponseDesc>,
+    ) -> Result<MaterialHandle, String> {
+        let material = self.make_material(d, desc, response)?;
         let id = MaterialHandle(self.materials.len());
         self.materials.push(material);
         Ok(id)
     }
 
-    fn make_material(&mut self, d: &g::Device, desc: MaterialDesc) -> Result<Material, String> {
-        let data = Mat {
+    /// Validate and register an independent-channel response texture with a full box-filtered
+    /// mip chain. RGB follows `srgb`; alpha is always linear coverage.
+    pub(crate) fn register_response_texture(
+        &mut self,
+        d: &g::Device,
+        q: &g::Queue,
+        image: RgbaImage,
+        srgb: bool,
+    ) -> Result<TextureHandle, String> {
+        let (w, h) = image.dimensions();
+        let limit = d.limits().max_texture_dimension_2d;
+        if w == 0 || h == 0 || w > limit || h > limit {
+            return Err("invalid response texture dimensions".into());
+        }
+        let levels = response_mip_chain(image, srgb);
+        let handle = self.register_mips(d, q, levels, srgb)?;
+        self.textures[handle.0].response = true;
+        Ok(handle)
+    }
+
+    pub(super) fn material_uniform(
+        desc: &MaterialDesc,
+        response: Option<&SurfaceResponseDesc>,
+    ) -> Mat {
+        let (substrate, response_lanes, response_emission) = match response {
+            None => ([0.; 4], [0.; 4], [0.; 4]),
+            Some(r) => (
+                Vec3::from(r.substrate_rgb)
+                    .extend(r.substrate_roughness)
+                    .into(),
+                [r.substrate_metallic, r.damage_scale, r.wear_scale, r.thermal_gain],
+                Vec3::from(r.flash_rgb).extend(1.).into(),
+            ),
+        };
+        Mat {
             color: desc.color,
             factors: [
                 desc.roughness,
@@ -1397,7 +1604,19 @@ impl Graph {
             top_cover: desc.top_cover,
             water_flow: desc.water_flow,
             water_bed: Vec3::from(desc.water_bed).extend(0.).into(),
-        };
+            substrate,
+            response: response_lanes,
+            response_emission,
+        }
+    }
+
+    fn make_material(
+        &mut self,
+        d: &g::Device,
+        desc: MaterialDesc,
+        response: Option<SurfaceResponseDesc>,
+    ) -> Result<Material, String> {
+        let data = Self::material_uniform(&desc, response.as_ref());
         let u = upload(d, "surface constants", &[data], g::BufferUsages::UNIFORM);
         let mut items = vec![u.as_entire_binding()];
         for (map, fallback) in [
@@ -1425,6 +1644,7 @@ impl Graph {
         Ok(Material {
             binding: bind(d, &self.layouts.material, &items),
             desc,
+            response,
         })
     }
 

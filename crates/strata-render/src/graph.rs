@@ -1,5 +1,7 @@
 mod passes;
 mod resources;
+mod ui_sdf;
+pub(crate) use ui_sdf::UiSource;
 use crate::{
     geometry::{MeshBuilder, Vertex44B},
     shading::*,
@@ -8,6 +10,7 @@ use crate::{
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use resources::*;
 use std::sync::Mutex;
+use ui_sdf::{UiPlan, UiSdfGpu};
 use wgpu::{self as g, util::DeviceExt};
 pub(crate) const FORMAT: g::TextureFormat = g::TextureFormat::Rgba8UnormSrgb;
 fn view(v: &g::TextureView) -> g::BindingResource<'_> {
@@ -662,6 +665,10 @@ pub(crate) struct Graph {
     modules: Modules,
     p: Pipes,
     output_cache: Mutex<Vec<OutputPipes>>,
+    ui_plan: Mutex<UiPlan>,
+    ui_gpu: Mutex<UiSdfGpu>,
+    diag_targets: Mutex<Option<DiagTargets>>,
+    diag_canopy: Mutex<Option<g::RenderPipeline>>,
     clamp: g::Sampler,
     repeat: g::Sampler,
     equirect: g::Sampler,
@@ -828,6 +835,10 @@ impl Graph {
             modules,
             p,
             output_cache: Default::default(),
+            ui_plan: Default::default(),
+            ui_gpu: Mutex::new(UiSdfGpu::new(d)),
+            diag_targets: Mutex::new(None),
+            diag_canopy: Mutex::new(None),
             empty,
             clamp,
             repeat,
@@ -906,6 +917,28 @@ impl Graph {
         built
     }
 
+    /// Canopy with its reflected-glint driver fixed, built on the first diagnostic frame.
+    fn diagnostic_canopy(&self, d: &g::Device) -> g::RenderPipeline {
+        self.diag_canopy
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| {
+                let l = &self.layouts;
+                let wl = pipeline_layout(d, &[&l.frame, &l.material, &l.scene, &l.world]);
+                Pipeline {
+                    vertex: "mesh",
+                    fragment: Some("canopy_diagnostic"),
+                    targets: &[HDR],
+                    samples: 1,
+                    depth: Some(false),
+                    cull: None,
+                    blend: None,
+                }
+                .build(d, &wl, &self.modules.world)
+            })
+            .clone()
+    }
+
     pub(crate) fn restore(
         &self,
         d: &g::Device,
@@ -926,6 +959,7 @@ impl Graph {
             };
             g.textures[h.0].ui_style = t.ui_style;
             g.textures[h.0].backdrop = t.backdrop;
+            g.textures[h.0].response = t.response;
         }
         if let Some((norm, rough)) = self.detail_atlas {
             g.set_micro_detail_atlas(d, q, norm, rough)?;
@@ -937,7 +971,7 @@ impl Graph {
             g.set_pyro_flipbooks(d, pyro)?;
         }
         for m in &self.materials[1..] {
-            g.register_material(d, m.desc)?;
+            g.push_material(d, m.desc, m.response)?;
         }
         for m in &self.meshes {
             let h = g.register_mesh(d, m.source.lock().unwrap().clone(), m.material)?;
@@ -1419,6 +1453,7 @@ mod uniform_tests {
             POST,
             IBL,
             UI,
+            UI_SDF,
             FLAT,
         ] {
             let module = wgsl::parse_str(source).unwrap();
@@ -1438,6 +1473,279 @@ mod uniform_tests {
                 assert!(count <= 16, "{} uses {count} sampled textures", ep.name);
             }
         }
+    }
+
+    fn wgsl_members(module: &g::naga::Module, name: &str) -> (Vec<(String, u32)>, u32) {
+        let (_, ty) = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing WGSL struct {name}"));
+        let g::naga::TypeInner::Struct { members, span } = &ty.inner else {
+            panic!("{name} is not a struct");
+        };
+        let fields = members
+            .iter()
+            .map(|m| (m.name.clone().unwrap_or_default(), m.offset))
+            .collect();
+        (fields, *span)
+    }
+
+    fn global_array_stride(module: &g::naga::Module, global: &str) -> u32 {
+        let (_, var) = module
+            .global_variables
+            .iter()
+            .find(|(_, v)| v.name.as_deref() == Some(global))
+            .unwrap();
+        match module.types[var.ty].inner {
+            g::naga::TypeInner::Array { stride, .. } => stride,
+            ref other => panic!("{global} is not an array: {other:?}"),
+        }
+    }
+
+    fn offsets(fields: &[(String, u32)]) -> Vec<(&str, u32)> {
+        fields.iter().map(|(n, o)| (n.as_str(), *o)).collect()
+    }
+
+    #[test]
+    fn pose_abi_is_frozen_and_round_trips_metadata() {
+        use core::mem::offset_of;
+        assert_eq!(size_of::<PoseInstance80B>(), 80);
+        assert_eq!(align_of::<PoseInstance80B>(), 16);
+        assert_eq!(
+            [
+                offset_of!(PoseInstance80B, row0),
+                offset_of!(PoseInstance80B, row1),
+                offset_of!(PoseInstance80B, row2),
+                offset_of!(PoseInstance80B, meta0),
+                offset_of!(PoseInstance80B, meta1),
+            ],
+            [0, 16, 32, 48, 64]
+        );
+        let module = wgsl::parse_str(WORLD).unwrap();
+        let (fields, span) = wgsl_members(&module, "Pose");
+        assert_eq!(
+            offsets(&fields),
+            [("r0", 0), ("r1", 16), ("r2", 32), ("m0", 48), ("m1", 64)]
+        );
+        assert_eq!(span, 80);
+        assert_eq!(global_array_stride(&module, "poses"), 80);
+        // m0 = [mesh_id, damage, thermal_heat, hit_flash]; m1 = [coat_wear, burn_flags,
+        // entity_packed, scar]. Distinct sentinels must land in their own lanes.
+        let pose = PoseInstance80B {
+            meta0: [11., 0.25, 0.5, 0.75],
+            meta1: [0.125, 3., 4097., 0.875],
+            ..Default::default()
+        };
+        let bytes = bytemuck::bytes_of(&pose);
+        let lanes: Vec<f32> = bytes[48..80]
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(lanes, [11., 0.25, 0.5, 0.75, 0.125, 3., 4097., 0.875]);
+        let back: PoseInstance80B = bytemuck::pod_read_unaligned(bytes);
+        assert_eq!(back.meta0, pose.meta0);
+        assert_eq!(back.meta1, pose.meta1);
+    }
+
+    #[test]
+    fn material_response_lanes_extend_the_legacy_176_bytes() {
+        let module = wgsl::parse_str(WORLD).unwrap();
+        let (fields, span) = wgsl_members(&module, "Mat");
+        assert_eq!(span, 224);
+        let tail = &offsets(&fields)[fields.len() - 4..];
+        assert_eq!(
+            tail,
+            [
+                ("water_bed", 160),
+                ("substrate", 176),
+                ("response", 192),
+                ("response_emission", 208)
+            ]
+        );
+        let desc = MaterialDesc {
+            color: [0.3, 0.4, 0.5, 1.],
+            roughness: 0.7,
+            ..Default::default()
+        };
+        let response = SurfaceResponseDesc {
+            substrate_rgb: [0.1, 0.2, 0.3],
+            substrate_roughness: 0.25,
+            substrate_metallic: 0.9,
+            damage_scale: 0.6,
+            wear_scale: 0.4,
+            thermal_gain: 2.5,
+            flash_rgb: [7., 8., 9.],
+        };
+        let legacy = Graph::material_uniform(&desc, None);
+        let enabled = Graph::material_uniform(&desc, Some(&response));
+        let (lb, eb) = (bytemuck::bytes_of(&legacy), bytemuck::bytes_of(&enabled));
+        assert_eq!(lb.len(), 224);
+        assert_eq!(lb[..176], eb[..176]);
+        assert!(lb[176..].iter().all(|&b| b == 0));
+        let tail: Vec<f32> = eb[176..]
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            tail,
+            [0.1, 0.2, 0.3, 0.25, 0.9, 0.6, 0.4, 2.5, 7., 8., 9., 1.]
+        );
+        assert_eq!(enabled.response_lanes()[2][3], 1.);
+        // An explicitly neutral response is still mode 1.
+        let neutral = SurfaceResponseDesc {
+            substrate_rgb: [0.; 3],
+            substrate_roughness: 0.045,
+            substrate_metallic: 0.,
+            damage_scale: 0.,
+            wear_scale: 0.,
+            thermal_gain: 0.,
+            flash_rgb: [0.; 3],
+        };
+        assert_eq!(
+            Graph::material_uniform(&desc, Some(&neutral)).response_lanes()[2],
+            [0., 0., 0., 1.]
+        );
+    }
+
+    #[test]
+    fn surface_response_validation_ranges() {
+        let ok = SurfaceResponseDesc {
+            substrate_rgb: [1.; 3],
+            substrate_roughness: 1.,
+            substrate_metallic: 1.,
+            damage_scale: 1.,
+            wear_scale: 1.,
+            thermal_gain: 65504.,
+            flash_rgb: [65504.; 3],
+        };
+        assert!(ok.validate().is_ok());
+        let bad = [
+            SurfaceResponseDesc {
+                substrate_rgb: [1.01, 0., 0.],
+                ..ok
+            },
+            SurfaceResponseDesc {
+                substrate_roughness: 0.04,
+                ..ok
+            },
+            SurfaceResponseDesc {
+                substrate_metallic: f32::NAN,
+                ..ok
+            },
+            SurfaceResponseDesc {
+                damage_scale: -0.1,
+                ..ok
+            },
+            SurfaceResponseDesc {
+                wear_scale: f32::INFINITY,
+                ..ok
+            },
+            SurfaceResponseDesc {
+                thermal_gain: 65505.,
+                ..ok
+            },
+            SurfaceResponseDesc {
+                flash_rgb: [0., -1., 0.],
+                ..ok
+            },
+        ];
+        for b in bad {
+            assert!(b.validate().is_err(), "{b:?}");
+        }
+    }
+
+    #[test]
+    fn ui_sdf_records_match_shader_layout_and_bind_no_images() {
+        use g::naga::valid::{Capabilities, ValidationFlags, Validator};
+        let module = wgsl::parse_str(UI_SDF).unwrap();
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap();
+        let (fields, span) = wgsl_members(&module, "Inst");
+        assert_eq!(
+            offsets(&fields),
+            [("geom", 0), ("param", 16), ("color", 32), ("clip", 48), ("tags", 64)]
+        );
+        assert_eq!(span as usize, size_of::<ui_sdf::UiSdfInstance>());
+        assert_eq!(global_array_stride(&module, "insts"), 80);
+        let (fields, span) = wgsl_members(&module, "Canvas");
+        assert_eq!(offsets(&fields), [("mvp", 0), ("size_pad", 64)]);
+        assert_eq!(span as usize, size_of::<ui_sdf::CanvasRow>());
+        assert_eq!(global_array_stride(&module, "canvases"), 80);
+        for (idx, _) in module.entry_points.iter().enumerate() {
+            let usage = info.get_entry_point(idx);
+            let images = module
+                .global_variables
+                .iter()
+                .filter(|(id, v)| {
+                    !usage[*id].is_empty()
+                        && matches!(
+                            module.types[v.ty].inner,
+                            g::naga::TypeInner::Image { .. } | g::naga::TypeInner::Sampler { .. }
+                        )
+                })
+                .count();
+            assert_eq!(images, 0);
+        }
+    }
+
+    #[test]
+    fn response_mips_keep_channels_independent() {
+        use image::{Rgba, RgbaImage};
+        let mut img = RgbaImage::new(2, 2);
+        // Bright RGB only where alpha is zero; black RGB where alpha is full.
+        img.put_pixel(0, 0, Rgba([255, 255, 255, 0]));
+        img.put_pixel(1, 0, Rgba([255, 255, 255, 0]));
+        img.put_pixel(0, 1, Rgba([0, 0, 0, 255]));
+        img.put_pixel(1, 1, Rgba([0, 0, 0, 255]));
+        for (srgb, red) in [(true, 188), (false, 128)] {
+            let levels = resources::response_mip_chain(img.clone(), srgb);
+            assert_eq!(levels.len(), 2);
+            assert_eq!(levels[0], img, "base RGB at alpha zero is never cleared");
+            assert_eq!(levels[1].get_pixel(0, 0).0, [red, red, red, 128], "srgb={srgb}");
+        }
+        let mut row = RgbaImage::new(3, 1);
+        row.put_pixel(2, 0, Rgba([0, 0, 0, 255]));
+        let levels = resources::response_mip_chain(row, false);
+        assert_eq!(levels.len(), 2);
+        assert_eq!(levels[1].get_pixel(0, 0).0[3], 85);
+        // Odd 5x3 chain reaches 1x1 with exact area weights (5 -> 2 -> 1, 3 -> 1).
+        let mut odd = RgbaImage::new(5, 3);
+        odd.put_pixel(2, 1, Rgba([0, 0, 0, 255]));
+        let levels = resources::response_mip_chain(odd, false);
+        let dims: Vec<_> = levels.iter().map(|l| l.dimensions()).collect();
+        assert_eq!(dims, [(5, 3), (2, 1), (1, 1)]);
+        // Each destination texel covers 2.5 x 3 source texels; half the centre texel lies in
+        // each, so coverage = 255 * 0.5 / 7.5 = 17.
+        assert_eq!(levels[1].get_pixel(0, 0).0[3], 17);
+        assert_eq!(levels[1].get_pixel(1, 0).0[3], 17);
+        assert_eq!(levels[2].get_pixel(0, 0).0[3], 17);
+    }
+
+    #[test]
+    fn legacy_ui_upload_keeps_its_unassociating_conversion() {
+        let src = [128u8, 64, 0, 128, 10, 20, 30, 255, 9, 9, 9, 0];
+        let mut out = [0u8; 12];
+        crate::encode_ui_rgba(&src, &mut out);
+        let expected = |premul: u8, alpha: u8| {
+            let s = f32::from(premul) / f32::from(alpha);
+            let lin = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            } * f32::from(alpha)
+                / 255.;
+            let e = if lin <= 0.003_130_8 {
+                12.92 * lin
+            } else {
+                1.055 * lin.powf(1. / 2.4) - 0.055
+            };
+            (e * 255.).round() as u8
+        };
+        assert_eq!(out[..4], [expected(128, 128), expected(64, 128), 0, 128]);
+        assert_eq!(out[4..8], [10, 20, 30, 255]);
+        assert_eq!(out[8..], [0, 0, 0, 0]);
     }
 
     #[test]

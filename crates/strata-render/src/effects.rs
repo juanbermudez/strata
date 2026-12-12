@@ -211,3 +211,218 @@ pub struct UiLine2D {
     /// Linear premultiplied RGBA color.
     pub tint: [f32; 4],
 }
+
+// ---------------------------------------------------------------------------------------------
+// Ordered vector UI. Rectangles are [left, top, width, height] in a canvas with +x right and
+// +y down. Screen canvases use physical output pixels; panels declare their own logical size.
+// Angle zero points right and a positive sweep turns clockwise on screen.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiCap {
+    Butt,
+    Round,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UiPaint {
+    /// Linear, already premultiplied RGBA.
+    pub rgba: [f32; 4],
+    /// Optional clip rectangle in the shape's canvas; `None` clips to the canvas.
+    pub clip: Option<[f32; 4]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum UiSdfCmd {
+    Quad {
+        rect: [f32; 4],
+        radius: f32,
+        paint: UiPaint,
+    },
+    Line {
+        start: [f32; 2],
+        end: [f32; 2],
+        width: f32,
+        cap: UiCap,
+        paint: UiPaint,
+    },
+    Ring {
+        center: [f32; 2],
+        radius: f32,
+        width: f32,
+        paint: UiPaint,
+    },
+    Arc {
+        center: [f32; 2],
+        radius: f32,
+        width: f32,
+        start_rad: f32,
+        sweep_rad: f32,
+        cap: UiCap,
+        paint: UiPaint,
+    },
+    Bar {
+        rect: [f32; 4],
+        radius: f32,
+        progress: f32,
+        track: UiPaint,
+        fill: UiPaint,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum UiScreenItem<'a> {
+    Overlay(UiOverlayQuad),
+    Line(UiLine2D),
+    Shapes(&'a [UiSdfCmd]),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UiSdfPanel<'a> {
+    /// Maps the unit display plane ([-1, 1]^2, +y up) into cockpit world space.
+    pub transform: Mat4,
+    /// Positive logical canvas width and height.
+    pub canvas: [f32; 2],
+    /// Optional HDR additive glow drawn into standard-optics near-field radiance.
+    pub standard_glow: &'a [UiSdfCmd],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum UiDisplayItem<'a> {
+    Texture(DisplayQuad),
+    Shapes { panel: u32, commands: &'a [UiSdfCmd] },
+}
+
+/// Borrowed explicit composition for callers that already hold slices.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UiComposition<'a> {
+    pub screen: &'a [UiScreenItem<'a>],
+    pub panels: &'a [UiSdfPanel<'a>],
+    pub displays: &'a [UiDisplayItem<'a>],
+}
+
+impl UiComposition<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.screen.is_empty() && self.panels.is_empty() && self.displays.is_empty()
+    }
+}
+
+use core::ops::Range;
+
+#[derive(Clone, Debug)]
+pub struct UiSdfPanelDesc {
+    pub transform: Mat4,
+    pub canvas: [f32; 2],
+    pub standard_glow: Range<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub enum UiScreenOp {
+    Overlay(UiOverlayQuad),
+    Line(UiLine2D),
+    Shapes(Range<u32>),
+}
+
+#[derive(Clone, Debug)]
+pub enum UiDisplayOp {
+    Texture(DisplayQuad),
+    Shapes { panel: u32, commands: Range<u32> },
+}
+
+/// Persistent, owned ordered UI stream. Rebuild each update with `clear` (capacities survive)
+/// and hand it to the renderer through `FramePacket::ui`.
+#[derive(Clone, Debug, Default)]
+pub struct UiDisplayList {
+    commands: Vec<UiSdfCmd>,
+    panels: Vec<UiSdfPanelDesc>,
+    screen: Vec<UiScreenOp>,
+    displays: Vec<UiDisplayOp>,
+}
+
+impl UiDisplayList {
+    pub fn clear(&mut self) {
+        self.commands.clear();
+        self.panels.clear();
+        self.screen.clear();
+        self.displays.clear();
+    }
+
+    /// True when no panel, screen or display op exists, regardless of scratch commands.
+    pub fn is_empty(&self) -> bool {
+        self.panels.is_empty() && self.screen.is_empty() && self.displays.is_empty()
+    }
+
+    pub fn push_commands(&mut self, commands: &[UiSdfCmd]) -> Result<Range<u32>, String> {
+        let start = u32::try_from(self.commands.len()).map_err(|_| "UI command count overflow")?;
+        let end = u32::try_from(commands.len())
+            .ok()
+            .and_then(|n| start.checked_add(n))
+            .ok_or("UI command count overflow")?;
+        self.commands.extend_from_slice(commands);
+        Ok(start..end)
+    }
+
+    pub fn push_panel(&mut self, panel: UiSdfPanelDesc) -> Result<u32, String> {
+        self.check_range(&panel.standard_glow)?;
+        let index = u32::try_from(self.panels.len()).map_err(|_| "UI panel count overflow")?;
+        self.panels.push(panel);
+        Ok(index)
+    }
+
+    pub fn push_screen(&mut self, op: UiScreenOp) -> Result<(), String> {
+        if let UiScreenOp::Shapes(range) = &op {
+            self.check_range(range)?;
+        }
+        self.screen.push(op);
+        Ok(())
+    }
+
+    pub fn push_display(&mut self, op: UiDisplayOp) -> Result<(), String> {
+        if let UiDisplayOp::Shapes { panel, commands } = &op {
+            if *panel as usize >= self.panels.len() {
+                return Err("unknown UI panel index".into());
+            }
+            self.check_range(commands)?;
+        }
+        self.displays.push(op);
+        Ok(())
+    }
+
+    fn check_range(&self, range: &Range<u32>) -> Result<(), String> {
+        if range.start > range.end || range.end as usize > self.commands.len() {
+            return Err("invalid UI command range".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commands(&self, range: &Range<u32>) -> &[UiSdfCmd] {
+        &self.commands[range.start as usize..range.end as usize]
+    }
+    pub(crate) fn panels(&self) -> &[UiSdfPanelDesc] {
+        &self.panels
+    }
+    pub(crate) fn screen(&self) -> &[UiScreenOp] {
+        &self.screen
+    }
+    pub(crate) fn displays(&self) -> &[UiDisplayOp] {
+        &self.displays
+    }
+    /// Current vector capacities (commands, panels, screen, displays).
+    pub fn capacities(&self) -> [usize; 4] {
+        [
+            self.commands.capacity(),
+            self.panels.capacity(),
+            self.screen.capacity(),
+            self.displays.capacity(),
+        ]
+    }
+    /// Current vector lengths (commands, panels, screen, displays).
+    pub fn lengths(&self) -> [usize; 4] {
+        [
+            self.commands.len(),
+            self.panels.len(),
+            self.screen.len(),
+            self.displays.len(),
+        ]
+    }
+}

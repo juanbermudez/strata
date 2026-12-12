@@ -120,6 +120,43 @@ fn water_surface(i: Vary) -> Output {
     return output_ssr(color, heat, z, clamp(fresnel * (1.0 - horizon_fade) * 0.92, 0., 1.), 1.);
 }
 
+fn sat(x: f32) -> f32 {
+    return clamp(x, 0.0, 1.0);
+}
+
+// Double-sided cutouts shade their visible side.
+fn facing_normal(n: vec3f, v: vec3f, ground: bool) -> vec3f {
+    if !ground && mat.maps.w > 0.0 && dot(n, v) < 0.0 {
+        return -n;
+    }
+    return n;
+}
+
+// Natural inputs in fixed order: instance variation -> ground blend -> top cover.
+fn natural_inputs(
+    base: ptr<function, vec3f>,
+    n: ptr<function, vec3f>,
+    rough: ptr<function, f32>,
+    p: Pose,
+    g: GroundSample,
+    world: vec3f,
+) {
+    if mat.natural.y > 0.001 {
+        let seed = fract(sin(dot(vec2f(p.r0.w, p.r2.w), vec2f(12.9898, 78.233))) * 43758.55) * 2.-1.;
+        *base *= 1. + seed * mat.natural.y * vec3f(0.14, 0.12, 0.09);
+    }
+    if mat.natural.x > 0.001 && g.height > -5000. {
+        let blend = 1.-smoothstep(0., mat.natural.x, world.y - g.height);
+        *base = mix(*base, f.ground_tint.rgb, blend);
+        *n = normalize(mix(*n, vec3f(0.,1.,0.), blend) + vec3f(1e-6,0.,0.));
+    }
+    if mat.top_cover.a > 0.001 {
+        let amount = smoothstep(0.52, 0.84, (*n).y) * mix(0.55, 1., g.cover) * mat.top_cover.a;
+        *base = mix(*base, mat.top_cover.rgb, amount);
+        *rough = mix(*rough, 0.90, amount);
+    }
+}
+
 fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
     let p = poses[i.index];
     let g = ground_at(i.world);
@@ -227,6 +264,23 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
         }
     }
 
+    let v = normalize(f.eye.xyz-i.world);
+    // Response mask: straight RGB drives emission, linear alpha is spatial susceptibility.
+    let mask = textureSample(emissive, surf_sampler, uv);
+    let response_on = !ground && mat.response_emission.w == 1.0;
+    var exposure = 0.0;
+    if response_on {
+        n = facing_normal(n, v, ground);
+        natural_inputs(&base, &n, &rough, p, g, i.world);
+        let damage = sat(p.m0.y);
+        let wear = sat(p.m1.x);
+        exposure = sat(mask.a * (1.0 - (1.0 - sat(mat.response.y * damage))
+                                     * (1.0 - sat(mat.response.z * wear))));
+        base = mix(base, mat.substrate.rgb, exposure);
+        rough = mix(rough, mat.substrate.a, exposure);
+        metal = mix(metal, mat.response.x, exposure);
+    }
+
     var scar_glow = 0.0;
     var scar_heat = 0.0;
     for (var j = 0u; j < arrayLength(&scars); j++) {
@@ -272,23 +326,9 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
         return output(albedo_calibration_color(base, metal), 0.0, z, 1.0);
     }
 
-    let v = normalize(f.eye.xyz-i.world);
-    if !ground && mat.maps.w > 0.0 && dot(n, v) < 0.0 {
-        n = -n;
-    }
-    if mat.natural.y > 0.001 {
-        let seed = fract(sin(dot(vec2f(p.r0.w, p.r2.w), vec2f(12.9898, 78.233))) * 43758.55) * 2.-1.;
-        base *= 1. + seed * mat.natural.y * vec3f(0.14, 0.12, 0.09);
-    }
-    if mat.natural.x > 0.001 && g.height > -5000. {
-        let blend = 1.-smoothstep(0., mat.natural.x, i.world.y - g.height);
-        base = mix(base, f.ground_tint.rgb, blend);
-        n = normalize(mix(n, vec3f(0.,1.,0.), blend) + vec3f(1e-6,0.,0.));
-    }
-    if mat.top_cover.a > 0.001 {
-        let amount = smoothstep(0.52, 0.84, n.y) * mix(0.55, 1., g.cover) * mat.top_cover.a;
-        base = mix(base, mat.top_cover.rgb, amount);
-        rough = mix(rough, 0.90, amount);
+    if !response_on {
+        n = facing_normal(n, v, ground);
+        natural_inputs(&base, &n, &rough, p, g, i.world);
     }
     rough = specular_aa(n, rough);
     let nv = max(dot(n, v), 0.001);
@@ -334,7 +374,7 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
         let fres = f0_luma + (1.0 - f0_luma) * pow(1.0 - nv, 4.0);
         ssr_weight = clamp((1.0 - smoothstep(0.05, 0.28, rough)) * fres * 0.55, 0.0, 0.65);
     }
-    let emission_map = textureSample(emissive, surf_sampler, uv).rgb;
+    let emission_map = mask.rgb;
     let base_emit = mat.emission.rgb * emission_map;
     color += base_emit;
     // The accent mask opts a surface into per-instance emission.
@@ -343,12 +383,23 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
     color += inst_emit;
     let slag_col = mix(vec3f(8.2, 1.05, 0.08), vec3f(14.5, 5.2, 0.85), clamp(scar_glow, 0.0, 1.0));
     color += slag_col * scar_glow;
+    // Visible flash is radiance only; it never feeds heat.
+    color += select(vec3f(0.0), mat.response_emission.rgb * mask.a * sat(p.m0.w), response_on);
     let ambient_base = select(mat.factors.z, max(mat.factors.z, 0.115), mat.factors.z > 0.04);
     let panel_mod = mix(0.84, 1.08, clamp(dot(tex.rgb, vec3f(0.30, 0.50, 0.20)), 0.0, 1.0));
     let emit_luma = dot(base_emit + inst_emit, vec3f(0.2126, 0.7152, 0.0722));
     let emit_heat = clamp(emit_luma * 0.18, 0.0, 0.42);
-    let surf_heat = max(ambient_base, p.m0.z) * thermal_emissivity(n, v, rough, metal, ao) * panel_mod;
-    let heat = clamp(max(scar_heat, surf_heat + emit_heat), 0.0, 1.0);
+    var heat = 0.0;
+    if response_on {
+        // The mask gates instance heat above baseline; exposure gates the substrate gain.
+        let emissivity = thermal_emissivity(n, v, rough, metal, ao) * panel_mod;
+        let instance_excess = max(sat(p.m0.z) - ambient_base, 0.0);
+        let surf_heat = (ambient_base + mask.a * instance_excess) * emissivity;
+        heat = sat(max(scar_heat, surf_heat + emit_heat + mat.response.a * exposure * sat(p.m0.z)));
+    } else {
+        let surf_heat = max(ambient_base, p.m0.z) * thermal_emissivity(n, v, rough, metal, ao) * panel_mod;
+        heat = clamp(max(scar_heat, surf_heat + emit_heat), 0.0, 1.0);
+    }
     color = surface_media(i.world, color, g.height);
     return output_ssr(color, heat, z, ssr_weight, 1.);
 }

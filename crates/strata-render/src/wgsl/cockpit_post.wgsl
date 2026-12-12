@@ -18,6 +18,16 @@ fn droplet_gradient(uv: vec2f, scale: vec2f, speed: f32) -> vec2f {
 }
 
 @fragment fn canopy(i: Vary) -> @location(0) vec4f {
+    return canopy_transport(i, false);
+}
+
+// Transmission diagnostic: the reflected/glint driver is held at a fixed reference of 1 so only
+// the transmitted exterior term depends on the substituted field.
+@fragment fn canopy_diagnostic(i: Vary) -> @location(0) vec4f {
+    return canopy_transport(i, true);
+}
+
+fn canopy_transport(i: Vary, fixed_glint: bool) -> vec4f {
     let uv = i.pos.xy/f.viewport.xy;
     let edge = smoothstep(0.12, 0.55, length(uv-0.5));
     let pane = vec2f(uv.x*f.viewport.x/f.viewport.y, uv.y);
@@ -36,7 +46,7 @@ fn droplet_gradient(uv: vec2f, scale: vec2f, speed: f32) -> vec2f {
     let rivulet = flow*stream*exp(-180.*stream*stream)*12.;
     let slope = (drops+vec2f(rivulet,0.))*water;
     let transmitted = textureSampleLevel(planar, clamp_sampler, uv+slope*0.018, 0.).rgb;
-    let light = max(dot(transmitted, vec3f(0.21,0.72,0.07)),0.02);
+    let light = select(max(dot(transmitted, vec3f(0.21,0.72,0.07)),0.02), 1.0, fixed_glint);
     let hair = pane.y*260.+pane.x*75.+pane.x*pane.x*15.;
     let scratch = (1.-smoothstep(0.02,max(0.06,fwidth(hair)),abs(fract(hair)-0.5)))
         *smoothstep(0.76,0.92,noise(vec3f(pane.x*39.,floor(hair),0.)));

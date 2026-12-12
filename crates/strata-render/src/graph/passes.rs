@@ -1,4 +1,60 @@
 use super::*;
+use super::view as view_of;
+use ui_sdf::{DisplayRef, PlanStep, ScreenRef, UiSdfPass};
+
+/// Borrowed per-frame UI state shared by every seam.
+pub(super) struct UiDraw<'a> {
+    pub plan: &'a UiPlan,
+    pub src: UiSource<'a>,
+    pub group: Option<&'a g::BindGroup>,
+}
+
+/// Unique quad-uniform cache slots for every textured/line draw in one frame. Slots 0..=5
+/// stay reserved for frame bindings, so no slot is rewritten before submit.
+pub(super) struct QuadSlots(usize);
+impl QuadSlots {
+    pub fn new() -> Self {
+        Self(6)
+    }
+    pub fn next(&mut self) -> usize {
+        self.0 += 1;
+        self.0 - 1
+    }
+}
+
+fn overlay_matrix(ui: &UiOverlayQuad) -> Mat4 {
+    if let Some(corners) = ui.corners {
+        quad_homography_matrix(corners)
+    } else {
+        let [x, y, w, h] = ui.rect;
+        Mat4::from_translation(Vec3::new(2. * x + w - 1., 1. - 2. * y - h, 0.))
+            * Mat4::from_scale(Vec3::new(w, h, 1.))
+    }
+}
+
+/// Normalized endpoints and a physical-pixel width as a unit-quad transform.
+fn line_matrix(line: &UiLine2D, surface_size: [u32; 2]) -> Option<Mat4> {
+    let pixels = Vec2::new(surface_size[0] as f32, surface_size[1] as f32);
+    let ndc = Vec2::new(1., -1.);
+    let start = Vec2::from(line.start);
+    let end = Vec2::from(line.end);
+    let delta = end - start;
+    let unit = (delta * pixels).try_normalize()?;
+    if !line.thickness_px.is_finite() || line.thickness_px <= 0. {
+        return None;
+    }
+    // Each column spans half a quad axis. Rotate the perpendicular in pixel space.
+    let along = delta * ndc;
+    let across = -unit.perp() * line.thickness_px / pixels * ndc;
+    let center = (start + end - Vec2::ONE) * ndc;
+    Some(Mat4::from_cols(
+        along.extend(0.).extend(0.),
+        across.extend(0.).extend(0.),
+        Vec4::Z,
+        center.extend(0.).extend(1.),
+    ))
+}
+
 fn begin<'a>(
     e: &'a mut g::CommandEncoder,
     label: &str,
@@ -500,6 +556,8 @@ impl Graph {
         exterior: &g::TextureView,
         near_depth: &g::TextureView,
         pipes: &OutputPipes,
+        ui: &UiDraw,
+        slots: &mut QuadSlots,
         counts: &mut Counts,
     ) {
         let hdr = matches!(f.optics.mode, OpticsMode::Standard);
@@ -543,19 +601,130 @@ impl Graph {
             p.set_pipeline(&pipes.canopy);
             counts.draw(&mut p, &self.meshes[m.0], idx, 1);
         }
-        p.set_pipeline(&pipes.display);
-        for (i, display) in cabin.displays.iter().enumerate() {
+        self.draw_displays(d, q, &mut p, f, cabin, pipes, ui, slots, counts);
+    }
+
+    /// Display seam: legacy cockpit displays, then the ordered display stream exactly once.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_displays(
+        &self,
+        d: &g::Device,
+        q: &g::Queue,
+        p: &mut g::RenderPass,
+        f: &FramePacket,
+        cabin: &CockpitPassDesc,
+        pipes: &OutputPipes,
+        ui: &UiDraw,
+        slots: &mut QuadSlots,
+        counts: &mut Counts,
+    ) {
+        let view_proj = cabin.camera.proj * cabin.camera.view;
+        let mut textured = |p: &mut g::RenderPass, display: &DisplayQuad, counts: &mut Counts| {
+            p.set_pipeline(&pipes.display);
             let group = self.quad_group(
                 d,
                 q,
-                6 + i,
-                cabin.camera.proj * cabin.camera.view * display.transform,
+                slots.next(),
+                view_proj * display.transform,
                 [1.; 4],
                 display.texture,
                 f.sky.time,
             );
             p.set_bind_group(0, &group, &[]);
-            counts.simple(&mut p, 6);
+            counts.simple(p, 6);
+        };
+        for display in cabin.displays {
+            textured(p, display, counts);
+        }
+        for step in &ui.plan.display {
+            match step {
+                PlanStep::Op(i) => {
+                    if let DisplayRef::Texture(display) = ui.src.display(*i as usize) {
+                        textured(p, display, counts);
+                    }
+                }
+                PlanStep::Sdf(run) => {
+                    self.draw_sdf(d, p, pipes.format, UiSdfPass::Display, ui, run, counts);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_sdf(
+        &self,
+        d: &g::Device,
+        p: &mut g::RenderPass,
+        format: g::TextureFormat,
+        pass: UiSdfPass,
+        ui: &UiDraw,
+        run: &core::ops::Range<u32>,
+        counts: &mut Counts,
+    ) {
+        let Some(group) = ui.group else {
+            return;
+        };
+        let pipe = self.ui_gpu.lock().unwrap().pipeline(d, format, pass);
+        p.set_pipeline(&pipe);
+        p.set_bind_group(0, group, &[]);
+        counts.sdf(p, run);
+    }
+
+    /// Native seam: legacy overlays, legacy lines, then the ordered screen stream exactly once.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_screen_ui(
+        &self,
+        d: &g::Device,
+        q: &g::Queue,
+        e: &mut g::CommandEncoder,
+        f: &FramePacket,
+        out: &g::TextureView,
+        pipes: &OutputPipes,
+        surface_size: [u32; 2],
+        ui: &UiDraw,
+        slots: &mut QuadSlots,
+        counts: &mut Counts,
+    ) {
+        if f.ui_overlays.is_empty() && f.ui_lines.is_empty() && ui.plan.screen.is_empty() {
+            return;
+        }
+        let mut p = begin(e, "UI", &color(out, g::LoadOp::Load), None);
+        let mut quad = |p: &mut g::RenderPass,
+                        m: Mat4,
+                        tint: [f32; 4],
+                        tex: TextureHandle,
+                        time: f32,
+                        counts: &mut Counts| {
+            p.set_pipeline(&pipes.ui);
+            let group = self.quad_group(d, q, slots.next(), m, tint, tex, time);
+            p.set_bind_group(0, &group, &[]);
+            counts.simple(p, 6);
+        };
+        for o in f.ui_overlays {
+            quad(&mut p, overlay_matrix(o), o.tint, o.texture, f.sky.time, counts);
+        }
+        for l in f.ui_lines {
+            if let Some(m) = line_matrix(l, surface_size) {
+                quad(&mut p, m, l.tint, TextureHandle(0), 0., counts);
+            }
+        }
+        for step in &ui.plan.screen {
+            match step {
+                PlanStep::Op(i) => match ui.src.screen(*i as usize) {
+                    ScreenRef::Overlay(o) => {
+                        quad(&mut p, overlay_matrix(o), o.tint, o.texture, f.sky.time, counts)
+                    }
+                    ScreenRef::Line(l) => {
+                        if let Some(m) = line_matrix(l, surface_size) {
+                            quad(&mut p, m, l.tint, TextureHandle(0), 0., counts);
+                        }
+                    }
+                    ScreenRef::Shapes(_) => {}
+                },
+                PlanStep::Sdf(run) => {
+                    self.draw_sdf(d, &mut p, pipes.format, UiSdfPass::Native, ui, run, counts);
+                }
+            }
         }
     }
 
@@ -572,8 +741,23 @@ impl Graph {
         out: &g::TextureView,
         out_format: g::TextureFormat,
         planar_reflections: bool,
+        ui_source: UiSource,
     ) -> Result<Counts, String> {
-        self.validate_packet(f)?;
+        let diagnostic = self.validate_frame(f, ui_source)?;
+        let (plan_guard, ui_group) = self.prepare_ui(d, q, f, ui_source, surface_size)?;
+        let plan: &UiPlan = &plan_guard;
+        let ui = UiDraw {
+            plan,
+            src: ui_source,
+            group: ui_group.as_ref(),
+        };
+        let mut slots = QuadSlots::new();
+        if let Some(rgb) = diagnostic {
+            let present = Some((out, out_format));
+            return self
+                .encode_diagnostic(d, q, e, f, c, [scene_size, surface_size], rgb, &ui, present)
+                .map(|(counts, _)| counts);
+        }
         if let Some(t) = f.terrain {
             if let Some(patch) = &t.dirty {
                 self.meshes[t.mesh.0].patch(q, patch)?;
@@ -611,23 +795,7 @@ impl Graph {
                 (&tex.view, hdr, if hdr { 2.0 } else { 1.0 })
             }
         };
-        let visual_backdrop = f
-            .sky
-            .backdrop
-            .or_else(|| f.sky.panorama.and_then(|h| self.textures[h.0].backdrop));
-        let (sky_texture, sky_equirect, sky_pano_mode, plate_aspect) = match visual_backdrop {
-            Some(bh) => {
-                let (tw, th) = self.textures[bh.0].dimensions();
-                let aspect = tw as f32 / th.max(1) as f32;
-                (bh, false, 3.0, aspect)
-            }
-            None => (
-                f.sky.panorama.unwrap_or(TextureHandle(0)),
-                is_hdr,
-                ibl_pano_mode,
-                16.0 / 9.0,
-            ),
-        };
+        let (sky_texture, sky_equirect, sky_pano_mode, plate_aspect) = self.sky_source(f);
 
         // Temporal auto-exposure ping-pong state (zero overhead & bit-deterministic when auto_exposure == 0).
         let auto_exp_active = f.optics.auto_exposure > 0.0001
@@ -864,10 +1032,14 @@ impl Graph {
             if n == 0 {
                 return false;
             }
-            let mat = &self.materials[self.meshes[m.0].material.0].desc;
+            let material = &self.materials[self.meshes[m.0].material.0];
+            let mat = &material.desc;
             mat.surface_kind == SurfaceKind::Water
                 || mat.roughness < 0.28
                 || mat.metal_rough.is_some()
+                || material
+                    .response
+                    .is_some_and(|r| r.substrate_roughness < 0.28)
         });
         let has_ssr = !planar_reflections
             && matches!(f.optics.mode, OpticsMode::Standard)
@@ -1341,6 +1513,10 @@ impl Graph {
                     },
                 );
                 self.ranges(&mut p, cabin.mesh_ranges, &mut counts);
+                if !plan.glow.is_empty() {
+                    let hdr = crate::shading::scene_hdr(d);
+                    self.draw_sdf(d, &mut p, hdr, UiSdfPass::Glow, &ui, &plan.glow, &mut counts);
+                }
             }
             Some((camera, local))
         } else {
@@ -1455,6 +1631,8 @@ impl Graph {
                     &targets.exterior,
                     &targets.near,
                     &dest_pipes,
+                    &ui,
+                    &mut slots,
                     &mut counts,
                 );
             }
@@ -1483,6 +1661,8 @@ impl Graph {
                         &targets.exterior,
                         &targets.near,
                         srgb_pipes,
+                        &ui,
+                        &mut slots,
                         &mut counts,
                     );
                     composed
@@ -1499,6 +1679,8 @@ impl Graph {
                         dummy,
                         &targets.near,
                         srgb_pipes,
+                        &ui,
+                        &mut slots,
                         &mut counts,
                     );
                     &targets.exterior
@@ -1515,52 +1697,312 @@ impl Graph {
             );
         }
 
-        // Composite UI overlays directly onto full native presentation resolution for razor-sharp typography.
-        if !f.ui_overlays.is_empty() || !f.ui_lines.is_empty() {
-            let mut p = begin(e, "UI", &color(out, g::LoadOp::Load), None);
-            p.set_pipeline(&dest_pipes.ui);
-            for (i, ui) in f.ui_overlays.iter().enumerate() {
-                let m = if let Some(corners) = ui.corners {
-                    quad_homography_matrix(corners)
-                } else {
-                    let [x, y, w, h] = ui.rect;
-                    Mat4::from_translation(Vec3::new(2. * x + w - 1., 1. - 2. * y - h, 0.))
-                        * Mat4::from_scale(Vec3::new(w, h, 1.))
-                };
-                let group = self.quad_group(d, q, 14 + i, m, ui.tint, ui.texture, f.sky.time);
-                p.set_bind_group(0, &group, &[]);
-                counts.simple(&mut p, 6);
-            }
-            let pixels = Vec2::new(surface_size[0] as f32, surface_size[1] as f32);
-            let ndc = Vec2::new(1., -1.);
-            for (i, line) in f.ui_lines.iter().enumerate() {
-                let start = Vec2::from(line.start);
-                let end = Vec2::from(line.end);
-                let delta = end - start;
-                let Some(unit) = (delta * pixels).try_normalize() else {
-                    continue;
-                };
-                if !line.thickness_px.is_finite() || line.thickness_px <= 0. {
-                    continue;
-                }
-                // Each column spans half a quad axis. Rotate the perpendicular in pixel space.
-                let along = delta * ndc;
-                let across = -unit.perp() * line.thickness_px / pixels * ndc;
-                let center = (start + end - Vec2::ONE) * ndc;
-                let matrix = Mat4::from_cols(
-                    along.extend(0.).extend(0.),
-                    across.extend(0.).extend(0.),
-                    Vec4::Z,
-                    center.extend(0.).extend(1.),
-                );
-                let slot = 14 + f.ui_overlays.len() + i;
-                let group = self.quad_group(d, q, slot, matrix, line.tint, TextureHandle(0), 0.);
-                p.set_bind_group(0, &group, &[]);
-                counts.simple(&mut p, 6);
-            }
-        }
+        // Composite UI directly onto full native presentation resolution for razor-sharp typography.
+        self.draw_screen_ui(
+            d,
+            q,
+            e,
+            f,
+            out,
+            &dest_pipes,
+            surface_size,
+            &ui,
+            &mut slots,
+            &mut counts,
+        );
         Ok(counts)
     }
+    /// Visual sky texture, equirect sampling, sky mode and plate aspect for frame uniforms.
+    fn sky_source(&self, f: &FramePacket) -> (TextureHandle, bool, f32, f32) {
+        let (is_hdr, ibl_pano_mode) = match f.sky.panorama {
+            None => (false, 0.0),
+            Some(h) => {
+                let hdr = self.textures[h.0].is_hdr();
+                (hdr, if hdr { 2.0 } else { 1.0 })
+            }
+        };
+        let visual_backdrop = f
+            .sky
+            .backdrop
+            .or_else(|| f.sky.panorama.and_then(|h| self.textures[h.0].backdrop));
+        match visual_backdrop {
+            Some(bh) => {
+                let (tw, th) = self.textures[bh.0].dimensions();
+                let aspect = tw as f32 / th.max(1) as f32;
+                (bh, false, 3.0, aspect)
+            }
+            None => (
+                f.sky.panorama.unwrap_or(TextureHandle(0)),
+                is_hdr,
+                ibl_pano_mode,
+                16.0 / 9.0,
+            ),
+        }
+    }
+
+    /// All packet, UI and diagnostic input checks, before any GPU write or history change.
+    fn validate_frame(&self, f: &FramePacket, ui: UiSource) -> Result<Option<[f32; 3]>, String> {
+        self.validate_packet(f)?;
+        self.validate_ui(f, ui)?;
+        f.diagnostic_exterior.map(clamp_exterior).transpose()
+    }
+
+    /// Build the painter-order plan and upload its records (skipped when there are none).
+    fn prepare_ui(
+        &self,
+        d: &g::Device,
+        q: &g::Queue,
+        f: &FramePacket,
+        ui: UiSource,
+        surface_size: [u32; 2],
+    ) -> Result<(std::sync::MutexGuard<'_, UiPlan>, Option<g::BindGroup>), String> {
+        let limits = d.limits();
+        let storage_limit =
+            u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let mut plan = self.ui_plan.lock().unwrap();
+        plan.build(f, ui, surface_size, storage_limit)?;
+        let group = self.ui_gpu.lock().unwrap().prepare(d, q, &plan)?;
+        Ok((plan, group))
+    }
+
+    /// Encode a transmission diagnostic frame and return the native linear float image.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_linear(
+        &self,
+        d: &g::Device,
+        q: &g::Queue,
+        e: &mut g::CommandEncoder,
+        f: &FramePacket,
+        c: CameraDesc,
+        scene_size: [u32; 2],
+        surface_size: [u32; 2],
+        ui_source: UiSource,
+    ) -> Result<(Counts, g::Texture), String> {
+        let rgb = self
+            .validate_frame(f, ui_source)?
+            .ok_or("linear float readback requires a diagnostic exterior")?;
+        let (plan, group) = self.prepare_ui(d, q, f, ui_source, surface_size)?;
+        let ui = UiDraw {
+            plan: &plan,
+            src: ui_source,
+            group: group.as_ref(),
+        };
+        self.encode_diagnostic(d, q, e, f, c, [scene_size, surface_size], rgb, &ui, None)
+    }
+
+    /// Diagnostic frame: a uniform linear exterior replaces everything after exterior optics.
+    /// The real near geometry, canopy transport, displays and native UI are replayed once on
+    /// float targets; no exposure, adaptation or history state is read or written.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_diagnostic(
+        &self,
+        d: &g::Device,
+        q: &g::Queue,
+        e: &mut g::CommandEncoder,
+        f: &FramePacket,
+        c: CameraDesc,
+        [scene_size, surface_size]: [[u32; 2]; 2],
+        rgb: [f32; 3],
+        ui: &UiDraw,
+        present: Option<(&g::TextureView, g::TextureFormat)>,
+    ) -> Result<(Counts, g::Texture), String> {
+        let mut counts = Counts::default();
+        let mut slots = QuadSlots::new();
+        let mut cache = self.diag_targets.lock().unwrap();
+        if cache
+            .as_ref()
+            .is_none_or(|t| t.scene != scene_size || t.surface != surface_size)
+        {
+            *cache = Some(DiagTargets::new(d, scene_size, surface_size));
+        }
+        let t = cache.as_ref().unwrap();
+        let float_pipes = self.output_pipes(d, HDR);
+        let dummy = &self.textures[0].view;
+        let std_optics = matches!(f.optics.mode, OpticsMode::Standard);
+        let field = g::Color {
+            r: f64::from(rgb[0]),
+            g: f64::from(rgb[1]),
+            b: f64::from(rgb[2]),
+            a: 1.,
+        };
+        let cascades = compute_shadow_cascades(c, f.lighting);
+        let (sky_texture, sky_equirect, sky_pano_mode, plate_aspect) = self.sky_source(f);
+        let half = scene_size.map(|n| n.div_ceil(2));
+        let bloom_levels = 4.min(half[0].max(half[1]).ilog2() + 1);
+        let frame_uniform = |camera: CameraDesc, mode: f32| {
+            Uniform::new(
+                f,
+                camera,
+                scene_size,
+                cascades,
+                mode,
+                sky_pano_mode,
+                plate_aspect,
+                false,
+                1. / 60.,
+                bloom_levels,
+                false,
+            )
+        };
+        let screen_frame = self.frame(d, &frame_uniform(c, 0.), dummy, false);
+
+        let near = if let Some(cabin) = &f.cockpit {
+            let mut cabin_frame = frame_uniform(cabin.camera, 2.);
+            let sun = c
+                .view
+                .transform_vector3(f.lighting.direction)
+                .normalize_or(Vec3::Y);
+            cabin_frame.sun_dir = sun.extend(0.).into();
+            cabin_frame.ground_field = [0.; 4];
+            let camera = self.frame_binding(
+                d,
+                q,
+                2,
+                sky_texture,
+                sky_equirect,
+                bytemuck::bytes_of(&cabin_frame),
+            );
+            let local = self.scene(d, q, 2, cabin.poses, cabin.lights, &[], &[])?;
+            Some((cabin, camera, local))
+        } else {
+            None
+        };
+        let near_world = |refl: &g::TextureView| {
+            self.world(
+                d,
+                WorldViews {
+                    ground: &self.default_ground,
+                    shadow: &self.dummy_depth,
+                    spot_shadow: &self.dummy_spot_depth,
+                    refl,
+                    depth: dummy,
+                    ao_contact: &self.white_ao,
+                },
+            )
+        };
+        // Uniform field, then opaque linear cabin coverage with fresh near depth.
+        {
+            let mut p = begin(
+                e,
+                "diagnostic near geometry",
+                &color(&t.comp_view, g::LoadOp::Clear(field)),
+                Some((&t.depth, g::LoadOp::Clear(1.))),
+            );
+            if let Some((cabin, camera, local)) = &near {
+                let world = near_world(dummy);
+                p.set_pipeline(&self.p.cabin_hdr);
+                self.bind_world(
+                    &mut p,
+                    Groups {
+                        camera,
+                        scene: local,
+                        world: &world,
+                    },
+                );
+                self.ranges(&mut p, cabin.mesh_ranges, &mut counts);
+                if std_optics && !ui.plan.glow.is_empty() {
+                    self.draw_sdf(d, &mut p, HDR, UiSdfPass::Glow, ui, &ui.plan.glow, &mut counts);
+                }
+            }
+        }
+        if let Some((cabin, camera, local)) = &near {
+            // Canopy refraction samples an immutable copy: STD sees the field with its cabin,
+            // sensor modes see the bare exterior field.
+            if cabin.canopy.is_some() {
+                if std_optics {
+                    e.copy_texture_to_texture(
+                        t.comp.as_image_copy(),
+                        t.frozen.as_image_copy(),
+                        t.comp.size(),
+                    );
+                } else {
+                    begin(e, "diagnostic exterior", &color(&t.frozen_view, g::LoadOp::Clear(field)), None);
+                }
+            }
+            let world = near_world(&t.frozen_view);
+            let mut p = begin(
+                e,
+                "diagnostic canopy and displays",
+                &color(&t.comp_view, g::LoadOp::Load),
+                Some((&t.depth, g::LoadOp::Load)),
+            );
+            self.bind_world(
+                &mut p,
+                Groups {
+                    camera,
+                    scene: local,
+                    world: &world,
+                },
+            );
+            if let Some((m, idx)) = cabin.canopy {
+                p.set_pipeline(&self.diagnostic_canopy(d));
+                counts.draw(&mut p, &self.meshes[m.0], idx, 1);
+            }
+            self.draw_displays(d, q, &mut p, f, cabin, &float_pipes, ui, &mut slots, &mut counts);
+        }
+        // Resample to native size with the production kernel, in float.
+        let native = match &t.native {
+            Some((tex, view)) => {
+                let group = bind(
+                    d,
+                    &self.layouts.post,
+                    &[
+                        view_of(&t.comp_view),
+                        view_of(dummy),
+                        view_of(dummy),
+                        g::BindingResource::Sampler(&self.clamp),
+                        view_of(dummy),
+                        view_of(dummy),
+                    ],
+                );
+                let mut p = begin(e, "diagnostic upscale", &color(view, CLEAR), None);
+                p.set_pipeline(&float_pipes.upscale);
+                p.set_bind_group(0, &screen_frame, &[]);
+                p.set_bind_group(1, &self.empty, &[]);
+                p.set_bind_group(2, &self.empty, &[]);
+                p.set_bind_group(3, &group, &[]);
+                counts.simple(&mut p, 3);
+                (tex, view)
+            }
+            None => (&t.comp, &t.comp_view),
+        };
+        self.draw_screen_ui(
+            d,
+            q,
+            e,
+            f,
+            native.1,
+            &float_pipes,
+            surface_size,
+            ui,
+            &mut slots,
+            &mut counts,
+        );
+        if let Some((out, format)) = present {
+            // Inspection only: encode the float image to the ordinary destination.
+            let group = bind(
+                d,
+                &self.layouts.post,
+                &[
+                    view_of(native.1),
+                    view_of(dummy),
+                    view_of(dummy),
+                    g::BindingResource::Sampler(&self.clamp),
+                    view_of(dummy),
+                    view_of(dummy),
+                ],
+            );
+            let mut p = begin(e, "diagnostic present", &color(out, CLEAR), None);
+            p.set_pipeline(&self.output_pipes(d, format).copy);
+            p.set_bind_group(0, &screen_frame, &[]);
+            p.set_bind_group(1, &self.empty, &[]);
+            p.set_bind_group(2, &self.empty, &[]);
+            p.set_bind_group(3, &group, &[]);
+            counts.simple(&mut p, 3);
+        }
+        Ok((counts, native.0.clone()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn quad_group(
         &self,
@@ -1582,6 +2024,14 @@ impl Graph {
         self.frame_binding(d, q, slot, id, false, bytemuck::cast_slice(&data))
     }
 }
+/// Validate and clamp a diagnostic exterior override before any GPU work.
+fn clamp_exterior(rgb: [f32; 3]) -> Result<[f32; 3], String> {
+    if rgb.iter().any(|v| !v.is_finite()) {
+        return Err("non-finite diagnostic exterior".into());
+    }
+    Ok(rgb.map(|v| v.clamp(0., 65504.)))
+}
+
 const IDENTITY: PoseInstance80B = PoseInstance80B {
     row0: [1., 0., 0., 0.],
     row1: [0., 1., 0., 0.],

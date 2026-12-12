@@ -63,6 +63,7 @@ pub const IBL: &str = concat!(
     include_str!("wgsl/ibl.wgsl")
 );
 pub const UI: &str = include_str!("wgsl/ui_compose.wgsl");
+pub const UI_SDF: &str = include_str!("wgsl/ui_sdf.wgsl");
 pub const FLAT: &str = r#"
 struct Pose {r0:vec4f,r1:vec4f,r2:vec4f,meta0:vec4f,meta1:vec4f}
 @group(0) @binding(0) var<uniform> camera:mat4x4f;

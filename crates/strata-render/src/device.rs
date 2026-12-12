@@ -1,6 +1,6 @@
 use crate::{
     geometry::{MeshBuilder, Vertex44B},
-    graph::{Counts, Graph, FORMAT},
+    graph::{Counts, Graph, UiSource, FORMAT},
     shading, *,
 };
 use std::{
@@ -477,6 +477,28 @@ impl WgpuRenderer {
     pub fn register_material(&mut self, m: MaterialDesc) -> Result<MaterialHandle, String> {
         self.graph.register_material(&self.device, m)
     }
+
+    /// Register an immutable response texture: straight RGB (`srgb` describes RGB only) plus
+    /// linear susceptibility in alpha, with a full independent-channel box mip chain.
+    pub fn register_response_texture(
+        &mut self,
+        image: image::RgbaImage,
+        srgb: bool,
+    ) -> Result<TextureHandle, String> {
+        self.graph
+            .register_response_texture(&self.device, &self.queue, image, srgb)
+    }
+
+    /// Register a material whose `emissive` response texture and pose damage/wear reveal an
+    /// authored substrate (mode 1). `desc.emissive` must come from `register_response_texture`.
+    pub fn register_material_with_response(
+        &mut self,
+        desc: MaterialDesc,
+        response: SurfaceResponseDesc,
+    ) -> Result<MaterialHandle, String> {
+        self.graph
+            .register_material_with_response(&self.device, desc, response)
+    }
     pub fn register_mesh(
         &mut self,
         mesh: MeshBuilder,
@@ -560,11 +582,14 @@ impl WgpuRenderer {
         &self,
         enc: &mut gpu::CommandEncoder,
         f: &FramePacket,
+        ui: &UiComposition,
         surface_size: [u32; 2],
         out: &gpu::TextureView,
         out_format: gpu::TextureFormat,
         flat_pipe: &gpu::RenderPipeline,
     ) -> Result<(Counts, [u32; 2]), String> {
+        // Resolve the single UI source once, before any GPU write.
+        let source = UiSource::resolve(f.ui, ui)?;
         if let Some(c) = f.camera_desc {
             let scene_size = self.scale_config.compute_scene_size(surface_size);
             let counts = self.graph.encode(
@@ -578,8 +603,15 @@ impl WgpuRenderer {
                 out,
                 out_format,
                 self.scale_config.planar_reflections,
+                source,
             )?;
             return Ok((counts, scene_size));
+        }
+        if !source.is_empty() {
+            return Err("UI composition requires a scene camera".into());
+        }
+        if f.diagnostic_exterior.is_some() {
+            return Err("diagnostic exterior requires a scene camera".into());
         }
         if f.vertices.is_empty() || f.vertices.len() % 3 != 0 {
             return Err("expected complete triangles".into());
@@ -644,6 +676,16 @@ impl WgpuRenderer {
         frame: &FramePacket,
         target: &FrameTarget,
     ) -> Result<FrameFence, String> {
+        self.submit_frame_with_ui(frame, &UiComposition::default(), target)
+    }
+
+    /// Submit with an explicit borrowed UI composition (mutually exclusive with `frame.ui`).
+    pub fn submit_frame_with_ui(
+        &self,
+        frame: &FramePacket<'_>,
+        ui: &UiComposition<'_>,
+        target: &FrameTarget,
+    ) -> Result<FrameFence, String> {
         let _serial = self.submission.lock().unwrap();
         let start = Instant::now();
         if self.recovery_state() != GpuRecoveryState::Ready {
@@ -653,6 +695,7 @@ impl WgpuRenderer {
         let (counts, scene_size) = self.encode(
             &mut enc,
             frame,
+            ui,
             target.size,
             &target.view,
             FORMAT,
@@ -671,6 +714,17 @@ impl WgpuRenderer {
     pub fn render_offscreen_rgba(
         &self,
         frame: &FramePacket,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        self.render_offscreen_rgba_with_ui(frame, &UiComposition::default(), width, height)
+    }
+
+    /// Offscreen sRGB readback with an explicit borrowed UI composition.
+    pub fn render_offscreen_rgba_with_ui(
+        &self,
+        frame: &FramePacket<'_>,
+        ui: &UiComposition<'_>,
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, String> {
@@ -719,6 +773,7 @@ impl WgpuRenderer {
         let (counts, scene_size) = self.encode(
             &mut enc,
             frame,
+            ui,
             surface_size,
             &view,
             FORMAT,
@@ -757,6 +812,101 @@ impl WgpuRenderer {
         self.record(start, counts, scene_size, surface_size);
         Ok(pixels)
     }
+    /// Linear float capture of a transmission diagnostic frame (`frame.diagnostic_exterior`
+    /// must be `Some`): native-size RGBA, top-left row-major, values above 1 retained.
+    pub fn render_offscreen_linear_rgba16f(
+        &self,
+        frame: &FramePacket<'_>,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<[f32; 4]>, String> {
+        let _serial = self.submission.lock().unwrap();
+        let start = Instant::now();
+        if frame.diagnostic_exterior.is_none() {
+            return Err("linear float readback requires a diagnostic exterior".into());
+        }
+        let camera = frame
+            .camera_desc
+            .ok_or("diagnostic exterior requires a scene camera")?;
+        let no_explicit = UiComposition::default();
+        let source = UiSource::resolve(frame.ui, &no_explicit)?;
+        if self.recovery_state() != GpuRecoveryState::Ready {
+            return Err("device lost; call recover".into());
+        }
+        let limit = self.device.limits();
+        if width == 0
+            || height == 0
+            || width > limit.max_texture_dimension_2d
+            || height > limit.max_texture_dimension_2d
+        {
+            return Err("invalid frame dimensions".into());
+        }
+        let pitch = (8 * width).next_multiple_of(gpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer_size = u64::from(pitch) * u64::from(height);
+        if buffer_size > limit.max_buffer_size {
+            return Err("frame exceeds device readback limit".into());
+        }
+        let surface_size = [width, height];
+        let scene_size = self.scale_config.compute_scene_size(surface_size);
+        let out = self.device.create_buffer(&gpu::BufferDescriptor {
+            label: Some("linear readback"),
+            size: buffer_size,
+            usage: gpu::BufferUsages::MAP_READ | gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let (counts, texture) = self.graph.encode_linear(
+            &self.device,
+            &self.queue,
+            &mut enc,
+            frame,
+            camera,
+            scene_size,
+            surface_size,
+            source,
+        )?;
+        enc.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            gpu::TexelCopyBufferInfo {
+                buffer: &out,
+                layout: gpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: Some(height),
+                },
+            },
+            gpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(enc.finish()));
+        let slice = out.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(gpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(gpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let data = slice.get_mapped_range();
+        let row_bytes = width as usize * 8;
+        let mut pixels = Vec::with_capacity(width as usize * height as usize);
+        for padded_row in data.chunks_exact(pitch as usize) {
+            for texel in padded_row[..row_bytes].chunks_exact(8) {
+                pixels.push(std::array::from_fn(|c| {
+                    f16_to_f32(u16::from_le_bytes([texel[2 * c], texel[2 * c + 1]]))
+                }));
+            }
+        }
+        drop(data);
+        out.unmap();
+        self.record(start, counts, scene_size, surface_size);
+        Ok(pixels)
+    }
+
     pub fn attach_surface(
         &mut self,
         window: impl Into<gpu::SurfaceTarget<'static>>,
@@ -814,6 +964,15 @@ impl WgpuRenderer {
     /// Present the same composed frame graph used by offscreen readback directly
     /// to the native presentation swapchain without redundant intermediate blits.
     pub fn present_frame_packet(&mut self, f: &FramePacket) -> Result<(), String> {
+        self.present_frame_packet_with_ui(f, &UiComposition::default())
+    }
+
+    /// Present with an explicit borrowed UI composition (mutually exclusive with `frame.ui`).
+    pub fn present_frame_packet_with_ui(
+        &mut self,
+        f: &FramePacket<'_>,
+        ui: &UiComposition<'_>,
+    ) -> Result<(), String> {
         self.recover()?;
         let start = Instant::now();
         let s = self.surface.as_ref().ok_or("surface not attached")?;
@@ -835,6 +994,7 @@ impl WgpuRenderer {
         let (counts, scene_size) = self.encode(
             &mut enc,
             f,
+            ui,
             surface_size,
             &dest,
             s.config.format,
@@ -901,6 +1061,19 @@ impl WindowSurface {
         self.renderer.present_frame(f)
     }
 }
+/// IEEE binary16 to f32, including subnormals, infinities and NaN.
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = (h >> 10) & 0x1f;
+    let frac = f32::from(h & 0x3ff);
+    sign * match exp {
+        0 => frac * (2.0f32).powi(-24),
+        31 if frac == 0. => f32::INFINITY,
+        31 => f32::NAN,
+        e => (1.0 + frac / 1024.0) * (2.0f32).powi(i32::from(e) - 15),
+    }
+}
+
 fn make_pipeline(device: &gpu::Device, format: gpu::TextureFormat) -> gpu::RenderPipeline {
     let shader = device.create_shader_module(gpu::ShaderModuleDescriptor {
         label: Some("flat"),

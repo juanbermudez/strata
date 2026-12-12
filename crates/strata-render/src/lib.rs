@@ -248,6 +248,40 @@ impl Default for MaterialDesc {
         }
     }
 }
+/// Authored substrate revealed by pose damage/wear through a response texture's linear alpha.
+/// Registered with [`WgpuRenderer::register_material_with_response`]; all colors are linear.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceResponseDesc {
+    pub substrate_rgb: [f32; 3],
+    pub substrate_roughness: f32,
+    pub substrate_metallic: f32,
+    pub damage_scale: f32,
+    pub wear_scale: f32,
+    pub thermal_gain: f32,
+    pub flash_rgb: [f32; 3],
+}
+impl SurfaceResponseDesc {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let unit = |v: f32| v.is_finite() && (0. ..=1.).contains(&v);
+        let half = |v: f32| v.is_finite() && (0. ..=65504.).contains(&v);
+        if !self.substrate_rgb.iter().all(|&v| unit(v))
+            || !unit(self.substrate_metallic)
+            || !unit(self.damage_scale)
+            || !unit(self.wear_scale)
+        {
+            return Err("surface response reflectance, metallic and scales must be in [0, 1]".into());
+        }
+        if !(self.substrate_roughness.is_finite()
+            && (0.045..=1.).contains(&self.substrate_roughness))
+        {
+            return Err("surface response roughness must be in [0.045, 1]".into());
+        }
+        if !half(self.thermal_gain) || !self.flash_rgb.iter().all(|&v| half(v)) {
+            return Err("surface response thermal gain and flash must be in [0, 65504]".into());
+        }
+        Ok(())
+    }
+}
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct PointLight3D {
@@ -416,6 +450,10 @@ pub struct FramePacket<'a> {
     pub debug_albedo: bool,
     /// Oriented world-space projected decals rendered onto opaque geometry after depth freeze.
     pub decals: &'a [DecalDesc],
+    /// Packet-owned ordered UI stream, resolved by every submission entry point.
+    pub ui: Option<&'a UiDisplayList>,
+    /// Linear RGB substituted for the post-optics exterior in a transmission diagnostic frame.
+    pub diagnostic_exterior: Option<[f32; 3]>,
 }
 impl Default for FramePacket<'_> {
     fn default() -> Self {
@@ -449,6 +487,8 @@ impl<'a> FramePacket<'a> {
             terrain_puddle_level: None,
             debug_albedo: false,
             decals: &[],
+            ui: None,
+            diagnostic_exterior: None,
         }
     }
     pub fn scene(camera: CameraDesc) -> Self {
