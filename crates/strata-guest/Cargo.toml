@@ -1,0 +1,10 @@
+[package]
+name = "strata-guest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic, fuel-metered no_std WebAssembly v1 decoder, validator and interpreter for sandboxed guest modules."
+
+[dependencies]
+strata-core.workspace = true

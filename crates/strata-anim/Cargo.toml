@@ -1,0 +1,10 @@
+[package]
+name = "strata-anim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic no_std skeletal animation: skinning palettes, keyframe clips, blend spaces, masked layers and inertialized state machines."
+
+[dependencies]
+strata-core.workspace = true
