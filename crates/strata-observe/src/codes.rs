@@ -1,0 +1,487 @@
+//! Diagnostic code registry and `explain_code`.
+//!
+//! One `diagnostic_codes!` declaration produces the `DiagCode` constants, the
+//! static catalog, and the lookup used by `explain_code`. Numbers never change
+//! after release. Every `strata-world` error and fault variant maps to exactly
+//! one code through an exhaustive `match` (`INV-22`).
+
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
+use core::fmt;
+use strata_world::{
+    replay::ReplayError, scene::SceneErrorKind, world::COMPONENT_NAMES, GuardCode, RunFault,
+    ScenePatchOp, StepFault,
+};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Family {
+    Rule = 0,
+    Proj = 1,
+    Run = 2,
+}
+
+impl Family {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::Rule => "RULE",
+            Self::Proj => "PROJ",
+            Self::Run => "RUN",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Severity {
+    Info = 0,
+    Warn = 1,
+    Error = 2,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Bits 14..16 hold the family, bits 0..14 the number. Text form `RULE_0062`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DiagCode(u16);
+
+impl DiagCode {
+    pub const fn new(family: Family, number: u16) -> Self {
+        Self(((family as u16) << 14) | (number & 0x3FFF))
+    }
+    pub fn family(self) -> Family {
+        match self.0 >> 14 {
+            0 => Family::Rule,
+            1 => Family::Proj,
+            _ => Family::Run,
+        }
+    }
+    pub fn number(self) -> u16 {
+        self.0 & 0x3FFF
+    }
+    pub fn id(self) -> String {
+        format!("{}_{:04}", self.family().prefix(), self.number())
+    }
+    pub fn doc(self) -> Option<&'static CodeDoc> {
+        CATALOG.iter().find(|d| d.code == self)
+    }
+    pub fn severity(self) -> Severity {
+        self.doc().map_or(Severity::Error, |d| d.severity)
+    }
+}
+
+impl fmt::Display for DiagCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}_{:04}", self.family().prefix(), self.number())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CodeDoc {
+    pub code: DiagCode,
+    pub id: &'static str,
+    pub name: &'static str,
+    pub severity: Severity,
+    pub summary: &'static str,
+    pub cause: &'static str,
+    pub fix: &'static str,
+}
+
+macro_rules! diagnostic_codes {
+    ($( $konst:ident = $fam:ident $num:literal $id:literal $name:literal $sev:ident
+        { $summary:literal, $cause:literal, $fix:literal } )*) => {
+        impl DiagCode { $( pub const $konst: DiagCode = DiagCode::new(Family::$fam, $num); )* }
+        /// Every released code, in declaration order.
+        pub static CATALOG: &[CodeDoc] = &[ $( CodeDoc {
+            code: DiagCode::$konst, id: $id, name: $name, severity: Severity::$sev,
+            summary: $summary, cause: $cause, fix: $fix,
+        }, )* ];
+    };
+}
+
+diagnostic_codes! {
+    SCENE_VERSION_UNSUPPORTED = Rule 1 "RULE_0001" "scene_version_unsupported" Error {
+        "The scene document version is not supported.", "`version` differs from the engine's scene version.", "Set `version` to 1." }
+    UNKNOWN_COMPONENT = Rule 2 "RULE_0002" "unknown_component" Error {
+        "A patch names a component the engine does not know.", "The component key is not one of the built-in keys.", "Use a key listed by `explain_code(\"component:<name>\")`." }
+    INVALID_COMPONENT = Rule 3 "RULE_0003" "invalid_component" Error {
+        "A component value does not match its schema.", "A field is missing, mistyped, or unknown.", "Compare the value with the component schema." }
+    FIELD_OUT_OF_RANGE = Rule 4 "RULE_0004" "field_out_of_range" Error {
+        "A field value is outside its allowed range.", "Dimensions must be positive; character gravity, radius and speeds must be valid.", "Use positive extents and half_height >= radius." }
+    FIELD_NONFINITE = Rule 5 "RULE_0005" "field_nonfinite" Error {
+        "A float field is NaN or infinite.", "An authored value overflowed or was not a number.", "Use finite numbers." }
+    INVALID_ENTITY_KEY = Rule 6 "RULE_0006" "invalid_entity_key" Error {
+        "An entity key uses forbidden characters.", "Keys use [a-z0-9_#./-] and 1..=64 bytes.", "Rename the entity." }
+    DUPLICATE_ENTITY_ID = Rule 10 "RULE_0010" "duplicate_entity_id" Error {
+        "A patch adds an entity whose key already exists.", "`add_entity` reused a key.", "Choose a new key or use `set_component`." }
+    PARENT_MISSING = Rule 11 "RULE_0011" "parent_missing" Error {
+        "An entity's parent does not exist.", "The parent key is misspelled or was removed.", "Fix the key or `reparent` to null." }
+    PARENT_CYCLE = Rule 12 "RULE_0012" "parent_cycle" Error {
+        "Parent links form a cycle.", "An entity is its own ancestor.", "Break the cycle with `reparent`." }
+    PATCH_ENTITY_MISSING = Rule 13 "RULE_0013" "patch_entity_missing" Error {
+        "A patch addresses an entity that does not exist.", "The key is misspelled or was removed earlier in the patch.", "Address an existing key." }
+    BEHAVIOR_REF_MISSING = Rule 30 "RULE_0030" "behavior_ref_missing" Error {
+        "An entity references a behavior that is not defined.", "`behavior` names a missing `behaviors` entry.", "Add it with `define_behavior` or fix the name." }
+    BEHAVIOR_INVALID = Rule 32 "RULE_0032" "behavior_invalid" Error {
+        "A behavior failed to compile.", "A rule breaks a VM limit or has an invalid parameter.", "Read the detail and fix the rule." }
+    BEHAVIOR_UNUSED = Rule 33 "RULE_0033" "behavior_unused" Info {
+        "A behavior is defined but no entity uses it.", "No entity attaches the behavior.", "Attach it or remove it." }
+    ACTION_UNKNOWN = Rule 40 "RULE_0040" "action_unknown" Error {
+        "A rule or UI node names an action missing from the action table.", "The action is not listed in `actions`.", "Add the action to `actions` or fix the name." }
+    ACTION_UNHANDLED = Rule 41 "RULE_0041" "action_unhandled" Warn {
+        "A declared action has no handler.", "No rule, UI node, or built-in handler binds the action.", "Bind it with an `on_action` rule or remove it." }
+    ACTION_SHADOWED_BY_MODAL = Rule 42 "RULE_0042" "action_shadowed_by_modal" Warn {
+        "A visible modal captures gameplay actions at start.", "A modal UI node is visible in the initial document.", "Start with the modal hidden or provide a close path." }
+    DUPLICATE_ACTION = Rule 43 "RULE_0043" "duplicate_action" Error {
+        "An action name repeats in the action table.", "`actions` lists one name twice.", "Remove the duplicate." }
+    CHARACTER_MISSING_TRANSFORM = Rule 50 "RULE_0050" "character_missing_transform" Error {
+        "A character has no transform.", "The character cannot be placed.", "Add a `transform` component." }
+    SPAWN_WITHOUT_SUPPORT = Rule 52 "RULE_0052" "spawn_without_support" Warn {
+        "A character spawns above no solid support.", "No solid box lies below the spawn footprint.", "Add a floor or move the spawn." }
+    STATIC_COLLIDERS_OVERLAP = Rule 53 "RULE_0053" "static_colliders_overlap" Warn {
+        "Two solid static colliders interpenetrate.", "Box volumes overlap by more than 1 mm on every axis.", "Move or resize one of them." }
+    TRIGGER_MISSING_TRANSFORM = Rule 60 "RULE_0060" "trigger_missing_transform" Error {
+        "A trigger volume has no transform.", "The trigger cannot be placed.", "Add a `transform` component." }
+    GAP_EXCEEDS_JUMP_ENVELOPE = Rule 62 "RULE_0062" "gap_exceeds_jump_envelope" Warn {
+        "An elevated platform is higher than the character's jump apex.", "Apex v^2/(2g) is below the platform top over the support.", "Raise jump_speed or lower the platform; the fix hint carries a patch." }
+    LIGHT_BUDGET_EXCEEDED = Rule 71 "RULE_0071" "light_budget_exceeded" Warn {
+        "The scene exceeds the light budget.", "More than 8 local lights or more than 4 shadowed lights.", "Remove lights or disable shadows." }
+    UI_OFFSCREEN = Rule 100 "RULE_0100" "ui_offscreen" Warn {
+        "A UI rectangle lies partly or fully outside the viewport.", "rect_px exceeds the viewport for the checked size.", "Move or shrink the node." }
+    UI_MODAL_WITHOUT_EXIT = Rule 103 "RULE_0103" "ui_modal_without_exit" Error {
+        "A modal UI node has no close path.", "No rule sets the modal invisible, so it captures input forever.", "Add a rule that sets it invisible, for example on a cancel action." }
+    UI_ZERO_AREA = Rule 105 "RULE_0105" "ui_zero_area" Warn {
+        "A UI rectangle has zero or negative area.", "rect_px width or height is <= 0.", "Give the node a positive size." }
+    UI_NODE_DUPLICATE = Rule 106 "RULE_0106" "ui_node_duplicate" Error {
+        "Two UI nodes share a node_id.", "node_id must be unique.", "Rename one node." }
+    UI_TARGET_MISSING = Rule 107 "RULE_0107" "ui_target_missing" Error {
+        "A behavior targets a UI node that does not exist.", "`set_ui_visible.node` names no node_id.", "Fix the node name." }
+    MANIFEST_MISSING = Proj 1 "PROJ_0001" "manifest_missing" Error {
+        "The project manifest is missing.", "No manifest file was found.", "Create the manifest." }
+    SCHEMA_VERSION_UNSUPPORTED = Proj 2 "PROJ_0002" "schema_version_unsupported" Error {
+        "A project file uses an unsupported schema version.", "The file declares an unknown version.", "Migrate the file." }
+    SCENE_DECODE_FAILED = Proj 3 "PROJ_0003" "scene_decode_failed" Error {
+        "A scene file is not valid scene JSON.", "Syntax error or unknown field.", "Fix the reported line and column." }
+    PATH_ESCAPES_PROJECT = Proj 4 "PROJ_0004" "path_escapes_project" Error {
+        "A path points outside the project.", "The path uses `..` or is absolute.", "Use a project-relative path." }
+    ACTION_TABLE_TOO_LARGE = Proj 5 "PROJ_0005" "action_table_too_large" Error {
+        "The action table has more than 64 entries.", "Action masks are 64-bit.", "Merge or remove actions." }
+    NONFINITE_STATE = Run 1 "RUN_0001" "nonfinite_state" Error {
+        "A tick produced a non-finite value and was rolled back.", "Motion or a behavior overflowed a float.", "Inspect the named entity, component, and field." }
+    ENTITY_CAPACITY_EXCEEDED = Run 2 "RUN_0002" "entity_capacity_exceeded" Error {
+        "The entity allocator is full.", "More than 2^24 live entities.", "Despawn entities." }
+    UI_NODE_MISSING = Run 3 "RUN_0003" "ui_node_missing" Warn {
+        "A behavior addressed a UI node that does not exist at run time.", "The node was removed or never existed.", "Fix the behavior or the scene." }
+    CHARACTER_MISSING = Run 4 "RUN_0004" "character_missing" Warn {
+        "A character action ran on an entity without a character.", "`character_jump` or `character_move_axes` on a non-character.", "Attach the behavior to a character." }
+    GUARD_REJECTED = Run 5 "RUN_0005" "guard_rejected" Info {
+        "A declarative guard rejected an input.", "The guard margin was below zero.", "Read the guard code and signed margin." }
+    BEHAVIOR_MISSING_AT_RUNTIME = Run 6 "RUN_0006" "behavior_missing_at_runtime" Error {
+        "An entity is bound to a behavior that is not loaded.", "The definition was removed without detaching it.", "Attach a defined behavior." }
+    PATCH_STALE_REVISION = Run 20 "RUN_0020" "patch_stale_revision" Error {
+        "A patch or edit targets an old revision.", "Its base revision is not the head or the world revision.", "Rebase on the current head." }
+    REPLAY_DESYNC = Run 31 "RUN_0031" "replay_desync" Error {
+        "A replay produced a different state hash than the tape.", "Non-determinism or a modified tape input.", "Read the located field divergence." }
+    REPLAY_STEP_FAULT = Run 32 "RUN_0032" "replay_step_fault" Error {
+        "A replayed tick faulted.", "The step returned a fault during replay.", "Inspect the fault at the named tick." }
+    REPLAY_TICK_OUT_OF_RANGE = Run 33 "RUN_0033" "replay_tick_out_of_range" Info {
+        "A seek asked for a tick past the tape end.", "The tick exceeds the recorded range.", "Seek within the tape." }
+    REPLAY_INVALID_SCENE = Run 34 "RUN_0034" "replay_invalid_scene" Error {
+        "The tape's initial scene does not validate.", "The scene changed incompatibly.", "Re-record the tape." }
+    FELL_OUT_OF_BOUNDS = Run 51 "RUN_0051" "fell_out_of_bounds" Error {
+        "An entity fell below the scene bounds.", "No support under its path.", "Add a floor or a respawn rule." }
+}
+
+/// Exhaustive mapping (`INV-22`).
+pub fn code_for_scene_error(kind: SceneErrorKind) -> DiagCode {
+    use SceneErrorKind as K;
+    match kind {
+        K::VersionUnsupported => DiagCode::SCENE_VERSION_UNSUPPORTED,
+        K::InvalidKey => DiagCode::INVALID_ENTITY_KEY,
+        K::DuplicateAction => DiagCode::DUPLICATE_ACTION,
+        K::TooManyActions => DiagCode::ACTION_TABLE_TOO_LARGE,
+        K::ParentMissing => DiagCode::PARENT_MISSING,
+        K::ParentCycle => DiagCode::PARENT_CYCLE,
+        K::BehaviorMissing => DiagCode::BEHAVIOR_REF_MISSING,
+        K::BehaviorInvalid => DiagCode::BEHAVIOR_INVALID,
+        K::UnknownAction => DiagCode::ACTION_UNKNOWN,
+        K::NonFinite => DiagCode::FIELD_NONFINITE,
+        K::OutOfRange => DiagCode::FIELD_OUT_OF_RANGE,
+        K::UnknownComponent => DiagCode::UNKNOWN_COMPONENT,
+        K::InvalidComponent => DiagCode::INVALID_COMPONENT,
+        K::EntityMissing => DiagCode::PATCH_ENTITY_MISSING,
+        K::EntityExists => DiagCode::DUPLICATE_ENTITY_ID,
+        K::DuplicateUiNode => DiagCode::UI_NODE_DUPLICATE,
+        K::StaleRevision => DiagCode::PATCH_STALE_REVISION,
+    }
+}
+
+pub fn code_for_run_fault(fault: &RunFault) -> DiagCode {
+    match fault {
+        RunFault::FellOutOfBounds { .. } => DiagCode::FELL_OUT_OF_BOUNDS,
+        RunFault::UiNodeMissing { .. } => DiagCode::UI_NODE_MISSING,
+        RunFault::BehaviorMissing { .. } => DiagCode::BEHAVIOR_MISSING_AT_RUNTIME,
+        RunFault::CharacterMissing { .. } => DiagCode::CHARACTER_MISSING,
+    }
+}
+
+pub fn code_for_step_fault(fault: &StepFault) -> DiagCode {
+    match fault {
+        StepFault::NonFinite { .. } => DiagCode::NONFINITE_STATE,
+        StepFault::StalePatch { .. } => DiagCode::PATCH_STALE_REVISION,
+        StepFault::EntityCapacity => DiagCode::ENTITY_CAPACITY_EXCEEDED,
+    }
+}
+
+pub fn code_for_replay_error(err: &ReplayError) -> DiagCode {
+    match err {
+        ReplayError::TickOutOfRange { .. } => DiagCode::REPLAY_TICK_OUT_OF_RANGE,
+        ReplayError::InvalidScene => DiagCode::REPLAY_INVALID_SCENE,
+        ReplayError::Step { .. } => DiagCode::REPLAY_STEP_FAULT,
+        ReplayError::Desync { .. } => DiagCode::REPLAY_DESYNC,
+    }
+}
+
+pub fn all_codes() -> &'static [CodeDoc] {
+    CATALOG
+}
+
+/// Reference text returned by [`explain_code`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExplanationDoc {
+    /// `RULE_0062`, `component:character`, `op:set_component`, `guard:require_grounded`.
+    pub id: String,
+    /// `code`, `component`, `op`, or `guard`.
+    pub kind: &'static str,
+    pub title: String,
+    pub severity: Option<Severity>,
+    pub summary: String,
+    /// JSON-shaped schema or example.
+    pub schema: String,
+    pub fix_hint: String,
+}
+
+const COMPONENT_DOCS: &[(&str, &str, &str)] = &[
+    (
+        "name",
+        "Stable key and tags. Authored through the entity key and `tags`.",
+        r#"{"key":"string","tags":["string"]}"#,
+    ),
+    (
+        "transform",
+        "Position (m), rotation (unit quaternion xyzw) and scale.",
+        r#"{"pos":[0,0,0],"rot":[0,0,0,1],"scale":[1,1,1]}"#,
+    ),
+    (
+        "parent",
+        "Link to the parent entity. Authored through `parent`.",
+        r#"{"parent":"entity key"}"#,
+    ),
+    (
+        "velocity",
+        "Runtime linear velocity (m/s). Never authored.",
+        r#"{"lin":[0,0,0]}"#,
+    ),
+    (
+        "collider",
+        "Collision shape. Solid boxes block characters.",
+        r#"{"shape":"box|capsule|sphere","half_extents":[0.5,0.5,0.5],"radius":0.3,"half_height":0.9,"solid":true}"#,
+    ),
+    (
+        "character",
+        "Kinematic capsule character; half_height is center to tip.",
+        r#"{"move_speed":4.0,"jump_speed":5.0,"gravity":9.81,"radius":0.3,"half_height":0.9,"step_height":0.3}"#,
+    ),
+    (
+        "character_runtime",
+        "Runtime grounding and jump bookkeeping. Never authored.",
+        r#"{"grounded":true,"ground_gap_mm":0,"last_ledge_gap_mm":0,"air_ticks":0,"jump":null}"#,
+    ),
+    (
+        "trigger",
+        "Axis-aligned trigger volume; entering fires on_trigger_enter.",
+        r#"{"half_extents":[0.5,0.5,0.5],"event_tag":"goal"}"#,
+    ),
+    (
+        "ui",
+        "Screen-space node; modal nodes capture every action below them.",
+        r#"{"node_id":"pause_modal","rect_px":[0,0,1280,720],"z_layer":10,"visible":true,"modal":true,"captures":["cancel"]}"#,
+    ),
+    (
+        "light",
+        "Point, spot or directional light.",
+        r#"{"kind":"point|spot|directional","color":[1,1,1],"intensity":10.0,"range":8.0,"cone_deg":30.0,"shadows":false}"#,
+    ),
+    (
+        "mesh",
+        "Render mesh reference.",
+        r#"{"asset":"meshes/block","visible":true}"#,
+    ),
+    (
+        "behavior",
+        "Name of a behavior in `behaviors`.",
+        r#""behavior name""#,
+    ),
+    (
+        "behavior_runtime",
+        "Per-rule last firing tick. Never authored.",
+        r#"{"last_fired":[-1]}"#,
+    ),
+    ("vars", "Named integer variables.", r#"{"score":0}"#),
+];
+
+const OP_DOCS: &[(&str, &str, &str)] = &[
+    (
+        "add_entity",
+        "Adds a new entity with a full record.",
+        r#"{"op":"add_entity","id":"pad_c","record":{"components":{"transform":{"pos":[0,0,0]}}}}"#,
+    ),
+    (
+        "remove_entity",
+        "Removes an entity; `recursive` also removes descendants.",
+        r#"{"op":"remove_entity","id":"pad_c","recursive":false}"#,
+    ),
+    (
+        "set_component",
+        "Replaces a component; `merge` changes only listed fields.",
+        r#"{"op":"set_component","id":"actor","component":"character","value":{"jump_speed":6.0},"merge":true}"#,
+    ),
+    (
+        "remove_component",
+        "Removes one component.",
+        r#"{"op":"remove_component","id":"lamp","component":"light"}"#,
+    ),
+    (
+        "reparent",
+        "Sets or clears the parent.",
+        r#"{"op":"reparent","id":"goal_zone","parent":"ledge_b"}"#,
+    ),
+    (
+        "attach_behavior",
+        "Binds an entity to a behavior.",
+        r#"{"op":"attach_behavior","id":"actor","behavior":"hopper"}"#,
+    ),
+    (
+        "define_behavior",
+        "Defines, replaces (or with null removes) a behavior.",
+        r#"{"op":"define_behavior","name":"hopper","def":{"rules":[]}}"#,
+    ),
+];
+
+fn guard_schema(code: GuardCode) -> (&'static str, &'static str) {
+    match code {
+        GuardCode::Grounded => (
+            "Passes when grounded or the foot gap is at most max_gap_mm. Margin in mm.",
+            r#"{"require_grounded":{"max_gap_mm":0}}"#,
+        ),
+        GuardCode::VarAtLeast => (
+            "Passes when var >= value. Margin in counts.",
+            r#"{"require_var_at_least":{"var":"keys","value":1}}"#,
+        ),
+        GuardCode::Tag => (
+            "Passes when the entity holds the tag. Margin -1 on failure.",
+            r#"{"require_tag":{"tag":"player"}}"#,
+        ),
+        GuardCode::CooldownReady => (
+            "Passes when the rule last fired at least `ticks` ago. Margin in ticks.",
+            r#"{"require_cooldown_ready":{"ticks":30}}"#,
+        ),
+        GuardCode::None => ("No guard.", "{}"),
+    }
+}
+
+/// Explains a diagnostic code (`RULE_0001`), `component:<name>`,
+/// `op:<name>` or `guard:<name>`.
+pub fn explain_code(query: &str) -> Option<ExplanationDoc> {
+    let q = query.trim();
+    if let Some(name) = q.strip_prefix("component:") {
+        let (n, summary, schema) = COMPONENT_DOCS.iter().find(|(n, _, _)| *n == name)?;
+        debug_assert!(COMPONENT_NAMES.contains(n));
+        return Some(ExplanationDoc {
+            id: format!("component:{n}"),
+            kind: "component",
+            title: n.to_string(),
+            severity: None,
+            summary: summary.to_string(),
+            schema: schema.to_string(),
+            fix_hint: "Edit with a `set_component` patch using this schema.".into(),
+        });
+    }
+    if let Some(name) = q.strip_prefix("op:") {
+        let (n, summary, schema) = OP_DOCS.iter().find(|(n, _, _)| *n == name)?;
+        debug_assert!(ScenePatchOp::NAMES.contains(n));
+        return Some(ExplanationDoc {
+            id: format!("op:{n}"),
+            kind: "op",
+            title: n.to_string(),
+            severity: None,
+            summary: summary.to_string(),
+            schema: schema.to_string(),
+            fix_hint: "Submit inside a patch; the patch applies atomically or not at all.".into(),
+        });
+    }
+    if let Some(name) = q.strip_prefix("guard:") {
+        let code = [
+            GuardCode::Grounded,
+            GuardCode::VarAtLeast,
+            GuardCode::Tag,
+            GuardCode::CooldownReady,
+        ]
+        .into_iter()
+        .find(|g| g.name() == name || g.name().strip_prefix("require_") == Some(name))?;
+        let (summary, schema) = guard_schema(code);
+        return Some(ExplanationDoc {
+            id: format!("guard:{}", code.name()),
+            kind: "guard",
+            title: code.name().into(),
+            severity: None,
+            summary: summary.into(),
+            schema: schema.into(),
+            fix_hint: format!(
+                "A rejection reports a signed margin in {}; below 0 fails by its absolute value.",
+                code.unit()
+            ),
+        });
+    }
+    let doc = CATALOG
+        .iter()
+        .find(|d| d.id.eq_ignore_ascii_case(q) || d.name == q)?;
+    Some(ExplanationDoc {
+        id: doc.id.into(),
+        kind: "code",
+        title: doc.name.into(),
+        severity: Some(doc.severity),
+        summary: doc.summary.into(),
+        schema: format!("{{\"code\":\"{}\",\"sev\":\"{}\",\"entity\":\"key\",\"path\":\"#/pointer\",\"msg\":\"...\"}}", doc.id, doc.severity.as_str()),
+        fix_hint: format!("{} {}", doc.cause, doc.fix),
+    })
+}
+
+/// Every component, op and guard key `explain_code` accepts besides codes.
+pub fn explain_topics() -> Vec<String> {
+    let mut v: Vec<String> = COMPONENT_DOCS
+        .iter()
+        .map(|(n, _, _)| format!("component:{n}"))
+        .collect();
+    v.extend(OP_DOCS.iter().map(|(n, _, _)| format!("op:{n}")));
+    v.extend(
+        [
+            GuardCode::Grounded,
+            GuardCode::VarAtLeast,
+            GuardCode::Tag,
+            GuardCode::CooldownReady,
+        ]
+        .iter()
+        .map(|g| format!("guard:{}", g.name())),
+    );
+    v
+}

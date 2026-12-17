@@ -1,0 +1,14 @@
+[package]
+name = "strata-world"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic copy-on-write world: paged storage, scene documents, behavior VM, input fate ledger and replay tape."
+
+[dependencies]
+strata-core = { path = "../strata-core" }
+strata-physics = { path = "../strata-physics" }
+strata-spec = { path = "../strata-spec" }
+serde.workspace = true
+serde_json.workspace = true

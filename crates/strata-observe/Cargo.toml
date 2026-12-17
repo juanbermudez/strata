@@ -1,0 +1,17 @@
+[package]
+name = "strata-observe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Diagnostic codes, static critic, headless playtester, stamped queries, profiling and swarm runner for strata-world."
+
+[features]
+default = []
+std = []
+
+[dependencies]
+strata-core = { path = "../strata-core" }
+strata-world = { path = "../strata-world" }
+serde.workspace = true
+serde_json.workspace = true
