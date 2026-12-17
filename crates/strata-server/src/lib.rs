@@ -1,6 +1,9 @@
 mod authority;
 pub use authority::*;
 
+pub mod gateway;
+pub use gateway::*;
+
 pub mod ledger;
 pub use ledger::*;
 

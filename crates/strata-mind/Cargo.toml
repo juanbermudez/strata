@@ -1,0 +1,18 @@
+[package]
+name = "strata-mind"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic in-game AI runtime: token-budgeted perception, validated model decisions, utility fallback and a replay-safe external event seam."
+
+[features]
+default = []
+# Enables the threaded channel provider bridge for async local or hosted models.
+std = []
+
+[dependencies]
+strata-core = { path = "../strata-core" }
+strata-world = { path = "../strata-world" }
+serde.workspace = true
+serde_json.workspace = true
