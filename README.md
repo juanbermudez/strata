@@ -11,7 +11,7 @@ STRATA is a Rust workspace for deterministic simulation and native rendering. Th
 | strata-render | Borrowed triangle frames, affine instances, embedded GLB geometry and sRGB readback |
 | strata-app | Window and headless hosts, endpoint guards, SVG rasterization and audio mixing |
 | strata-server | Server configuration, migrations and an atomic double-entry journal |
-| strata-cli | Bundle initialization and linting, deterministic fixture verification and native preview |
+| strata-cli | Bundle initialization and linting, deterministic fixture verification, native preview, the agent MCP server (`strata mcp`, `strata tool`) and `strata relay-bench` |
 
 Run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`. On macOS the offscreen test requires a Metal adapter. Build products go into the sibling `.strata-build` directory. Use `cargo run -p strata-cli -- init <directory>` to create a bundle and `cargo run -p strata-cli -- pack --lint <directory>` to validate it.
 

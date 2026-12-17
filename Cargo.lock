@@ -2250,11 +2250,15 @@ dependencies = [
  "glam",
  "image",
  "serde",
+ "serde_json",
  "strata-app",
  "strata-core",
+ "strata-net",
+ "strata-observe",
  "strata-render",
  "strata-server",
  "strata-spec",
+ "strata-world",
 ]
 
 [[package]]
@@ -2270,6 +2274,23 @@ version = "0.1.0"
 dependencies = [
  "strata-core",
  "strata-physics",
+]
+
+[[package]]
+name = "strata-net"
+version = "0.1.0"
+dependencies = [
+ "strata-core",
+]
+
+[[package]]
+name = "strata-observe"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "strata-core",
+ "strata-world",
 ]
 
 [[package]]
@@ -2299,6 +2320,7 @@ name = "strata-server"
 version = "0.1.0"
 dependencies = [
  "strata-core",
+ "strata-net",
 ]
 
 [[package]]
@@ -2307,6 +2329,17 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "strata-world"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "strata-core",
+ "strata-physics",
+ "strata-spec",
 ]
 
 [[package]]

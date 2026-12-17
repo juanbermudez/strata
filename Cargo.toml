@@ -16,6 +16,9 @@ strata-spec = { path = "crates/strata-spec" }
 strata-render = { path = "crates/strata-render" }
 strata-app = { path = "crates/strata-app" }
 strata-server = { path = "crates/strata-server" }
+strata-net = { path = "crates/strata-net" }
+strata-world = { path = "crates/strata-world" }
+strata-observe = { path = "crates/strata-observe" }
 strata-cli = { path = "crates/strata-cli" }
 wgpu = "=24.0.5"
 winit = "=0.30.12"
