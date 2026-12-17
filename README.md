@@ -1,16 +1,19 @@
 # STRATA
 
-STRATA is a Rust workspace for deterministic simulation and native rendering. The core, physics, IK and specification crates run on native targets and bare WebAssembly. The renderer and desktop host own graphics and media devices.
+STRATA is an open-source (`MIT OR Apache-2.0`) Rust workspace for agent-first deterministic simulation, rollback input-relay multiplayer and native `wgpu 24` rendering. Seven crates (`strata-core`, `strata-physics`, `strata-ik`, `strata-spec`, `strata-net`, `strata-world` and `strata-observe`) run on native targets and bare WebAssembly (`#![no_std] + alloc`). The renderer, desktop host and server own graphics, media and network devices.
 
 | Crate | Public contracts |
 | --- | --- |
 | strata-core | Scalar math, dimension markers, PCG, occupancy, damage slots, input and bounded pose/event buffers |
-| strata-physics | Terrain samples, swept contacts, occupancy traversal, cable forces and debris |
+| strata-physics | Terrain samples, swept contacts, 3D rigid bodies and triggers, diagnostic character motor with millimeter gap witnesses, cable forces and debris |
 | strata-ik | Persistent world-space foot contacts, multi-leg layouts and analytical two-link solutions |
 | strata-spec | Typed JSON, versioned records, validation and content digests |
-| strata-render | Borrowed triangle frames, affine instances, embedded GLB geometry and sRGB readback |
+| strata-net | Explicit little-endian wire v1, 3x redundant input datagrams, room bundles, digest votes and deterministic rollback sessions |
+| strata-world | 64-row copy-on-write paged deterministic ECS, 7-op atomic scene patching and revision history, forward-jump behavior VM, 12-byte terminal input fate ledger, millimeter jump traces and keyframed replay tapes |
+| strata-observe | Diagnostic code catalog (`explain_code`), static scene and UI critics, headless goal playtester with causal blame, stamped history and delta queries, deterministic tick profiler and multi-thread swarm runner |
+| strata-render | Borrowed triangle frames, affine instances, embedded GLB geometry, 3,456-froxel clustered lighting for up to 4,096 point/spot lights and sRGB readback |
 | strata-app | Window and headless hosts, endpoint guards, SVG rasterization and audio mixing |
-| strata-server | Server configuration, migrations and an atomic double-entry journal |
+| strata-server | Server configuration, preallocated 5,120-seat pure input relay with quorum hash checking, migrations and an atomic double-entry journal |
 | strata-cli | Bundle initialization and linting, deterministic fixture verification, native preview, the agent MCP server (`strata mcp`, `strata tool`) and `strata relay-bench` |
 
 Run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`. On macOS the offscreen test requires a Metal adapter. Build products go into the sibling `.strata-build` directory. Use `cargo run -p strata-cli -- init <directory>` to create a bundle and `cargo run -p strata-cli -- pack --lint <directory>` to validate it.
