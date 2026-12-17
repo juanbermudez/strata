@@ -224,6 +224,11 @@ impl<T: Component> Page<T> {
         self.occupied
     }
 
+    /// Row `r` of the page (`r < PAGE_ROWS`).
+    pub fn row(&self, r: usize) -> Option<&T> {
+        self.rows.get(r).and_then(Option::as_ref)
+    }
+
     pub fn digest(&self) -> u64 {
         self.digest
     }

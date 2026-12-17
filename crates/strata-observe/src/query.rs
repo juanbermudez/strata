@@ -16,8 +16,9 @@ use alloc::{
 };
 use serde_json::{json, Value};
 use strata_world::{
-    diff_worlds, CharacterRuntime, FateRecord, InputFate, InputFateLedger, JumpTrace, Stamp,
-    TickReport, Transform3D, TriggerEnter, UiNodeComponent, VarsComponent, World, WorldSnapshot,
+    diff_worlds, CharacterRuntime, FateRecord, InputFate, InputFateLedger, JumpTrace,
+    SmartObjectComponent, SmartObjectRuntime, Stamp, TickReport, Transform3D, TriggerEnter,
+    UiNodeComponent, VarsComponent, World, WorldSnapshot,
 };
 
 use crate::profile::TickProfileRing;
@@ -85,6 +86,8 @@ pub enum Select {
     Jumps,
     Triggers,
     Vars,
+    /// One row per smart-object slot: station, slot, activity and claim.
+    SmartSlots,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -357,6 +360,38 @@ impl QueryEngine {
                     }
                 }
             }
+            Select::SmartSlots => {
+                for e in world.entities() {
+                    let (Some(k), Some(so)) =
+                        (world.key_of(e), world.get::<SmartObjectComponent>(e))
+                    else {
+                        continue;
+                    };
+                    if !keep(k) || !in_delta(k) {
+                        continue;
+                    }
+                    let rt = world.get::<SmartObjectRuntime>(e);
+                    for (si, spec) in so.slots.iter().enumerate() {
+                        let state = rt
+                            .and_then(|r| r.slots.get(si))
+                            .copied()
+                            .unwrap_or_default();
+                        rows.push(vec![
+                            json!(k),
+                            json!(si),
+                            json!(spec.slot_id),
+                            json!(spec.activity_tag),
+                            world
+                                .smart_slot_entry_mm(e, si)
+                                .map_or(Value::Null, |p| json!(p)),
+                            json!(spec.claim_radius_mm),
+                            json!(state.enabled),
+                            state.claimed_by.map_or(Value::Null, key),
+                            json!(state.expires_tick),
+                        ]);
+                    }
+                }
+            }
             Select::Fates => {
                 for f in self.ledger.iter().filter(|f| event_tick_ok(f.tick)) {
                     rows.push(fate_row(world, &f));
@@ -416,6 +451,17 @@ fn columns(select: Select) -> Vec<String> {
             "cleared",
         ],
         Select::Triggers => &["tick", "trigger", "other", "event_tag"],
+        Select::SmartSlots => &[
+            "id",
+            "slot_index",
+            "slot_id",
+            "activity_tag",
+            "entry_mm",
+            "claim_radius_mm",
+            "enabled",
+            "claimed_by",
+            "expires_tick",
+        ],
     };
     c.iter().map(|s| s.to_string()).collect()
 }

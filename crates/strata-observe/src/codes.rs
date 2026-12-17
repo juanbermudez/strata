@@ -155,6 +155,10 @@ diagnostic_codes! {
         "An elevated platform is higher than the character's jump apex.", "Apex v^2/(2g) is below the platform top over the support.", "Raise jump_speed or lower the platform; the fix hint carries a patch." }
     LIGHT_BUDGET_EXCEEDED = Rule 71 "RULE_0071" "light_budget_exceeded" Warn {
         "The scene exceeds the light budget.", "More than 8 local lights or more than 4 shadowed lights.", "Remove lights or disable shadows." }
+    SMART_OBJECT_INVALID = Rule 80 "RULE_0080" "smart_object_invalid" Error {
+        "A smart-object slot cannot be claimed as authored.", "A slot has an empty slot_id or activity_tag, a non-positive claim_radius_mm, a duplicate slot_id, or an empty tag prefix.", "Give every slot a unique slot_id, a dot-separated activity_tag and claim_radius_mm > 0." }
+    SMART_OBJECT_MISSING_TRANSFORM = Rule 81 "RULE_0081" "smart_object_missing_transform" Error {
+        "A smart object has no transform, so its slots have no entry point.", "The entity carries `smart_object` without `transform`.", "Add a transform to the station entity." }
     UI_OFFSCREEN = Rule 100 "RULE_0100" "ui_offscreen" Warn {
         "A UI rectangle lies partly or fully outside the viewport.", "rect_px exceeds the viewport for the checked size.", "Move or shrink the node." }
     UI_MODAL_WITHOUT_EXIT = Rule 103 "RULE_0103" "ui_modal_without_exit" Error {
@@ -337,6 +341,16 @@ const COMPONENT_DOCS: &[(&str, &str, &str)] = &[
         r#"{"last_fired":[-1]}"#,
     ),
     ("vars", "Named integer variables.", r#"{"score":0}"#),
+    (
+        "smart_object",
+        "Interaction station slots; claims pick the nearest free slot whose activity matches a dot-prefix.",
+        r#"{"slots":[{"slot_id":"front","activity_tag":"interact.station.repair","entry_offset_mm":[0,0,800],"claim_radius_mm":1500,"active_ticks":60,"required_tag_prefix":"role.crew","blocked_tag_prefix":"status.immobilized","granted_tag":"status.repaired","cue_tag":"cue.effect.spark"}]}"#,
+    ),
+    (
+        "smart_object_runtime",
+        "Per-slot claim state. Never authored.",
+        r#"{"slots":[{"claimed_by":null,"expires_tick":0,"enabled":true}]}"#,
+    ),
 ];
 
 const OP_DOCS: &[(&str, &str, &str)] = &[
@@ -395,6 +409,14 @@ fn guard_schema(code: GuardCode) -> (&'static str, &'static str) {
             "Passes when the rule last fired at least `ticks` ago. Margin in ticks.",
             r#"{"require_cooldown_ready":{"ticks":30}}"#,
         ),
+        GuardCode::TagPrefix => (
+            "Passes when a tag equals the prefix or extends it by dot segments. Margin -1 on failure.",
+            r#"{"require_tag_prefix":{"prefix":"role.crew"}}"#,
+        ),
+        GuardCode::TagBlocked => (
+            "Fails when a tag equals the prefix or extends it by dot segments. Margin -1 on failure.",
+            r#"{"block_tag_prefix":{"prefix":"status.immobilized"}}"#,
+        ),
         GuardCode::None => ("No guard.", "{}"),
     }
 }
@@ -435,6 +457,8 @@ pub fn explain_code(query: &str) -> Option<ExplanationDoc> {
             GuardCode::VarAtLeast,
             GuardCode::Tag,
             GuardCode::CooldownReady,
+            GuardCode::TagPrefix,
+            GuardCode::TagBlocked,
         ]
         .into_iter()
         .find(|g| g.name() == name || g.name().strip_prefix("require_") == Some(name))?;
@@ -479,6 +503,8 @@ pub fn explain_topics() -> Vec<String> {
             GuardCode::VarAtLeast,
             GuardCode::Tag,
             GuardCode::CooldownReady,
+            GuardCode::TagPrefix,
+            GuardCode::TagBlocked,
         ]
         .iter()
         .map(|g| format!("guard:{}", g.name())),
