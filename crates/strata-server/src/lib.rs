@@ -4,6 +4,9 @@ pub use authority::*;
 pub mod ledger;
 pub use ledger::*;
 
+pub mod relay;
+pub use relay::*;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MigrationSpec {
     pub version: u32,
