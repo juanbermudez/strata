@@ -13,13 +13,16 @@ use strata_core::{DetHasher, Quat, Vec3};
 use crate::{
     behavior::{BehaviorProgram, EdgeKind},
     components::*,
+    delta::{ColumnDelta, DeltaError},
     input::{FateRecord, InputFate, TickInputs, BUILTIN_CHARACTER_HANDLER},
     motion::JumpTrace,
     scene::{
         validate_doc, EntityRecord, LightKindDoc, ProgramTable, SceneDoc, SceneEdit, SceneError,
         ShapeKind,
     },
+    smart_object::{SmartObjectComponent, SmartObjectRuntime, SmartSlotState},
     storage::{str_digest, CommitStats, FieldDivergence, PagedColumn},
+    tags::CueRecord,
     vm::{Accepted, Cause, RuleFiring, Scratch},
     Component, EntityId, RevisionId, Stamp,
 };
@@ -60,12 +63,12 @@ impl Phase {
 }
 
 #[derive(Clone, Debug, Default)]
-struct EntityAllocator {
-    generations: Vec<u32>,
-    alive: Vec<bool>,
-    free: BTreeSet<u32>,
-    live: u32,
-    digest: u64,
+pub(crate) struct EntityAllocator {
+    pub(crate) generations: Vec<u32>,
+    pub(crate) alive: Vec<bool>,
+    pub(crate) free: BTreeSet<u32>,
+    pub(crate) live: u32,
+    pub(crate) digest: u64,
 }
 
 impl EntityAllocator {
@@ -104,7 +107,7 @@ impl EntityAllocator {
         (self.alive.get(i) == Some(&true)).then(|| EntityId::new(index, self.generations[i]))
     }
 
-    fn refresh(&mut self) {
+    pub(crate) fn refresh(&mut self) {
         let mut h = DetHasher::new();
         h.write_u64(self.generations.len() as u64);
         h.write_u64(self.live as u64);
@@ -140,7 +143,7 @@ macro_rules! columns {
 
         impl Columns {
             fn remove_entity(&mut self, index: u32) { $( self.$field.remove(index); )* }
-            fn commit(&mut self) -> CommitStats {
+            pub(crate) fn commit(&mut self) -> CommitStats {
                 let mut s = CommitStats::default();
                 $( let c = self.$field.commit(); s.changed_pages += c.changed_pages; s.restored_pages += c.restored_pages; )*
                 s
@@ -166,6 +169,15 @@ macro_rules! columns {
                     FieldDivergence::rows::<$ty>(e, k, l, r, out);
                 }); )*
             }
+            /// Changed pages of every column relative to `base`.
+            pub(crate) fn delta_from(&self, base: Option<&Self>, out: &mut Vec<ColumnDelta>) {
+                $( if let Some(d) = crate::delta::diff_column(&self.$field, base.map(|b| &b.$field)) { out.push(d); } )*
+            }
+            /// Applies and commits one column delta.
+            pub(crate) fn delta_apply(&mut self, d: &ColumnDelta) -> Result<(), DeltaError> {
+                $( if d.column == crate::delta::column_id::<$ty>() { return crate::delta::apply_column(&mut self.$field, d); } )*
+                Err(DeltaError::UnknownColumn(d.column))
+            }
         }
     };
 }
@@ -185,6 +197,8 @@ columns! {
     behavior: BehaviorComponent,
     behavior_rt: BehaviorRuntime,
     vars: VarsComponent,
+    smart_object: SmartObjectComponent,
+    smart_object_rt: SmartObjectRuntime,
 }
 
 /// Trigger entry discovered at tick T, delivered to behaviors at tick T + 1.
@@ -267,6 +281,8 @@ pub struct TickReport {
     pub emitted: Vec<EmittedEvent>,
     pub firings: Vec<RuleFiring>,
     pub faults: Vec<RunFault>,
+    /// Presentation cues in emission order. Never hashed.
+    pub cues: Vec<CueRecord>,
     pub profile: TickProfile,
 }
 
@@ -280,7 +296,7 @@ pub struct World {
     pub(crate) revision: RevisionId,
     pub(crate) seed: u64,
     pub(crate) next_input_seq: u64,
-    alloc: Arc<EntityAllocator>,
+    pub(crate) alloc: Arc<EntityAllocator>,
     pub(crate) keys: Arc<BTreeMap<String, EntityId>>,
     pub(crate) doc: Arc<SceneDoc>,
     pub(crate) doc_digest: u64,
@@ -293,8 +309,8 @@ pub struct World {
 /// Immutable world state. Clone and restore cost `O(pages)`.
 #[derive(Clone, Debug)]
 pub struct WorldSnapshot {
-    world: World,
-    hash: u64,
+    pub(crate) world: World,
+    pub(crate) hash: u64,
 }
 
 impl WorldSnapshot {
@@ -773,6 +789,27 @@ impl World {
                 }
             }
         }
+        if changed!(smart_object) {
+            match &c.smart_object {
+                Some(so) => {
+                    self.cols.smart_object.insert(i, so.clone());
+                    let mut rt = self
+                        .cols
+                        .smart_object_rt
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_default();
+                    if rt.slots.len() != so.slots.len() || !self.cols.smart_object_rt.contains(i) {
+                        rt.slots.resize(so.slots.len(), SmartSlotState::default());
+                        self.cols.smart_object_rt.insert(i, rt);
+                    }
+                }
+                None => {
+                    self.cols.smart_object.remove(i);
+                    self.cols.smart_object_rt.remove(i);
+                }
+            }
+        }
         if changed!(vars) {
             if let Some(vars) = &c.vars {
                 let mut cur = self.cols.vars.get(i).cloned().unwrap_or_default();
@@ -886,6 +923,7 @@ impl World {
         }
 
         // Behavior.
+        self.release_expired_smart_slots(&mut scratch);
         let pending = core::mem::take(Arc::make_mut(&mut self.pending));
         self.run_behaviors(inputs, &accepted, &pending, &mut scratch);
 
@@ -914,6 +952,7 @@ impl World {
         report.emitted = core::mem::take(&mut scratch.emitted);
         report.faults = core::mem::take(&mut scratch.faults);
         report.firings = core::mem::take(&mut scratch.firings);
+        report.cues = core::mem::take(&mut scratch.cues);
         report.profile = TickProfile {
             tick: t,
             phase_units: scratch.units,

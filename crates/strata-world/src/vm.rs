@@ -10,6 +10,8 @@ use strata_core::Vec3;
 
 use crate::{
     behavior::{BehaviorProgram, GuardCode, OpCode},
+    tags::{any_tag_matches, CuePhase, CueRecord},
+    to_mm,
     world::{EmittedEvent, Phase, RunFault, World},
     EntityId,
 };
@@ -60,6 +62,9 @@ pub(crate) struct Scratch {
     pub units: [u32; 5],
     pub entity_units: BTreeMap<EntityId, u32>,
     pub firings: Vec<RuleFiring>,
+    pub cues: Vec<CueRecord>,
+    /// Next cue ordinal per source this tick.
+    pub cue_ordinals: BTreeMap<EntityId, u16>,
 }
 
 /// One executed rule body.
@@ -79,6 +84,36 @@ impl Scratch {
     pub fn charge(&mut self, phase: Phase, e: EntityId, units: u32) {
         self.units[phase as usize] += units;
         *self.entity_units.entry(e).or_default() += units;
+    }
+}
+
+impl World {
+    /// Appends a cue at `source`'s position with the next per-tick ordinal.
+    pub(crate) fn push_cue(
+        &self,
+        scratch: &mut Scratch,
+        source: EntityId,
+        cue: &str,
+        phase: CuePhase,
+        magnitude_milli: i32,
+    ) {
+        let ordinal = scratch.cue_ordinals.entry(source).or_insert(0);
+        let this = *ordinal;
+        *ordinal = ordinal.saturating_add(1);
+        let pos_mm = self
+            .cols
+            .transform
+            .get(source.index())
+            .map_or([0; 3], |t| [to_mm(t.pos.x), to_mm(t.pos.y), to_mm(t.pos.z)]);
+        scratch.cues.push(CueRecord {
+            tick: self.tick,
+            source,
+            cue_name: cue.into(),
+            ordinal: this,
+            phase,
+            pos_mm,
+            magnitude_milli,
+        });
     }
 }
 
@@ -132,6 +167,19 @@ impl World {
                         Ok(())
                     } else {
                         Err((GuardCode::Tag, -1))
+                    }
+                }
+                OpCode::GuardTagPrefix | OpCode::GuardTagBlock => {
+                    let prefix = program.string(ins.a);
+                    let hit = self
+                        .cols
+                        .name
+                        .get(i)
+                        .is_some_and(|n| any_tag_matches(&n.tags, prefix));
+                    match (ins.op == OpCode::GuardTagPrefix, hit) {
+                        (true, true) | (false, false) => Ok(()),
+                        (true, false) => Err((GuardCode::TagPrefix, -1)),
+                        (false, true) => Err((GuardCode::TagBlocked, -1)),
                     }
                 }
                 OpCode::GuardCooldown => {
@@ -266,11 +314,37 @@ impl World {
                         v.lin = Vec3::ZERO;
                     }
                 }
+                OpCode::GrantTag => self.grant_tag(e, program.string(ins.a)),
+                OpCode::RevokeTag => self.revoke_tag(e, program.string(ins.a)),
+                OpCode::Cue => {
+                    let phase = match ins.flags {
+                        1 => CuePhase::Activated,
+                        2 => CuePhase::Removed,
+                        _ => CuePhase::Executed,
+                    };
+                    self.push_cue(scratch, e, program.string(ins.a), phase, clamp_i32(ins.b));
+                }
+                OpCode::ClaimSlot => {
+                    if let Ok(claim) = self.claim_smart_slot(e, program.string(ins.a)) {
+                        let i = claim.station.index();
+                        let cue = self
+                            .cols
+                            .smart_object
+                            .get(i)
+                            .and_then(|s| s.slots.get(claim.slot_index as usize))
+                            .and_then(|s| s.cue_tag.clone());
+                        if let Some(cue) = cue {
+                            self.push_cue(scratch, claim.station, &cue, CuePhase::Activated, 0);
+                        }
+                    }
+                }
                 OpCode::End
                 | OpCode::GuardGrounded
                 | OpCode::GuardVarAtLeast
                 | OpCode::GuardTag
-                | OpCode::GuardCooldown => {}
+                | OpCode::GuardCooldown
+                | OpCode::GuardTagPrefix
+                | OpCode::GuardTagBlock => {}
             }
         }
         if let Some(rt) = self.cols.behavior_rt.get_mut(i) {

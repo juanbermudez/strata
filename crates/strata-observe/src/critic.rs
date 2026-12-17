@@ -281,6 +281,7 @@ pub fn check(doc: &SceneDoc) -> Vec<DiagnosticFinding> {
             ));
         }
     }
+    check_smart_objects(doc, &mut out);
     for (i, (ka, a)) in boxes.iter().enumerate() {
         for (kb, b) in &boxes[i + 1..] {
             let depth = (0..3)
@@ -1053,6 +1054,64 @@ fn blame_for(
                 tick: 0,
                 code: f.map_or(DiagCode::NONFINITE_STATE, |f| f.code),
                 message: f.map(|f| f.message.clone()).unwrap_or_default(),
+            }
+        }
+    }
+}
+
+/// `RULE_0080` / `RULE_0081`: smart-object slots must be claimable.
+fn check_smart_objects(doc: &SceneDoc, out: &mut Vec<DiagnosticFinding>) {
+    for (k, r) in &doc.entities {
+        let Some(so) = &r.components.smart_object else {
+            continue;
+        };
+        if r.components.transform.is_none() {
+            out.push(DiagnosticFinding::new(
+                DiagCode::SMART_OBJECT_MISSING_TRANSFORM,
+                Some(k),
+                format!("/entities/{k}/components"),
+                format!("Smart object '{k}' has no transform."),
+            ));
+        }
+        let mut ids: BTreeSet<&str> = BTreeSet::new();
+        for (si, slot) in so.slots.iter().enumerate() {
+            let path = format!("/entities/{k}/components/smart_object/slots/{si}");
+            let empty_prefix = [
+                &slot.required_tag_prefix,
+                &slot.blocked_tag_prefix,
+                &slot.granted_tag,
+                &slot.cue_tag,
+            ]
+            .iter()
+            .any(|p| p.as_deref() == Some(""));
+            let problem = if slot.slot_id.is_empty() {
+                Some(String::from("slot_id is empty"))
+            } else if !ids.insert(slot.slot_id.as_str()) {
+                Some(format!("slot_id '{}' is duplicated", slot.slot_id))
+            } else if slot.activity_tag.is_empty()
+                || slot.activity_tag.split('.').any(str::is_empty)
+            {
+                Some(format!(
+                    "activity_tag '{}' is empty or has an empty segment",
+                    slot.activity_tag
+                ))
+            } else if slot.claim_radius_mm <= 0 {
+                Some(format!(
+                    "claim_radius_mm is {} (must be > 0)",
+                    slot.claim_radius_mm
+                ))
+            } else if empty_prefix {
+                Some(String::from("a tag field is the empty string"))
+            } else {
+                None
+            };
+            if let Some(why) = problem {
+                out.push(DiagnosticFinding::new(
+                    DiagCode::SMART_OBJECT_INVALID,
+                    Some(k),
+                    path,
+                    format!("Smart object '{k}' slot {si}: {why}."),
+                ));
             }
         }
     }

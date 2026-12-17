@@ -9,7 +9,7 @@ use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 use serde::{Deserialize, Serialize};
 use strata_core::DetHasher;
 
-use crate::storage::hash_str;
+use crate::{storage::hash_str, tags::CuePhase};
 
 /// Which edge of an action fires a rule.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +65,15 @@ pub enum GuardDef {
     RequireCooldownReady {
         ticks: u32,
     },
+    /// Passes when any tag equals `prefix` or extends it by dot segments
+    /// (`status.stun` matches `status.stun.emp`, not `status.stunned`).
+    RequireTagPrefix {
+        prefix: String,
+    },
+    /// Fails when any tag equals `prefix` or extends it by dot segments.
+    BlockTagPrefix {
+        prefix: String,
+    },
 }
 
 fn thousand() -> i64 {
@@ -109,6 +118,26 @@ pub enum ActionDef {
     Teleport {
         pos: [f32; 3],
     },
+    /// Adds a tag to the entity unless already present.
+    GrantTag {
+        tag: String,
+    },
+    /// Removes a tag (exact match) from the entity.
+    RevokeTag {
+        tag: String,
+    },
+    /// Emits a presentation cue at the entity's position (`TickReport::cues`).
+    EmitCue {
+        cue: String,
+        #[serde(default)]
+        phase: CuePhase,
+        #[serde(default)]
+        magnitude_milli: i32,
+    },
+    /// Claims the nearest free smart-object slot whose activity matches.
+    ClaimSmartSlot {
+        activity_prefix: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -143,6 +172,8 @@ pub enum GuardCode {
     VarAtLeast = 2,
     Tag = 3,
     CooldownReady = 4,
+    TagPrefix = 5,
+    TagBlocked = 6,
 }
 
 impl GuardCode {
@@ -153,6 +184,8 @@ impl GuardCode {
             2 => Self::VarAtLeast,
             3 => Self::Tag,
             4 => Self::CooldownReady,
+            5 => Self::TagPrefix,
+            6 => Self::TagBlocked,
             _ => return None,
         })
     }
@@ -163,6 +196,8 @@ impl GuardCode {
             Self::VarAtLeast => "require_var_at_least",
             Self::Tag => "require_tag",
             Self::CooldownReady => "require_cooldown_ready",
+            Self::TagPrefix => "require_tag_prefix",
+            Self::TagBlocked => "block_tag_prefix",
         }
     }
     /// Unit of the signed margin reported with a rejection.
@@ -170,7 +205,7 @@ impl GuardCode {
         match self {
             Self::Grounded => "mm",
             Self::VarAtLeast => "count",
-            Self::Tag => "none",
+            Self::Tag | Self::TagPrefix | Self::TagBlocked => "none",
             Self::CooldownReady => "ticks",
             Self::None => "none",
         }
@@ -185,6 +220,8 @@ pub enum OpCode {
     GuardVarAtLeast = 2,
     GuardTag = 3,
     GuardCooldown = 4,
+    GuardTagPrefix = 5,
+    GuardTagBlock = 6,
     Jump = 16,
     MoveAxes = 17,
     SetVar = 18,
@@ -193,6 +230,10 @@ pub enum OpCode {
     Emit = 21,
     Despawn = 22,
     Teleport = 23,
+    GrantTag = 24,
+    RevokeTag = 25,
+    Cue = 26,
+    ClaimSlot = 27,
 }
 
 /// One instruction. `jump` is the absolute forward target taken when a guard
@@ -268,6 +309,8 @@ impl BehaviorProgram {
                             | OpCode::GuardVarAtLeast
                             | OpCode::GuardTag
                             | OpCode::GuardCooldown
+                            | OpCode::GuardTagPrefix
+                            | OpCode::GuardTagBlock
                     );
                     !is_guard || (ins.jump > pc && ins.jump <= r.end)
                 })
@@ -385,6 +428,18 @@ pub fn compile(
                 GuardDef::RequireCooldownReady { ticks } => {
                     b.emit(OpCode::GuardCooldown, 0, 0, *ticks as i64)
                 }
+                GuardDef::RequireTagPrefix { prefix } | GuardDef::BlockTagPrefix { prefix } => {
+                    if prefix.is_empty() {
+                        return Err(err(ri, "tag prefix must not be empty".into(), None));
+                    }
+                    let a = b.intern(prefix);
+                    let op = if matches!(g, GuardDef::RequireTagPrefix { .. }) {
+                        OpCode::GuardTagPrefix
+                    } else {
+                        OpCode::GuardTagBlock
+                    };
+                    b.emit(op, 0, a, 0)
+                }
             }
         }
         let body_start = b.code.len();
@@ -426,6 +481,30 @@ pub fn compile(
                     let a = b.consts.len() as u32;
                     b.consts.extend_from_slice(pos);
                     b.emit(OpCode::Teleport, 0, a, 0)
+                }
+                ActionDef::GrantTag { tag } | ActionDef::RevokeTag { tag } => {
+                    if tag.is_empty() {
+                        return Err(err(ri, "tag must not be empty".into(), None));
+                    }
+                    let a = b.intern(tag);
+                    let op = if matches!(act, ActionDef::GrantTag { .. }) {
+                        OpCode::GrantTag
+                    } else {
+                        OpCode::RevokeTag
+                    };
+                    b.emit(op, 0, a, 0)
+                }
+                ActionDef::EmitCue {
+                    cue,
+                    phase,
+                    magnitude_milli,
+                } => {
+                    let a = b.intern(cue);
+                    b.emit(OpCode::Cue, *phase as u8, a, *magnitude_milli as i64)
+                }
+                ActionDef::ClaimSmartSlot { activity_prefix } => {
+                    let a = b.intern(activity_prefix);
+                    b.emit(OpCode::ClaimSlot, 0, a, 0)
                 }
             }
         }

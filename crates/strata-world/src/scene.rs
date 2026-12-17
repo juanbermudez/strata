@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::{
     behavior::{compile, BehaviorDef, BehaviorProgram},
+    smart_object::SmartObjectComponent,
     RevisionId,
 };
 
@@ -181,10 +182,13 @@ pub struct ComponentSet {
     pub behavior: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vars: Option<BTreeMap<String, i64>>,
+    /// Interaction station slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_object: Option<SmartObjectComponent>,
 }
 
 /// Component keys a patch may address, in canonical order.
-pub const COMPONENT_KEYS: [&str; 10] = [
+pub const COMPONENT_KEYS: [&str; 11] = [
     "transform",
     "collider",
     "character",
@@ -194,6 +198,7 @@ pub const COMPONENT_KEYS: [&str; 10] = [
     "mesh",
     "behavior",
     "vars",
+    "smart_object",
     "tags",
 ];
 
@@ -222,6 +227,7 @@ impl EntityRecord {
             "mesh" => serde_json::to_value(c.mesh.as_ref()?),
             "behavior" => serde_json::to_value(c.behavior.as_ref()?),
             "vars" => serde_json::to_value(c.vars.as_ref()?),
+            "smart_object" => serde_json::to_value(c.smart_object.as_ref()?),
             "tags" => {
                 if self.tags.is_empty() {
                     return None;
@@ -249,6 +255,7 @@ impl EntityRecord {
             "mesh" => c.mesh = Some(de(value)?),
             "behavior" => c.behavior = Some(de(value)?),
             "vars" => c.vars = Some(de(value)?),
+            "smart_object" => c.smart_object = Some(de(value)?),
             "tags" => self.tags = de(value)?,
             _ => return Err(format!("unknown component '{key}'")),
         }
@@ -267,6 +274,7 @@ impl EntityRecord {
             "mesh" => c.mesh.take().is_some(),
             "behavior" => c.behavior.take().is_some(),
             "vars" => c.vars.take().is_some(),
+            "smart_object" => c.smart_object.take().is_some(),
             "tags" => !core::mem::take(&mut self.tags).is_empty(),
             _ => return Err(format!("unknown component '{key}'")),
         };
