@@ -163,7 +163,7 @@ pub fn critic_check_ui(s: &mut Session, a: &Value) -> ToolResult {
 const NEAR: f32 = 0.1;
 const FAR: f32 = 200.0;
 
-fn camera(eye: [f32; 3], target: [f32; 3]) -> CameraDesc {
+pub(super) fn camera(eye: [f32; 3], target: [f32; 3]) -> CameraDesc {
     CameraDesc::perspective(
         Vec3::from(eye),
         Vec3::from(target),
@@ -199,7 +199,7 @@ fn stats_json(st: &ClusterBuildStats) -> Value {
 }
 
 /// Deterministic scatter of point and spot lights in front of the camera.
-fn scatter(count: usize) -> Vec<PointSpotLight64B> {
+pub(super) fn scatter(count: usize) -> Vec<PointSpotLight64B> {
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut next = move || {
         state ^= state << 13;

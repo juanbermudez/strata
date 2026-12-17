@@ -208,14 +208,14 @@ fn schema_budget_and_alias_parity() {
     assert_eq!(enabled["enabled"], json!(["net"]));
     assert_eq!(mcp.list_changed(), 1);
     let names = mcp.tool_names();
-    assert_eq!(names.len(), 14);
+    assert_eq!(names.len(), 16);
     assert!(names.contains(&"net_rollback_selftest".to_string()));
     // A first direct call auto-enables its toolset.
     mcp.call("ui.tree", json!({}));
     assert_eq!(mcp.list_changed(), 2);
-    assert_eq!(mcp.tool_names().len(), 16);
+    assert_eq!(mcp.tool_names().len(), 18);
     mcp.call("tools_enable", json!({ "toolsets": ["profile", "render"] }));
-    assert_eq!(mcp.tool_names().len(), 21);
+    assert_eq!(mcp.tool_names().len(), 28);
 
     // Unknown tool: JSON-RPC invalid params.
     let r = mcp.request("tools/call", json!({ "name": "nope", "arguments": {} }));

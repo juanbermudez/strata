@@ -3,10 +3,11 @@
 //!
 //! One [`TOOLS`] table serves both `strata mcp` (`tools/call`) and
 //! `strata tool <name>`, so both surfaces print the same bytes (`INV-24`).
-//! Twelve core tools are listed by default; four optional toolsets are listed
-//! after `tools_enable` or a first direct call into them.
+//! Twelve core tools are listed by default; seven optional toolsets are
+//! listed after `tools_enable` or a first direct call into them.
 
 mod base;
+mod engine;
 mod extra;
 mod resources;
 pub mod session;
@@ -33,10 +34,21 @@ pub enum Toolset {
     Ui,
     Render,
     Net,
+    Anim,
+    Guest,
+    Mind,
 }
 
 impl Toolset {
-    pub const OPTIONAL: [Toolset; 4] = [Self::Profile, Self::Ui, Self::Render, Self::Net];
+    pub const OPTIONAL: [Toolset; 7] = [
+        Self::Profile,
+        Self::Ui,
+        Self::Render,
+        Self::Net,
+        Self::Anim,
+        Self::Guest,
+        Self::Mind,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -45,6 +57,9 @@ impl Toolset {
             Self::Ui => "ui",
             Self::Render => "render",
             Self::Net => "net",
+            Self::Anim => "anim",
+            Self::Guest => "guest",
+            Self::Mind => "mind",
         }
     }
     fn bit(self) -> u8 {
@@ -54,6 +69,9 @@ impl Toolset {
             Self::Ui => 2,
             Self::Render => 4,
             Self::Net => 8,
+            Self::Anim => 16,
+            Self::Guest => 32,
+            Self::Mind => 64,
         }
     }
     pub fn parse(name: &str) -> Option<Self> {
@@ -111,8 +129,8 @@ pub const TOOLS: &[ToolSpec] = &[
         "Step the live world (queued patches apply next tick). Optional select returns a query.",
         r#"{"type":"object","properties":{"ticks":{"type":"integer"},"inputs":{"type":"array"},"reset":{"type":"boolean"},"select":{"type":"string"}}}"#),
     tool!("play_query", Core, base::play_query,
-        "Stamped table: entities|ui|fates|jumps|triggers|vars, at_tick or since a tick.",
-        r#"{"type":"object","properties":{"select":{"type":"string"},"ids":{"type":"array"},"at_tick":{"type":"integer"},"since":{"type":"integer"},"limit":{"type":"integer"}},"required":["select"]}"#),
+        "Stamped table: entities|ui|fates|jumps|triggers|vars|smart_slots, at_tick or since; tag_prefix filters by tag.",
+        r#"{"type":"object","properties":{"select":{"type":"string"},"ids":{"type":"array"},"tag_prefix":{"type":"string"},"at_tick":{"type":"integer"},"since":{"type":"integer"},"limit":{"type":"integer"}},"required":["select"]}"#),
     tool!("play_fates", Core, base::play_fates,
         "Terminal input fates (ui, guard margin, gameplay) from the live world or last critic_play.",
         r#"{"type":"object","properties":{"source":{"enum":["play","critic"]},"action":{"type":"string"},"from":{"type":"integer"},"to":{"type":"integer"},"limit":{"type":"integer"}}}"#),
@@ -120,8 +138,8 @@ pub const TOOLS: &[ToolSpec] = &[
         "Explain RULE_/PROJ_/RUN_ codes or component:, op:, guard:, tool: topics.",
         r#"{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}"#),
     tool!("tools_enable", Core, base::tools_enable,
-        "Enable optional toolsets: profile, ui, render, net.",
-        r#"{"type":"object","properties":{"toolsets":{"type":"array","items":{"enum":["profile","ui","render","net"]}}},"required":["toolsets"]}"#),
+        "Enable optional toolsets: profile, ui, render, net, anim, guest, mind.",
+        r#"{"type":"object","properties":{"toolsets":{"type":"array","items":{"enum":["profile","ui","render","net","anim","guest","mind","all"]}}},"required":["toolsets"]}"#),
     tool!("profile_blame", Profile, extra::profile_blame,
         "Rank phases or entities by deterministic work units over the live session.",
         r#"{"type":"object","properties":{"by":{"enum":["phase","entity"]},"from":{"type":"integer"},"to":{"type":"integer"},"limit":{"type":"integer"}}}"#),
@@ -149,6 +167,36 @@ pub const TOOLS: &[ToolSpec] = &[
     tool!("net_rollback_selftest", Net, extra::net_rollback_selftest,
         "Run N rollback peers with latency; check every peer converges on the reference digest.",
         r#"{"type":"object","properties":{"peers":{"type":"integer"},"ticks":{"type":"integer"},"delay":{"type":"integer"}}}"#),
+    tool!("render_meshlet_cull", Render, engine::render_meshlet_cull,
+        "Build meshlets for a sphere behind a wall and run two frames of 2-phase Hi-Z culling; per-phase counts.",
+        r#"{"type":"object","properties":{"rings":{"type":"integer"},"lod_px":{"type":"number"},"occluder":{"type":"boolean"}}}"#),
+    tool!("render_gi_probe", Render, engine::render_gi_probe,
+        "Radiance-cascade SDF probe irradiance near an emissive wall, optionally behind an occluder.",
+        r#"{"type":"object","properties":{"position":{"type":"array"},"normal":{"type":"array"},"emissive":{"type":"array"},"occluder":{"type":"boolean"}}}"#),
+    tool!("render_cloud_sample", Render, engine::render_cloud_sample,
+        "March one view ray through the volumetric cloud shell: transmittance and in-scatter.",
+        r#"{"type":"object","properties":{"eye":{"type":"array"},"dir":{"type":"array"},"sun":{"type":"array"},"coverage":{"type":"number"},"time":{"type":"number"}}}"#),
+    tool!("render_particles_step", Render, engine::render_particles_step,
+        "Emit and step a particle pool on the CPU reference path; alive counts, draw args, digest.",
+        r#"{"type":"object","properties":{"max":{"type":"integer"},"burst":{"type":"integer"},"rate":{"type":"integer"},"steps":{"type":"integer"},"dt":{"type":"number"},"seed":{"type":"integer"}}}"#),
+    tool!("render_decal_drs_check", Render, engine::render_decal_drs_check,
+        "Froxel decal culling stats plus a dynamic-resolution governor run against a synthetic GPU load.",
+        r#"{"type":"object","properties":{"decals":{"type":"integer"},"cap":{"type":"integer"},"load_ms":{"type":"number"},"frames":{"type":"integer"},"capture_frames":{"type":"integer"}}}"#),
+    tool!("net_gateway_selftest", Net, engine::net_gateway_selftest,
+        "WebSocket and WebTransport peers relay inputs through the browser gateway; checks identical bytes.",
+        r#"{"type":"object","properties":{"ticks":{"type":"integer"}}}"#),
+    tool!("net_snapshot_delta", Net, engine::net_snapshot_delta,
+        "Baseline-delta snapshot size vs a full snapshot (synthetic crowd or live:true); checks the rebuilt hash.",
+        r#"{"type":"object","properties":{"live":{"type":"boolean"},"statics":{"type":"integer"},"movers":{"type":"integer"},"ticks":{"type":"integer"}}}"#),
+    tool!("anim_graph_step", Anim, engine::anim_graph_step,
+        "Step a blend-space and gesture animation graph; active state, events, transitions, socket pose.",
+        r#"{"type":"object","properties":{"ticks":{"type":"integer"},"speed":{"type":"number"},"gesture_at":{"type":"integer"},"socket":{"type":"string"}}}"#),
+    tool!("guest_wasm_run", Guest, engine::guest_wasm_run,
+        "Run a fuel-metered WebAssembly export (built-in demo or wasm_hex); results, trap, fuel, state hash.",
+        r#"{"type":"object","properties":{"wasm_hex":{"type":"string"},"export":{"type":"string"},"args":{"type":"array"},"fuel":{"type":"integer"}}}"#),
+    tool!("mind_step", Mind, engine::mind_step,
+        "Perceive from the live world, validate a proposal or run the utility fallback, commit it as an event.",
+        r#"{"type":"object","properties":{"agent":{"type":"string"},"actions":{"type":"array"},"proposal":{},"fallback":{"type":"object"},"radius_m":{"type":"number"},"budget_bytes":{"type":"integer"}},"required":["agent","actions"]}"#),
 ];
 
 /// `scene.patch` and `scene_patch` name the same tool.

@@ -206,6 +206,9 @@ pub struct ClusteredLightGrid {
     lights: Vec<PointSpotLight64B>,
     records: Vec<ClusterRecord8B>,
     indices: Vec<u32>,
+    pub(crate) decals: Vec<crate::ClusterDecal64B>,
+    pub(crate) decal_records: Vec<ClusterRecord8B>,
+    pub(crate) decal_indices: Vec<u32>,
 }
 
 impl ClusteredLightGrid {
@@ -241,6 +244,9 @@ impl ClusteredLightGrid {
             lights: Vec::new(),
             records: vec![ClusterRecord8B::default(); count as usize],
             indices: Vec::new(),
+            decals: Vec::new(),
+            decal_records: vec![ClusterRecord8B::default(); count as usize],
+            decal_indices: Vec::new(),
         })
     }
 
@@ -369,44 +375,23 @@ impl ClusteredLightGrid {
             }
         }
 
-        let cap = self.config.max_lights_per_cluster;
-        let mut touched = vec![0u32; self.records.len()];
-        for &(cluster, _) in &pairs {
-            touched[cluster as usize] += 1;
-        }
-        let mut offset = 0u32;
-        for (record, &n) in self.records.iter_mut().zip(&touched) {
-            let kept = n.min(cap);
-            *record = ClusterRecord8B {
-                offset,
-                count: kept as u16,
-                flags: if n > cap { CLUSTER_FLAG_OVERFLOW } else { 0 },
-            };
-            offset += kept;
-            stats.max_lights_in_cluster = stats.max_lights_in_cluster.max(kept);
-            if n > cap {
-                stats.overflowed_clusters += 1;
-                stats.dropped_assignments += n - cap;
-            }
-        }
-        self.indices.clear();
-        self.indices.resize(offset as usize, 0);
-        let mut cursor: Vec<u32> = self.records.iter().map(|r| r.offset).collect();
-        for &(cluster, light) in &pairs {
-            let c = cluster as usize;
-            let end = self.records[c].offset + u32::from(self.records[c].count);
-            if cursor[c] < end {
-                self.indices[cursor[c] as usize] = light;
-                cursor[c] += 1;
-            }
-        }
-        stats.assignments = offset;
+        let packed = pack_cluster_pairs(
+            &pairs,
+            self.config.max_lights_per_cluster,
+            CLUSTER_FLAG_OVERFLOW,
+            &mut self.records,
+            &mut self.indices,
+        );
+        stats.assignments = packed.assignments;
+        stats.max_lights_in_cluster = packed.max_in_cluster;
+        stats.overflowed_clusters = packed.overflowed_clusters;
+        stats.dropped_assignments = packed.dropped_assignments;
         stats
     }
 
     /// View-space AABB of every froxel: the bounds of its eight corners, taken
     /// on rays through the tile corners at the two slice depths.
-    fn rebuild_froxels(&mut self, camera: &CameraDesc) {
+    pub(crate) fn rebuild_froxels(&mut self, camera: &CameraDesc) {
         let key = camera.inv_proj.to_cols_array().map(f32::to_bits);
         if self.froxel_key == Some(key) && !self.froxels.is_empty() {
             return;
@@ -451,6 +436,64 @@ impl ClusteredLightGrid {
         }
         self.froxel_key = Some(key);
     }
+}
+
+/// Totals from [`pack_cluster_pairs`].
+pub(crate) struct PackedPairs {
+    pub assignments: u32,
+    pub max_in_cluster: u32,
+    pub overflowed_clusters: u32,
+    pub dropped_assignments: u32,
+}
+
+/// Counting sort of `(cluster, item)` pairs into per-froxel records. Pairs
+/// arrive in ascending item order and keep that order inside each froxel; a
+/// froxel over `cap` keeps its first `cap` items and is flagged `overflow_flag`.
+pub(crate) fn pack_cluster_pairs(
+    pairs: &[(u32, u32)],
+    cap: u32,
+    overflow_flag: u16,
+    records: &mut [ClusterRecord8B],
+    indices: &mut Vec<u32>,
+) -> PackedPairs {
+    let mut out = PackedPairs {
+        assignments: 0,
+        max_in_cluster: 0,
+        overflowed_clusters: 0,
+        dropped_assignments: 0,
+    };
+    let mut touched = vec![0u32; records.len()];
+    for &(cluster, _) in pairs {
+        touched[cluster as usize] += 1;
+    }
+    let mut offset = 0u32;
+    for (record, &n) in records.iter_mut().zip(&touched) {
+        let kept = n.min(cap);
+        *record = ClusterRecord8B {
+            offset,
+            count: kept as u16,
+            flags: if n > cap { overflow_flag } else { 0 },
+        };
+        offset += kept;
+        out.max_in_cluster = out.max_in_cluster.max(kept);
+        if n > cap {
+            out.overflowed_clusters += 1;
+            out.dropped_assignments += n - cap;
+        }
+    }
+    indices.clear();
+    indices.resize(offset as usize, 0);
+    let mut cursor: Vec<u32> = records.iter().map(|r| r.offset).collect();
+    for &(cluster, item) in pairs {
+        let c = cluster as usize;
+        let end = records[c].offset + u32::from(records[c].count);
+        if cursor[c] < end {
+            indices[cursor[c] as usize] = item;
+            cursor[c] += 1;
+        }
+    }
+    out.assignments = offset;
+    out
 }
 
 /// WGSL declarations and froxel lookup for a pass-local group 3 layout. The

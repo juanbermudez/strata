@@ -2227,6 +2227,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "strata-anim"
+version = "0.1.0"
+dependencies = [
+ "strata-core",
+]
+
+[[package]]
 name = "strata-app"
 version = "0.1.0"
 dependencies = [
@@ -2247,12 +2254,16 @@ dependencies = [
 name = "strata-cli"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "glam",
  "image",
  "serde",
  "serde_json",
+ "strata-anim",
  "strata-app",
  "strata-core",
+ "strata-guest",
+ "strata-mind",
  "strata-net",
  "strata-observe",
  "strata-render",
@@ -2269,11 +2280,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-guest"
+version = "0.1.0"
+dependencies = [
+ "strata-core",
+]
+
+[[package]]
 name = "strata-ik"
 version = "0.1.0"
 dependencies = [
  "strata-core",
  "strata-physics",
+]
+
+[[package]]
+name = "strata-mind"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "strata-core",
+ "strata-world",
 ]
 
 [[package]]

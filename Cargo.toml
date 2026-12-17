@@ -20,6 +20,9 @@ strata-net = { path = "crates/strata-net" }
 strata-world = { path = "crates/strata-world" }
 strata-observe = { path = "crates/strata-observe" }
 strata-cli = { path = "crates/strata-cli" }
+strata-anim = { path = "crates/strata-anim" }
+strata-guest = { path = "crates/strata-guest" }
+strata-mind = { path = "crates/strata-mind" }
 wgpu = "=24.0.5"
 winit = "=0.30.12"
 glam = "=0.30.9"

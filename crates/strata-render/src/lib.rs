@@ -1,6 +1,10 @@
 pub mod cluster;
 pub use cluster::*;
 pub mod device;
+pub mod drs;
+pub use drs::*;
+pub mod froxel_decal;
+pub use froxel_decal::*;
 pub mod effects;
 pub mod env_preset;
 pub mod geometry;

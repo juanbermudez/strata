@@ -9,8 +9,8 @@ use strata_observe::{
     DiagnosticFinding, PlayScenario, PlayVerdict, Query, ScriptedInput, Select, Severity,
 };
 use strata_world::{
-    scene::SceneErrorKind, BehaviorDef, InputFate, JumpTrace, PatchRejection, RevisionId, SceneDoc,
-    ScenePatchOp, TickInputs, World,
+    any_tag_matches, scene::SceneErrorKind, BehaviorDef, InputFate, JumpTrace, NameTag,
+    PatchRejection, RevisionId, SceneDoc, ScenePatchOp, TickInputs, World,
 };
 
 use super::{
@@ -532,10 +532,11 @@ fn parse_select(name: &str) -> Result<Select, ToolError> {
         "jumps" => Select::Jumps,
         "triggers" => Select::Triggers,
         "vars" => Select::Vars,
+        "smart_slots" => Select::SmartSlots,
         _ => {
             return Err(bad_arg(
                 "select",
-                "use entities|ui|fates|jumps|triggers|vars",
+                "use entities|ui|fates|jumps|triggers|vars|smart_slots",
             ))
         }
     })
@@ -642,14 +643,67 @@ pub fn play_step(s: &mut Session, a: &Value) -> ToolResult {
 
 pub fn play_query(s: &mut Session, a: &Value) -> ToolResult {
     let select = parse_select(&req::<String>(a, "select")?)?;
+    let tag_prefix: Option<String> = opt(a, "tag_prefix")?;
+    let limit = opt::<u16>(a, "limit")?.unwrap_or(0);
+    if tag_prefix.is_some()
+        && !matches!(
+            select,
+            Select::Entities | Select::Ui | Select::Vars | Select::SmartSlots
+        )
+    {
+        return Err(bad_arg(
+            "tag_prefix",
+            "applies to entities|ui|vars|smart_slots",
+        ));
+    }
     let q = Query {
         select: Some(select),
         at_tick: opt(a, "at_tick")?,
         since_tick: opt(a, "since")?,
         ids: names(a, "ids")?,
-        limit: opt::<u16>(a, "limit")?.unwrap_or(0),
+        // Filter the whole table first, then apply the limit.
+        limit: if tag_prefix.is_some() {
+            u16::MAX
+        } else {
+            limit
+        },
     };
-    run_query(s.play.as_ref().ok_or_else(no_play)?, &q)
+    let p = s.play.as_ref().ok_or_else(no_play)?;
+    let mut v = run_query(p, &q)?;
+    if let Some(prefix) = tag_prefix {
+        filter_by_tag(p, &q, &mut v, &prefix, limit);
+    }
+    Ok(v)
+}
+
+/// Keeps rows whose entity (column 0) carries a tag equal to `prefix` or
+/// below it in the dot hierarchy, using the tags of the queried tick.
+fn filter_by_tag(p: &PlaySession, q: &Query, table: &mut Value, prefix: &str, limit: u16) {
+    let history = p.engine.history();
+    let snap = q
+        .at_tick
+        .and_then(|t| history.get(t))
+        .or_else(|| history.latest());
+    let world = snap.map_or(&p.world, |s| s.world());
+    let tagged = |key: &str| {
+        world
+            .entity_by_key(key)
+            .and_then(|e| world.get::<NameTag>(e))
+            .is_some_and(|n| any_tag_matches(&n.tags, prefix))
+    };
+    let rows: Vec<Value> = table["rows"]
+        .as_array()
+        .map(|r| {
+            r.iter()
+                .filter(|row| row[0].as_str().is_some_and(tagged))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let keep = if limit == 0 { 50 } else { usize::from(limit) };
+    table["total"] = json!(rows.len());
+    table["rows"] = Value::Array(rows.into_iter().take(keep).collect());
+    table["tag_prefix"] = json!(prefix);
 }
 
 pub fn play_fates(s: &mut Session, a: &Value) -> ToolResult {
