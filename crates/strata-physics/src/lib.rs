@@ -15,3 +15,8 @@ mod impulse;
 pub use impulse::*;
 
 pub const FIXED_SUBSTEP_SECONDS: f32 = 1.0 / 120.0;
+
+pub mod rigid;
+pub use rigid::*;
+pub mod motor;
+pub use motor::*;

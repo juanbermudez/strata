@@ -124,7 +124,7 @@ pub fn sweep_capsule(
     capsule_contact(registry, from, to, half_segment, radius, |_| true, false)
 }
 
-fn capsule_contact(
+pub(crate) fn capsule_contact(
     registry: &ObstacleRegistry,
     from: Vec3,
     to: Vec3,
