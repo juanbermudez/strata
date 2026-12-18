@@ -918,6 +918,7 @@ pub struct Codec4Session {
     has_ack: bool,
     rx_kinematics: BTreeMap<u16, PredictorKinematics>,
     rx_anchor_kinematics: BTreeMap<u16, PredictorKinematics>,
+    rx_step_cache: BTreeMap<u16, (u32, u32, PredictorKinematics)>,
     rx_pose_tick: BTreeMap<u16, u32>,
     rx_aim_tick: BTreeMap<u16, u32>,
     rx_aim: BTreeMap<u16, (f32, f32)>,
@@ -946,6 +947,36 @@ struct ParsedBodyRecord {
 }
 
 impl Codec4Session {
+    fn step_rx_anchor_cached(
+        rx_step_cache: &mut BTreeMap<u16, (u32, u32, PredictorKinematics)>,
+        body_id: u16,
+        anchor: &PredictorKinematics,
+        target_tick: u32,
+        dt_s: f32,
+    ) -> PredictorKinematics {
+        if target_tick <= anchor.last_pose_tick {
+            return anchor.step_n_ticks(0, dt_s);
+        }
+        let dt_bits = dt_s.to_bits();
+        if let Some(&(cached_tick, cached_dt, cached_kin)) = rx_step_cache.get(&body_id) {
+            if cached_dt == dt_bits
+                && cached_kin.last_pose_tick == anchor.last_pose_tick
+                && target_tick >= cached_tick
+            {
+                let delta = target_tick - cached_tick;
+                if delta == 0 {
+                    return cached_kin;
+                }
+                let next = cached_kin.step_n_ticks(delta, dt_s);
+                rx_step_cache.insert(body_id, (target_tick, dt_bits, next));
+                return next;
+            }
+        }
+        let fresh = anchor.step_n_ticks(target_tick - anchor.last_pose_tick, dt_s);
+        rx_step_cache.insert(body_id, (target_tick, dt_bits, fresh));
+        fresh
+    }
+
     fn invalidate_eval_for_snapshot(eval_cache: &mut [EvalCacheSlot], snap: &PendingTickSnapshot) {
         if eval_cache.is_empty() {
             return;
@@ -1562,15 +1593,22 @@ impl Codec4Session {
                         let prior_aim = self.rx_aim.get(&rec.body_id).copied();
                         let anchor = PredictorKinematics::from_escape(tick, decoded, prior_aim);
                         self.rx_anchor_kinematics.insert(rec.body_id, anchor);
+                        self.rx_step_cache.remove(&rec.body_id);
                         self.rx_pose_tick.insert(rec.body_id, tick);
                     }
                     ParsedPose::Delta(arr) => {
                         if let Some(&anchor) = self.rx_anchor_kinematics.get(&rec.body_id) {
-                            let steps = tick.saturating_sub(anchor.last_pose_tick);
-                            let stepped = anchor.step_n_ticks(steps, dt_s);
+                            let stepped = Self::step_rx_anchor_cached(
+                                &mut self.rx_step_cache,
+                                rec.body_id,
+                                &anchor,
+                                tick,
+                                dt_s,
+                            );
                             let new_anchor =
                                 stepped.apply_grounded_delta(tick, dt_s, &arr, rec.grounded);
                             self.rx_anchor_kinematics.insert(rec.body_id, new_anchor);
+                            self.rx_step_cache.remove(&rec.body_id);
                             self.rx_pose_tick.insert(rec.body_id, tick);
                         }
                     }
@@ -1614,8 +1652,13 @@ impl Codec4Session {
         self.last_decoded_tick = Some(front_tick);
 
         for (&body_id, &anchor) in &self.rx_anchor_kinematics {
-            let steps = front_tick.saturating_sub(anchor.last_pose_tick);
-            let mut eval = anchor.step_n_ticks(steps, dt_s);
+            let mut eval = Self::step_rx_anchor_cached(
+                &mut self.rx_step_cache,
+                body_id,
+                &anchor,
+                front_tick,
+                dt_s,
+            );
             if let Some(&(ay, ap)) = self.rx_aim.get(&body_id) {
                 eval.sample.yaw = ay;
                 eval.sample.pitch = ap;
@@ -1799,8 +1842,13 @@ impl Codec4Session {
             .map_or(front_tick, |prev| prev.max(front_tick));
         self.last_decoded_tick = Some(next_front);
         for (&body_id, &anchor) in &self.rx_anchor_kinematics {
-            let steps = next_front.saturating_sub(anchor.last_pose_tick);
-            let mut eval = anchor.step_n_ticks(steps, dt_s);
+            let mut eval = Self::step_rx_anchor_cached(
+                &mut self.rx_step_cache,
+                body_id,
+                &anchor,
+                next_front,
+                dt_s,
+            );
             if let Some(&(ay, ap)) = self.rx_aim.get(&body_id) {
                 eval.sample.yaw = ay;
                 eval.sample.pitch = ap;
@@ -2145,5 +2193,55 @@ fn unpack_signed(raw: u64, bits: u32) -> i32 {
         (v | !mask) as i64 as i32
     } else {
         v as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_rx_anchor_cached_matches_uncached_bit_for_bit() {
+        let dt_s = 1.0 / 30.0f32;
+        let straight = PredictorKinematics {
+            sample: BodyStateSample {
+                x: 10.0,
+                y: 1.0,
+                z: -20.0,
+                vx: 3.5,
+                vz: -1.25,
+                yaw: 0.4,
+                pitch: -0.1,
+                grounded: true,
+            },
+            ax: 0.8,
+            az: -0.4,
+            omega: 0.0,
+            a_tan: 0.0,
+            anchor_vx: 3.5,
+            anchor_vz: -1.25,
+            last_pose_tick: 10,
+        };
+        let turning = PredictorKinematics {
+            omega: 0.9,
+            a_tan: 0.15,
+            ..straight
+        };
+        let mut cache = BTreeMap::new();
+        for (id, anchor) in [(0u16, straight), (1u16, turning)] {
+            for t in [10u32, 11, 12, 15, 45, 90, 200, 200, 120, 250] {
+                let cached =
+                    Codec4Session::step_rx_anchor_cached(&mut cache, id, &anchor, t, dt_s);
+                let direct = anchor.step_n_ticks(t.saturating_sub(anchor.last_pose_tick), dt_s);
+                assert_eq!(cached.sample.x.to_bits(), direct.sample.x.to_bits());
+                assert_eq!(cached.sample.y.to_bits(), direct.sample.y.to_bits());
+                assert_eq!(cached.sample.z.to_bits(), direct.sample.z.to_bits());
+                assert_eq!(cached.sample.vx.to_bits(), direct.sample.vx.to_bits());
+                assert_eq!(cached.sample.vz.to_bits(), direct.sample.vz.to_bits());
+                assert_eq!(cached.sample.yaw.to_bits(), direct.sample.yaw.to_bits());
+                assert_eq!(cached.sample.pitch.to_bits(), direct.sample.pitch.to_bits());
+                assert_eq!(cached.sample.grounded, direct.sample.grounded);
+            }
+        }
     }
 }

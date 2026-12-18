@@ -1913,3 +1913,139 @@ fn cached_pose_error_and_aim_bit_identical_under_drops_and_turns() {
         }
     }
 }
+
+#[test]
+fn decoder_incremental_step_cache_is_bit_exact_over_long_gaps_and_turns() {
+    let dt_s = 1.0 / 30.0f32;
+    let observer = [0.0f32, 0.0, 0.0];
+    let mut encoder = Codec4Session::new(300);
+    let mut receiver_seq = Codec4Session::new(300);
+    let mut receiver_late = Codec4Session::new(300);
+    let mut rng = Pcg32::new(0x00C0_DEC4_0256_CAFE, 1);
+
+    let mut bodies: Vec<(u16, BodyStateSample)> = (0..16u16)
+        .map(|i| {
+            let angle = (i as f32) * 0.4;
+            let dist = 12.0 + (i as f32) * 45.0;
+            (
+                i,
+                BodyStateSample {
+                    x: dist * angle.cos(),
+                    y: 1.0,
+                    z: dist * angle.sin(),
+                    vx: 3.0 * (-angle.sin()),
+                    vz: 3.0 * angle.cos(),
+                    yaw: angle,
+                    pitch: -0.05,
+                    grounded: true,
+                },
+            )
+        })
+        .collect();
+
+    let mut wires: Vec<(u32, Vec<u8>)> = Vec::with_capacity(240);
+    for tick in 1..=240u32 {
+        for (idx, (_, b)) in bodies.iter_mut().enumerate() {
+            let phase = (tick as f32) * 0.03 + (idx as f32) * 0.35;
+            if idx % 3 == 0 {
+                let dir = phase * 0.9;
+                b.vx = 4.2 * dir.cos();
+                b.vz = 4.2 * dir.sin();
+            } else if idx % 3 == 1 && tick <= 50 {
+                b.vx += 0.08 * dt_s;
+                b.vz -= 0.04 * dt_s;
+            } else if tick == 200 {
+                b.vx += 6.0;
+            }
+            b.x += b.vx * dt_s;
+            b.z += b.vz * dt_s;
+            if tick % 5 == 0 {
+                b.yaw = (phase * 0.8).sin() * std::f32::consts::PI;
+                b.pitch = (phase * 0.3).cos() * 0.35;
+            }
+            b.grounded = !(idx % 4 == 2 && (110..=120).contains(&tick));
+            b.y = if b.grounded { 1.0 } else { 2.6 };
+        }
+
+        let mut active = Vec::new();
+        for &(id, b) in &bodies {
+            let near_initial = tick <= 12;
+            let long_silence_body = (4..8).contains(&id) && (15..200).contains(&tick);
+            let aim_only_gap = (8..12).contains(&id) && (20..210).contains(&tick);
+            if near_initial || (!long_silence_body && !aim_only_gap) || tick == 200 {
+                active.push((id, b));
+            }
+        }
+        if active.is_empty() {
+            active.push(bodies[0]);
+        }
+
+        let mut wire = Vec::new();
+        encoder
+            .encode_tick(
+                &Codec4TickInput {
+                    tick,
+                    dt_s,
+                    observer_pos: observer,
+                    bodies: &active,
+                    heat_updates: &[],
+                    part_updates: &[],
+                    bursts: &[],
+                    occupancy: &[],
+                    force_resync: false,
+                },
+                &mut wire,
+            )
+            .unwrap();
+        wires.push((tick, wire.clone()));
+
+        if tick == 40 || tick == 95 || tick == 165 {
+            receiver_seq.step_unobserved_tick(tick, dt_s);
+        } else {
+            let dec = receiver_seq.decode_tick(dt_s, &wire).unwrap();
+            assert_eq!(dec.tick, tick);
+            for &(id, truth) in &active {
+                let got = receiver_seq.predictors[&id].last;
+                let dist = truth.distance_to_point(observer);
+                let eps = epsilon_m(dist) + 0.003;
+                let err = truth.position_error_m(&got);
+                assert!(err <= eps, "tick {tick} body {id} err={err:.4} > eps={eps:.4}");
+            }
+        }
+
+        if (rng.next_u32() % 6) != 0 {
+            encoder.on_ack(tick, u32::MAX);
+        }
+    }
+
+    for (tick, wire) in &wires {
+        if *tick != 180 {
+            receiver_late.decode_tick(dt_s, wire).unwrap();
+        }
+    }
+    receiver_late.decode_tick(dt_s, &wires[179].1).unwrap();
+    receiver_late.step_unobserved_tick(240, dt_s);
+
+    let mut fresh_oracle = Codec4Session::new(300);
+    for (tick, wire) in &wires {
+        if *tick != 180 {
+            fresh_oracle.decode_tick(dt_s, wire).unwrap();
+        }
+    }
+    fresh_oracle.decode_tick(dt_s, &wires[179].1).unwrap();
+    for (&id, p) in &receiver_late.predictors {
+        let q = fresh_oracle.predictors[&id];
+        assert_eq!(p.last.x.to_bits(), q.last.x.to_bits(), "x mismatch body {id}");
+        assert_eq!(p.last.y.to_bits(), q.last.y.to_bits(), "y mismatch body {id}");
+        assert_eq!(p.last.z.to_bits(), q.last.z.to_bits(), "z mismatch body {id}");
+        assert_eq!(p.last.vx.to_bits(), q.last.vx.to_bits(), "vx mismatch body {id}");
+        assert_eq!(p.last.vz.to_bits(), q.last.vz.to_bits(), "vz mismatch body {id}");
+        assert_eq!(p.last.yaw.to_bits(), q.last.yaw.to_bits(), "yaw mismatch body {id}");
+        assert_eq!(
+            p.last.pitch.to_bits(),
+            q.last.pitch.to_bits(),
+            "pitch mismatch body {id}"
+        );
+        assert_eq!(p.last.grounded, q.last.grounded, "grounded mismatch body {id}");
+    }
+}

@@ -1159,7 +1159,6 @@ struct RelayTxRoomWork {
 
 struct RelayTxJob {
     in_measure: bool,
-    count_repairs_only: bool,
     rooms: Vec<RelayTxRoomWork>,
     addr_updates: Vec<(usize, SocketAddr)>,
     send_us_updates: Vec<(usize, u64, Instant)>,
@@ -1426,7 +1425,7 @@ fn execute_relay_tx_job(worker: &mut RelayTxWorkerState, job: RelayTxJob) -> Rel
             match worker.socket.send_to(&worker.seal_buf, endpoint) {
                 Ok(n) => {
                     done.repairs_served += 1;
-                    if in_measure && !job.count_repairs_only {
+                    if in_measure {
                         done.tx_bytes += n as u64;
                         done.tx_dgrams += 1;
                     }
@@ -2029,7 +2028,6 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
             .enumerate()
             .map(|(w, (rooms, repair_plaintexts))| RelayTxJob {
                 in_measure,
-                count_repairs_only: false,
                 rooms,
                 addr_updates: core::mem::take(&mut pending_addrs[w]),
                 send_us_updates: core::mem::take(&mut pending_send_us[w]),
@@ -2037,7 +2035,6 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
             });
         let job0 = jobs_iter.next().unwrap_or(RelayTxJob {
             in_measure,
-            count_repairs_only: false,
             rooms: Vec::new(),
             addr_updates: Vec::new(),
             send_us_updates: Vec::new(),
@@ -2128,7 +2125,6 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
             if repair_batch.iter().any(|r| !r.is_empty()) {
                 let mut jobs_iter = repair_batch.into_iter().enumerate().map(|(w, repair_plaintexts)| RelayTxJob {
                     in_measure: false,
-                    count_repairs_only: true,
                     rooms: Vec::new(),
                     addr_updates: core::mem::take(&mut pending_addrs[w]),
                     send_us_updates: Vec::new(),
@@ -2136,7 +2132,6 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
                 });
                 let job0 = jobs_iter.next().unwrap_or(RelayTxJob {
                     in_measure: false,
-                    count_repairs_only: true,
                     rooms: Vec::new(),
                     addr_updates: Vec::new(),
                     send_us_updates: Vec::new(),
@@ -2176,15 +2171,18 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
 
     let measure_s = cfg.duration_s.saturating_sub(cfg.warmup_s).max(1) as f64;
     let tx0_busy_pct = (total_busy_s / measure_s) * 100.0;
-    let tx1_busy_pct = (tx_other_busy_s[0] / measure_s) * 100.0;
-    let tx2_busy_pct = (tx_other_busy_s[1] / measure_s) * 100.0;
-    let tx3_busy_pct = (tx_other_busy_s[2] / measure_s) * 100.0;
     let rx_busy_pct = (rx_stats.rx_busy_s / measure_s) * 100.0;
-    let cpu_thread_busy_pct = tx0_busy_pct
-        .max(tx1_busy_pct)
-        .max(tx2_busy_pct)
-        .max(tx3_busy_pct)
-        .max(rx_busy_pct);
+    let mut worker_busy_pct = Vec::with_capacity(RELAY_TX_WORKERS + 1);
+    worker_busy_pct.push(rx_busy_pct);
+    worker_busy_pct.push(tx0_busy_pct);
+    let mut cpu_thread_busy_pct = rx_busy_pct.max(tx0_busy_pct);
+    for &b in &tx_other_busy_s {
+        let pct = (b / measure_s) * 100.0;
+        if pct > cpu_thread_busy_pct {
+            cpu_thread_busy_pct = pct;
+        }
+        worker_busy_pct.push(pct);
+    }
     let active_endpoints = seats.iter().filter(|s| s.addr.is_some()).count();
     let tick_stats = StatsMs::from_samples(&tick_samples_ms);
 
@@ -2207,13 +2205,7 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
     );
     report.question1_limiter.io_busy_pct =
         ((relay_decode_s + relay_send_s).max(rx_stats.rx_busy_s) / measure_s) * 100.0;
-    report.question1_limiter.worker_busy_pct = vec![
-        rx_busy_pct,
-        tx0_busy_pct,
-        tx1_busy_pct,
-        tx2_busy_pct,
-        tx3_busy_pct,
-    ];
+    report.question1_limiter.worker_busy_pct = worker_busy_pct;
     report.question1_limiter.cpu_thread_busy_pct = cpu_thread_busy_pct;
     report.question1_limiter.limiter_tag = relay_limiter.to_string();
 
