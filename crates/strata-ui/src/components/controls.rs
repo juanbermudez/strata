@@ -339,6 +339,8 @@ pub fn push_slot_tile(
                 props.variant,
                 ControlVariant::Primary | ControlVariant::Danger
             ) || states.contains(UiStateMask::DISABLED)
+                || behavior.dragging
+                || props.snap_highlighted
             {
                 colors.ink
             } else {

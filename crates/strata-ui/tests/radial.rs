@@ -14,7 +14,7 @@ use strata_ui::components::{
     ButtonProps, ComponentFrame, ComponentPalette, ComponentStyle, DeltaBarProps, DrawerEdge,
     DrawerProps, FloatingPickerProps, HoldButtonProps, HoldIndicatorMode, ModalLayerProps,
     PopoverProps, ScrollAreaProps, SlotTileProps, SubpartNodeProps, TelemetryGaugeProps,
-    VirtualListRow, push_button, push_delta_bar, push_drawer, push_floating_picker,
+    VirtualListRow, blend_rgba, push_button, push_delta_bar, push_drawer, push_floating_picker,
     push_hold_button, push_modal_layer, push_panel, push_popover, push_scroll_area,
     push_segmented_switch, push_slot_tile, push_subpart_node, push_tabs, push_telemetry_gauge,
     push_virtual_list, resolve_slot_tile_group, resolve_subpart_group,
@@ -1029,19 +1029,31 @@ fn component_palette_dark_and_light_meet_wcag_contrast_floors() {
         let ghost_on_panel = wcag_composite_over(p.ghost_fill, panel);
         let selected_row = wcag_composite_over(
             [p.selected_accent[0], p.selected_accent[1], p.selected_accent[2], 0.24],
-            panel,
+            inset,
         );
         let slot_drag_bg = wcag_composite_over(
             [p.selected_accent[0], p.selected_accent[1], p.selected_accent[2], 0.22],
-            panel,
+            blend_rgba(panel, p.pressed_tint),
         );
         let slot_snap_bg = wcag_composite_over(
             [p.success_accent[0], p.success_accent[1], p.success_accent[2], 0.20],
             panel,
         );
+        let primary_hover = wcag_composite_over(blend_rgba(p.primary_fill, p.hover_tint), canvas);
+        let primary_snap = wcag_composite_over(
+            [p.success_accent[0], p.success_accent[1], p.success_accent[2], 0.20],
+            p.primary_fill,
+        );
+        let primary_snap_hover = wcag_composite_over(
+            [p.success_accent[0], p.success_accent[1], p.success_accent[2], 0.20],
+            primary_hover,
+        );
 
-        let ink_pairs: [(&str, [f32; 4], [f32; 4]); 24] = [
+        let ink_pairs: [(&str, [f32; 4], [f32; 4]); 27] = [
             ("primary_ink/primary_fill", p.primary_ink, p.primary_fill),
+            ("primary_ink/primary_hover", p.primary_ink, primary_hover),
+            ("primary_ink/primary_snap", p.primary_ink, primary_snap),
+            ("primary_ink/primary_snap_hover", p.primary_ink, primary_snap_hover),
             ("secondary_ink/secondary_fill", p.secondary_ink, p.secondary_fill),
             ("danger_ink/danger_fill", p.danger_ink, p.danger_fill),
             ("telemetry_ink/telemetry_fill", p.telemetry_ink, telemetry),
@@ -1063,8 +1075,8 @@ fn component_palette_dark_and_light_meet_wcag_contrast_floors() {
             ("selected_accent/telemetry_fill", p.selected_accent, telemetry),
             ("ink_muted/telemetry_fill", p.ink_muted, telemetry),
             ("ink_muted/selected_row", p.ink_muted, selected_row),
-            ("ink_muted/slot_drag_bg", p.ink_muted, slot_drag_bg),
-            ("ink_muted/slot_snap_bg", p.ink_muted, slot_snap_bg),
+            ("secondary_ink/slot_drag_bg", p.secondary_ink, slot_drag_bg),
+            ("secondary_ink/slot_snap_bg", p.secondary_ink, slot_snap_bg),
         ];
 
         for (pair_name, fg, bg) in ink_pairs {
@@ -1182,6 +1194,522 @@ fn slot_tile_primary_and_disabled_subtitle_and_badge_ink_match_surface() {
         .expect("disabled slot badge");
     assert_eq!(disabled_subtitle, ComponentPalette::dark().disabled_ink);
     assert_eq!(disabled_badge, ComponentPalette::dark().disabled_ink);
+}
+
+fn assert_draw_list_text_wcag(
+    theme_name: &str,
+    case_name: &str,
+    host_bg: [f32; 4],
+    draw_list: &UiDrawList,
+) {
+    let mut text_count = 0usize;
+    for (idx, cmd) in draw_list.commands.iter().enumerate() {
+        if let UiDrawCmd::TextRun {
+            origin,
+            rgba,
+            text,
+            ..
+        } = cmd
+        {
+            text_count += 1;
+            let mut resolved_bg = [host_bg[0], host_bg[1], host_bg[2], 1.0];
+            for prev in &draw_list.commands[..idx] {
+                if let UiDrawCmd::Quad {
+                    rect, fill_rgba, ..
+                } = prev
+                {
+                    if origin[0] >= rect.x
+                        && origin[0] < rect.right()
+                        && origin[1] >= rect.y
+                        && origin[1] < rect.bottom()
+                    {
+                        resolved_bg = wcag_composite_over(*fill_rgba, resolved_bg);
+                    }
+                }
+            }
+            let ratio = wcag_contrast_ratio(*rgba, resolved_bg);
+            assert!(
+                ratio >= 4.5,
+                "{theme_name} {case_name} text '{text}' contrast {ratio:.3} < 4.5 (fg={rgba:?}, bg={resolved_bg:?})"
+            );
+        }
+    }
+    assert!(
+        text_count > 0,
+        "{theme_name} {case_name} emitted zero TextRun commands"
+    );
+}
+
+#[test]
+fn rendered_components_meet_wcag_contrast_across_reachable_states() {
+    let tokens = UiThemeTokens::default();
+    let viewport = UiRect::new(0.0, 0.0, 1280.0, 720.0);
+    let btn_rect = UiRect::new(24.0, 24.0, 180.0, 40.0);
+    let tile_rect = UiRect::new(24.0, 24.0, 200.0, 56.0);
+    let bar_rect = UiRect::new(24.0, 24.0, 360.0, 36.0);
+    let list_rect = UiRect::new(24.0, 24.0, 320.0, 220.0);
+    let gauge_rect = UiRect::new(24.0, 24.0, 260.0, 68.0);
+    let all_variants = [
+        ("Primary", ControlVariant::Primary),
+        ("Secondary", ControlVariant::Secondary),
+        ("Ghost", ControlVariant::Ghost),
+        ("Danger", ControlVariant::Danger),
+        ("Telemetry", ControlVariant::Telemetry),
+    ];
+    let tab_variants = [
+        ("Secondary", ControlVariant::Secondary),
+        ("Ghost", ControlVariant::Ghost),
+        ("Telemetry", ControlVariant::Telemetry),
+    ];
+
+    let themes = [
+        ("dark", ComponentStyle::dark()),
+        ("light", ComponentStyle::light()),
+    ];
+
+    for (theme_name, style) in themes {
+        let p = style.palette;
+        let canvas = [p.canvas_bg[0], p.canvas_bg[1], p.canvas_bg[2], 1.0];
+        let panel = wcag_composite_over(p.panel_bg, canvas);
+        let inset = wcag_composite_over(p.inset_bg, canvas);
+
+        for (v_name, variant) in all_variants {
+            let hosts: &[(&str, [f32; 4])] = if variant == ControlVariant::Ghost {
+                &[("panel", panel), ("canvas", canvas)]
+            } else {
+                &[("panel", panel)]
+            };
+
+            for &(host_name, host_bg) in hosts {
+                let mut btn_rest = ButtonBehavior::new(UiNodeId(100), 0);
+                let mut btn_hover = ButtonBehavior::new(UiNodeId(101), 0);
+                let _ = btn_hover.handle_event(
+                    UiEvent::PointerMove {
+                        x: btn_rect.x + 12.0,
+                        y: btn_rect.y + 12.0,
+                    },
+                    btn_rect,
+                    None,
+                );
+                let mut btn_press = btn_hover;
+                let _ = btn_press.handle_event(
+                    UiEvent::PointerDown {
+                        x: btn_rect.x + 12.0,
+                        y: btn_rect.y + 12.0,
+                        button: 0,
+                    },
+                    btn_rect,
+                    None,
+                );
+                for (st_name, behavior) in [
+                    ("rest", &mut btn_rest),
+                    ("hover", &mut btn_hover),
+                    ("press", &mut btn_press),
+                ] {
+                    let mut out = UiDrawList::default();
+                    push_button(
+                        btn_rect,
+                        behavior,
+                        &ButtonProps::new("Deploy", variant),
+                        &tokens,
+                        &style,
+                        &mut out,
+                    );
+                    assert_draw_list_text_wcag(
+                        theme_name,
+                        &format!("button/{v_name}/{st_name}/{host_name}"),
+                        host_bg,
+                        &out,
+                    );
+                }
+
+                let hold_rest = HoldButtonBehavior::new(UiNodeId(110), 0, DEFAULT_HOLD_DURATION_MS);
+                let mut hold_hover = hold_rest;
+                let _ = hold_hover.handle_event(
+                    UiEvent::PointerMove {
+                        x: btn_rect.x + 12.0,
+                        y: btn_rect.y + 12.0,
+                    },
+                    btn_rect,
+                    None,
+                );
+                let mut hold_press = hold_hover;
+                let _ = hold_press.handle_event(
+                    UiEvent::PointerDown {
+                        x: btn_rect.x + 12.0,
+                        y: btn_rect.y + 12.0,
+                        button: 0,
+                    },
+                    btn_rect,
+                    None,
+                );
+                let _ = hold_press.handle_event(UiEvent::Tick { dt_ms: 225 }, btn_rect, None);
+                for (st_name, behavior) in [
+                    ("rest", &hold_rest),
+                    ("hover", &hold_hover),
+                    ("press", &hold_press),
+                ] {
+                    let mut out = UiDrawList::default();
+                    push_hold_button(
+                        btn_rect,
+                        behavior,
+                        &HoldButtonProps::new("Hold Reset", variant),
+                        &tokens,
+                        &style,
+                        &mut out,
+                    );
+                    assert_draw_list_text_wcag(
+                        theme_name,
+                        &format!("hold_button/{v_name}/{st_name}/{host_name}"),
+                        host_bg,
+                        &out,
+                    );
+                }
+
+                let tile_rest = SlotTileBehavior::new(UiNodeId(120), 0);
+                let mut tile_hover = tile_rest;
+                let _ = tile_hover.handle_event(
+                    UiEvent::PointerMove {
+                        x: tile_rect.x + 12.0,
+                        y: tile_rect.y + 12.0,
+                    },
+                    tile_rect,
+                    None,
+                );
+                let mut tile_press = tile_hover;
+                let _ = tile_press.handle_event(
+                    UiEvent::PointerDown {
+                        x: tile_rect.x + 12.0,
+                        y: tile_rect.y + 12.0,
+                        button: 0,
+                    },
+                    tile_rect,
+                    None,
+                );
+                let mut tile_drag_out = tile_press;
+                let _ = tile_drag_out.handle_event(
+                    UiEvent::PointerMove {
+                        x: tile_rect.right() + 40.0,
+                        y: tile_rect.bottom() + 40.0,
+                    },
+                    tile_rect,
+                    None,
+                );
+                let mut tile_drag_back = tile_drag_out;
+                let _ = tile_drag_back.handle_event(
+                    UiEvent::PointerMove {
+                        x: tile_rect.x + 12.0,
+                        y: tile_rect.y + 12.0,
+                    },
+                    tile_rect,
+                    None,
+                );
+                let mut tile_selected = tile_press;
+                let _ = tile_selected.handle_event(
+                    UiEvent::PointerUp {
+                        x: tile_rect.x + 12.0,
+                        y: tile_rect.y + 12.0,
+                        button: 0,
+                    },
+                    tile_rect,
+                    None,
+                );
+
+                let slot_cases = [
+                    ("rest", tile_rest, false),
+                    ("hover", tile_hover, false),
+                    ("press", tile_press, false),
+                    ("drag_out", tile_drag_out, false),
+                    ("drag_back", tile_drag_back, false),
+                    ("snap_target", tile_rest, true),
+                    ("snap_target_hover", tile_hover, true),
+                    ("selected", tile_selected, false),
+                ];
+
+                for (st_name, behavior, snap_highlighted) in slot_cases {
+                    let mut props = SlotTileProps::new("Mount Alpha");
+                    props.subtitle = Some("14.2 kg");
+                    props.badge = Some("+8");
+                    props.variant = variant;
+                    props.snap_highlighted = snap_highlighted;
+                    let mut out = UiDrawList::default();
+                    push_slot_tile(tile_rect, &behavior, &props, &tokens, &style, &mut out);
+                    assert_draw_list_text_wcag(
+                        theme_name,
+                        &format!("slot_tile/{v_name}/{st_name}/{host_name}"),
+                        host_bg,
+                        &out,
+                    );
+                }
+            }
+
+            let mut seg = SegmentedSwitchBehavior::new(UiNodeId(130), 0, 3);
+            let seg_labels = ["SIMPLE", "STANDARD", "PRO"];
+            let mut seg_out_0 = UiDrawList::default();
+            let seg_rects = push_segmented_switch(
+                bar_rect,
+                &seg,
+                &seg_labels,
+                variant,
+                &tokens,
+                &style,
+                &mut seg_out_0,
+            );
+            assert_draw_list_text_wcag(
+                theme_name,
+                &format!("segmented_switch/{v_name}/rest"),
+                panel,
+                &seg_out_0,
+            );
+            let _ = seg.handle_event(
+                UiEvent::PointerMove {
+                    x: seg_rects[1].center()[0],
+                    y: seg_rects[1].center()[1],
+                },
+                &seg_rects,
+                None,
+            );
+            seg.tabs.select(2);
+            let mut seg_out_1 = UiDrawList::default();
+            let _ = push_segmented_switch(
+                bar_rect,
+                &seg,
+                &seg_labels,
+                variant,
+                &tokens,
+                &style,
+                &mut seg_out_1,
+            );
+            assert_draw_list_text_wcag(
+                theme_name,
+                &format!("segmented_switch/{v_name}/hover_selected"),
+                panel,
+                &seg_out_1,
+            );
+        }
+
+        for (v_name, variant) in tab_variants {
+            let hosts: &[(&str, [f32; 4])] = if variant == ControlVariant::Ghost {
+                &[("panel", panel), ("canvas", canvas)]
+            } else {
+                &[("panel", panel)]
+            };
+            for &(host_name, host_bg) in hosts {
+                let mut tabs = TabsBehavior::new(UiNodeId(140), 0, 3, true);
+                let tab_labels = ["Overview", "Assembly", "Diagnostics"];
+                let mut out_0 = UiDrawList::default();
+                let tab_rects = push_tabs(
+                    bar_rect,
+                    &tabs,
+                    &tab_labels,
+                    variant,
+                    &tokens,
+                    &style,
+                    &mut out_0,
+                );
+                assert_draw_list_text_wcag(
+                    theme_name,
+                    &format!("tabs/{v_name}/rest/{host_name}"),
+                    host_bg,
+                    &out_0,
+                );
+                let _ = tabs.handle_event(
+                    UiEvent::PointerMove {
+                        x: tab_rects[1].center()[0],
+                        y: tab_rects[1].center()[1],
+                    },
+                    &tab_rects,
+                    None,
+                );
+                tabs.select(2);
+                let mut out_1 = UiDrawList::default();
+                let _ = push_tabs(
+                    bar_rect,
+                    &tabs,
+                    &tab_labels,
+                    variant,
+                    &tokens,
+                    &style,
+                    &mut out_1,
+                );
+                assert_draw_list_text_wcag(
+                    theme_name,
+                    &format!("tabs/{v_name}/hover_selected/{host_name}"),
+                    host_bg,
+                    &out_1,
+                );
+            }
+        }
+
+        for (sel_idx, case_label) in [(4usize, "selected_even"), (5usize, "selected_odd")] {
+            let mut vlist = VirtualListBehavior::new(UiNodeId(150), 0, 40, 28.0, list_rect.h, 1);
+            vlist.scroll.set_offset(56.0);
+            vlist.select(sel_idx);
+            let mut vlist_out = UiDrawList::default();
+            let _ = push_virtual_list(
+                list_rect,
+                &vlist,
+                &ScrollAreaProps::default(),
+                &style,
+                |idx| VirtualListRow {
+                    label: if idx % 2 == 0 { "Even Row" } else { "Odd Row" },
+                    detail: Some("12.4 kg"),
+                    disabled: false,
+                },
+                &mut vlist_out,
+            );
+            assert_draw_list_text_wcag(
+                theme_name,
+                &format!("virtual_list/{case_label}/panel"),
+                panel,
+                &vlist_out,
+            );
+            assert_draw_list_text_wcag(
+                theme_name,
+                &format!("virtual_list/{case_label}/canvas"),
+                canvas,
+                &vlist_out,
+            );
+        }
+
+        let mut picker = FloatingPickerBehavior::new(UiNodeId(160), 15, Anchor::BottomLeft);
+        picker.open(Some(UiNodeId(100)));
+        let picker_options = ["Alloy Frame", "Composite Shell", "Ceramic Liner"];
+        let mut picker_props = FloatingPickerProps::new(&picker_options, [220.0, 140.0]);
+        picker_props.title = Some("Select Component");
+        picker_props.selected_index = Some(1);
+        picker_props.highlighted_index = Some(2);
+        let mut picker_out = UiDrawList::default();
+        let _ = push_floating_picker(
+            UiRect::new(80.0, 80.0, 120.0, 32.0),
+            viewport,
+            &picker,
+            &picker_props,
+            &tokens,
+            &style,
+            &mut picker_out,
+        );
+        assert_draw_list_text_wcag(theme_name, "floating_picker", canvas, &picker_out);
+
+        let mut popover = PopoverBehavior::new(UiNodeId(161), 15, Anchor::BottomCenter);
+        popover.open(Some(UiNodeId(100)));
+        let mut pop_props = PopoverProps::new("Mass delta preview", [220.0, 76.0]);
+        pop_props.title = Some("Telemetry Note");
+        let mut pop_out = UiDrawList::default();
+        let _ = push_popover(
+            UiRect::new(200.0, 100.0, 120.0, 32.0),
+            viewport,
+            &popover,
+            &pop_props,
+            &tokens,
+            &style,
+            &mut pop_out,
+        );
+        assert_draw_list_text_wcag(theme_name, "popover", canvas, &pop_out);
+
+        let mut focus = FocusManager::new();
+        let mut modal = ModalLayerBehavior::new(UiNodeId(162), MIN_MODAL_LAYER_ID, true);
+        modal.open(&mut focus);
+        let mut modal_props = ModalLayerProps::new("Confirm Reset");
+        modal_props.subtitle = Some("All staged edits will clear");
+        let mut modal_out = UiDrawList::default();
+        let _ = push_modal_layer(
+            viewport,
+            UiRect::new(400.0, 200.0, 480.0, 320.0),
+            &modal,
+            &modal_props,
+            &tokens,
+            &style,
+            &mut modal_out,
+        );
+        assert_draw_list_text_wcag(theme_name, "modal_layer", canvas, &modal_out);
+
+        let mut drawer = DrawerBehavior::new(UiNodeId(163), MIN_MODAL_LAYER_ID + 1, true);
+        drawer.dialog.open(&mut focus);
+        for (edge_name, edge) in [
+            ("left", DrawerEdge::Left),
+            ("right", DrawerEdge::Right),
+            ("bottom", DrawerEdge::Bottom),
+        ] {
+            let mut drawer_out = UiDrawList::default();
+            let _ = push_drawer(
+                viewport,
+                &drawer,
+                &DrawerProps::new("Command Drawer", edge, 340.0),
+                &tokens,
+                &style,
+                &mut drawer_out,
+            );
+            assert_draw_list_text_wcag(
+                theme_name,
+                &format!("drawer/{edge_name}"),
+                canvas,
+                &drawer_out,
+            );
+        }
+
+        for (st_name, value) in [
+            ("none", None),
+            ("normal", Some(42.0)),
+            ("warning", Some(88.0)),
+            ("over_limit", Some(115.0)),
+        ] {
+            let mut gauge = TelemetryGaugeBehavior::new(0.0, 100.0, 80.0);
+            gauge.value = value;
+            let mut out = UiDrawList::default();
+            push_telemetry_gauge(
+                gauge_rect,
+                &gauge,
+                &TelemetryGaugeProps::new("Core Temp"),
+                &style,
+                &mut out,
+            );
+            assert_draw_list_text_wcag(
+                theme_name,
+                &format!("telemetry_gauge/{st_name}/panel"),
+                panel,
+                &out,
+            );
+            assert_draw_list_text_wcag(
+                theme_name,
+                &format!("telemetry_gauge/{st_name}/inset"),
+                inset,
+                &out,
+            );
+        }
+
+        for (st_name, baseline, staged) in [
+            ("none", None, None),
+            ("neutral", Some(50.0), Some(50.0)),
+            ("improved", Some(50.0), Some(75.0)),
+            ("warning", Some(50.0), Some(30.0)),
+            ("over_limit", Some(50.0), Some(112.0)),
+        ] {
+            let mut delta = DeltaBarBehavior::new(0.0, 100.0, true);
+            delta.baseline = baseline;
+            delta.staged = staged;
+            let mut out = UiDrawList::default();
+            push_delta_bar(
+                gauge_rect,
+                &delta,
+                &DeltaBarProps::new("Power Budget"),
+                &style,
+                &mut out,
+            );
+            assert_draw_list_text_wcag(
+                theme_name,
+                &format!("delta_bar/{st_name}/panel"),
+                panel,
+                &out,
+            );
+            assert_draw_list_text_wcag(
+                theme_name,
+                &format!("delta_bar/{st_name}/inset"),
+                inset,
+                &out,
+            );
+        }
+    }
 }
 
 #[test]
