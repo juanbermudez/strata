@@ -439,40 +439,41 @@ struct PredictorKinematics {
 }
 
 impl PredictorKinematics {
-    fn step_one_tick(&mut self, dt_s: f32) {
-        if abs_f32(self.omega) > 1e-4 {
-            let vx0 = self.sample.vx;
-            let vz0 = self.sample.vz;
-            let speed = sqrt_f32(vx0 * vx0 + vz0 * vz0);
-            let dtheta = self.omega * dt_s;
-            let c = cos_f32(dtheta);
-            let s = sin_f32(dtheta);
-            let rx = vx0 * c - vz0 * s;
-            let rz = vx0 * s + vz0 * c;
-            let scale = if speed > 1e-4 {
-                (speed + self.a_tan * dt_s).max(0.0) / speed
-            } else {
-                1.0
-            };
-            let vx1 = rx * scale;
-            let vz1 = rz * scale;
-            self.sample.x += 0.5 * (vx0 + vx1) * dt_s;
-            self.sample.z += 0.5 * (vz0 + vz1) * dt_s;
-            self.sample.vx = vx1;
-            self.sample.vz = vz1;
-        } else {
-            let half_dt2 = 0.5 * dt_s * dt_s;
-            self.sample.x += self.sample.vx * dt_s + self.ax * half_dt2;
-            self.sample.z += self.sample.vz * dt_s + self.az * half_dt2;
-            self.sample.vx += self.ax * dt_s;
-            self.sample.vz += self.az * dt_s;
-        }
-    }
-
     fn step_n_ticks(&self, steps: u32, dt_s: f32) -> Self {
         let mut out = *self;
-        for _ in 0..steps {
-            out.step_one_tick(dt_s);
+        if steps == 0 {
+            return out;
+        }
+        if abs_f32(out.omega) > 1e-4 {
+            let dtheta = out.omega * dt_s;
+            let c = cos_f32(dtheta);
+            let s = sin_f32(dtheta);
+            for _ in 0..steps {
+                let vx0 = out.sample.vx;
+                let vz0 = out.sample.vz;
+                let speed = sqrt_f32(vx0 * vx0 + vz0 * vz0);
+                let rx = vx0 * c - vz0 * s;
+                let rz = vx0 * s + vz0 * c;
+                let scale = if speed > 1e-4 {
+                    (speed + out.a_tan * dt_s).max(0.0) / speed
+                } else {
+                    1.0
+                };
+                let vx1 = rx * scale;
+                let vz1 = rz * scale;
+                out.sample.x += 0.5 * (vx0 + vx1) * dt_s;
+                out.sample.z += 0.5 * (vz0 + vz1) * dt_s;
+                out.sample.vx = vx1;
+                out.sample.vz = vz1;
+            }
+        } else {
+            let half_dt2 = 0.5 * dt_s * dt_s;
+            for _ in 0..steps {
+                out.sample.x += out.sample.vx * dt_s + out.ax * half_dt2;
+                out.sample.z += out.sample.vz * dt_s + out.az * half_dt2;
+                out.sample.vx += out.ax * dt_s;
+                out.sample.vz += out.az * dt_s;
+            }
         }
         out
     }
