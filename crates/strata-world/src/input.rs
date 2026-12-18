@@ -11,11 +11,20 @@ use crate::{
     EntityId,
 };
 
+/// Per-entity locomotion and action intent admitted into a world tick.
+///
+/// `move_xz`, `aim_yaw_pitch`, and `buttons` remain latched across ticks until
+/// replaced. `jump` is a one-tick edge cleared on every Admit step unless
+/// re-asserted in `TickInputs`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BodyIntent {
+    /// Desired planar velocity `[vx, vz]` in `m/s`; remains latched until replaced.
     pub move_xz: [f32; 2],
+    /// Aim orientation `[yaw, pitch]` in radians; remains latched until replaced.
     pub aim_yaw_pitch: [f32; 2],
+    /// One-tick jump edge; cleared on each Admit step unless re-asserted.
     pub jump: bool,
+    /// Action button bitmask; remains latched until replaced.
     pub buttons: u16,
 }
 

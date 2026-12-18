@@ -123,7 +123,31 @@ pub struct EdgeSeatObserver {
     pub observer_pos: [f32; 3],
     pub relevance_bit: u32,
     pub tx_key: [u8; 32],
-    pub pn: u64,
+    next_pn: u64,
+}
+
+impl EdgeSeatObserver {
+    pub fn new(
+        seat_id: u16,
+        conn_id: u32,
+        observer_pos: [f32; 3],
+        relevance_bit: u32,
+        tx_key: [u8; 32],
+        next_pn: u64,
+    ) -> Self {
+        Self {
+            seat_id,
+            conn_id,
+            observer_pos,
+            relevance_bit,
+            tx_key,
+            next_pn,
+        }
+    }
+
+    pub const fn next_pn(&self) -> u64 {
+        self.next_pn
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,7 +250,7 @@ impl EdgeSimulcastSplitter {
 
     pub fn fanout_for_seat(
         &self,
-        seat: &EdgeSeatObserver,
+        seat: &mut EdgeSeatObserver,
         out: &mut Vec<u8>,
     ) -> Result<EdgeFanoutDatagram, EdgeError> {
         let mut all_ids = BTreeSet::new();
@@ -289,7 +313,7 @@ impl EdgeSimulcastSplitter {
         seal_v2_datagram(
             V2PacketKind::Layer,
             seat.conn_id,
-            seat.pn,
+            seat.next_pn,
             NonceDirection::ServerToClient,
             &seat.tx_key,
             &plaintext,
@@ -300,6 +324,8 @@ impl EdgeSimulcastSplitter {
         if out.len() > MAX_DATAGRAM_LEN {
             return Err(EdgeError::BadFormat);
         }
+
+        seat.next_pn = seat.next_pn.saturating_add(1);
 
         Ok(EdgeFanoutDatagram {
             seat_id: seat.seat_id,
@@ -312,7 +338,7 @@ impl EdgeSimulcastSplitter {
 
     pub fn fanout_all(
         &self,
-        seats: &[EdgeSeatObserver],
+        seats: &mut [EdgeSeatObserver],
     ) -> Result<Vec<EdgeFanoutDatagram>, EdgeError> {
         let limit = if self.max_seats > 0 {
             seats.len().min(self.max_seats)
@@ -321,7 +347,7 @@ impl EdgeSimulcastSplitter {
         };
         let mut out = Vec::with_capacity(limit);
         let mut scratch = Vec::with_capacity(MAX_DATAGRAM_LEN);
-        for seat in &seats[..limit] {
+        for seat in &mut seats[..limit] {
             out.push(self.fanout_for_seat(seat, &mut scratch)?);
         }
         Ok(out)

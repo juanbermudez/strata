@@ -16,11 +16,18 @@ use crate::{
     EntityId,
 };
 
+/// Outcome of one jump, in signed integer millimeters. A negative value
+/// means the jump failed by that amount (`INV-18`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct JumpTrace {
     pub actor: EntityId,
+    /// Elevated solid box the jump was aimed at, chosen at launch.
     pub target_obstacle: Option<EntityId>,
+    /// Best planar foot position relative to the target's top footprint:
+    /// positive inside it, negative outside by that distance.
     pub horizontal_gap_mm: i32,
+    /// Apex foot height minus target top height. `-140` means the apex fell
+    /// 140 mm short of the top.
     pub vertical_gap_mm: i32,
     pub cleared: bool,
     pub launch_tick: u64,
@@ -32,6 +39,7 @@ const GROUND_PROBE_M: f32 = 10.0;
 const FALL_LIMIT_M: f32 = 4.0;
 const MAX_JUMP_TICKS: u64 = 600;
 const OUT_OF_BOUNDS_Y: f32 = -100.0;
+/// Contacts with `normal.y` at or above this are walkable support.
 pub const WALKABLE_NORMAL_Y: f32 = 0.7;
 const SKIN_M: f32 = 0.0001;
 const SLIDE_ITERATIONS: usize = 3;
@@ -697,5 +705,66 @@ mod tests {
         let p2 = world.get::<Transform3D>(w2).expect("p2").pos;
         let sep = ((p2.x - p1.x) * (p2.x - p1.x) + (p2.z - p1.z) * (p2.z - p1.z)).sqrt();
         assert!(sep >= 0.59, "walkers must separate symmetrically: sep={sep}");
+    }
+
+    #[test]
+    fn body_intent_jump_is_one_tick_edge_and_does_not_repeat() {
+        let mut entities = Map::new();
+        entities.insert(
+            "ground".into(),
+            json!({ "components": {
+                "transform": { "pos": [0.0, -0.5, 0.0] },
+                "collider": { "shape": "box", "half_extents": [50.0, 0.5, 50.0] }
+            }}),
+        );
+        entities.insert(
+            "jumper".into(),
+            json!({ "components": {
+                "transform": { "pos": [0.0, 0.9001, 0.0] },
+                "collider": { "shape": "capsule", "radius": 0.3, "half_height": 0.9 },
+                "character": {}
+            }}),
+        );
+
+        let doc: SceneDoc = serde_json::from_value(
+            json!({ "version": 1, "name": "jump_edge", "entities": entities }),
+        )
+        .expect("doc");
+        let mut world = World::from_scene(&doc).expect("world");
+        let jumper = world.entity_by_key("jumper").expect("jumper");
+
+        let empty = TickInputs::new();
+        for _ in 0..3 {
+            world.step(&empty).expect("settle");
+        }
+
+        let mut jump_traces = alloc::vec::Vec::new();
+        let launch_inputs = TickInputs::new().with_body_intent(
+            jumper,
+            BodyIntent {
+                move_xz: [0.0, 0.0],
+                aim_yaw_pitch: [0.0, 0.0],
+                jump: true,
+                buttons: 0,
+            },
+        );
+        let first_report = world.step(&launch_inputs).expect("launch");
+        jump_traces.extend(first_report.jumps);
+
+        for _ in 0..240 {
+            let report = world.step(&empty).expect("coast");
+            jump_traces.extend(report.jumps);
+        }
+
+        assert_eq!(
+            jump_traces.len(),
+            1,
+            "one-tick jump intent must produce exactly one jump, got {}",
+            jump_traces.len()
+        );
+        assert!(
+            !world.get_body_intent(jumper).expect("intent").jump,
+            "jump edge must remain cleared after Admit"
+        );
     }
 }

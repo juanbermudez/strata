@@ -8,7 +8,6 @@ use strata_core::Vec3;
 use strata_net::codec4::{BodyStateSample, Codec4Session, Codec4TickInput};
 use strata_net::wire::MAX_DATAGRAM_LEN;
 use strata_net::wire_v2::{seal_v2_datagram, NonceDirection, V2PacketKind};
-use strata_world::world::DT;
 use strata_world::{
     CharacterComponent, CharacterRuntime, Transform3D, Velocity3D, WorldSnapshot,
 };
@@ -67,12 +66,13 @@ struct WorkerJob {
     snapshot: Arc<WorldSnapshot>,
     tick: u32,
     dt_s: f32,
-    reply_tx: mpsc::Sender<Vec<EncodedRecipientDatagram>>,
+    reply_tx: mpsc::Sender<(usize, Vec<EncodedRecipientDatagram>)>,
 }
 
 pub struct EncoderPool {
     workers: usize,
     snapshot_clones: Arc<AtomicU64>,
+    snapshot_handoffs: Arc<AtomicU64>,
     buckets: Vec<Arc<Mutex<Vec<EncoderRecipient>>>>,
     job_txs: Vec<Option<mpsc::Sender<WorkerJob>>>,
     handles: Vec<thread::JoinHandle<()>>,
@@ -274,8 +274,9 @@ impl EncoderPool {
             let worker_bucket = Arc::clone(bucket);
             let handle = thread::spawn(move || {
                 while let Ok(job) = rx.recv() {
+                    let seen_ptr = Arc::as_ptr(&job.snapshot) as usize;
                     let out = encode_bucket(&worker_bucket, &job.snapshot, job.tick, job.dt_s);
-                    let _ = job.reply_tx.send(out);
+                    let _ = job.reply_tx.send((seen_ptr, out));
                 }
             });
             job_txs.push(Some(tx));
@@ -285,6 +286,7 @@ impl EncoderPool {
         Self {
             workers,
             snapshot_clones: Arc::new(AtomicU64::new(0)),
+            snapshot_handoffs: Arc::new(AtomicU64::new(0)),
             buckets,
             job_txs,
             handles,
@@ -298,6 +300,10 @@ impl EncoderPool {
 
     pub fn snapshot_clone_count(&self) -> u64 {
         self.snapshot_clones.load(Ordering::Relaxed)
+    }
+
+    pub fn snapshot_handoffs_last_tick(&self) -> u64 {
+        self.snapshot_handoffs.load(Ordering::Relaxed)
     }
 
     pub fn register_recipient(&self, recipient: EncoderRecipient) {
@@ -347,12 +353,14 @@ impl EncoderPool {
         tick: u32,
         dt_s: f32,
     ) -> Vec<EncodedRecipientDatagram> {
+        self.snapshot_handoffs.store(0, Ordering::Relaxed);
         if self.workers == 0 {
             let mut out = encode_bucket(&self.buckets[0], &snapshot, tick, dt_s);
             out.sort_by_key(|d| d.conn_id);
             return out;
         }
 
+        let expected_ptr = Arc::as_ptr(&snapshot) as usize;
         let (reply_tx, reply_rx) = mpsc::channel();
         let mut dispatched = 0usize;
         for tx in self.job_txs.iter().flatten() {
@@ -370,17 +378,16 @@ impl EncoderPool {
 
         let mut all = Vec::new();
         for _ in 0..dispatched {
-            if let Ok(batch) = reply_rx.recv() {
+            if let Ok((seen_ptr, batch)) = reply_rx.recv() {
+                self.snapshot_handoffs.fetch_add(1, Ordering::Relaxed);
+                if seen_ptr != expected_ptr {
+                    self.snapshot_clones.fetch_add(1, Ordering::Relaxed);
+                }
                 all.extend(batch);
             }
         }
         all.sort_by_key(|d| d.conn_id);
         all
-    }
-
-    pub fn publish_tick(&self, snapshot: Arc<WorldSnapshot>) {
-        let tick = snapshot.tick() as u32;
-        let _ = self.encode_tick(snapshot, tick, DT);
     }
 }
 

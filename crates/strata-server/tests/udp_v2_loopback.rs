@@ -15,7 +15,7 @@ use strata_server::edge::{
     SealedInputBatch,
 };
 use strata_server::encoder_pool::{EncoderPool, EncoderRecipient};
-use strata_server::udp_v2::{UdpV2Config, UdpV2Transport};
+use strata_server::udp_v2::{UdpV2Config, UdpV2Transport, MAX_PEER_PENDING_REPAIRS};
 use strata_world::scene::{
     CharacterDoc, ColliderDoc, ComponentSet, EntityRecord, ShapeKind, TransformDoc,
 };
@@ -46,6 +46,7 @@ fn wait_poll_for(
         total.migrations += stats.migrations;
         total.repair_requests += stats.repair_requests;
         total.repairs_queued += stats.repairs_queued;
+        total.repair_queue_drops += stats.repair_queue_drops;
         total.keyframes_needed += stats.keyframes_needed;
         total.budget_hit |= stats.budget_hit;
         if total.received >= min_received {
@@ -390,56 +391,57 @@ fn encoder_pool_inline_vs_two_workers_zero_snapshot_clones_and_mtu_bound() {
     let psk = [0x33u8; 32];
     let salt = [0x77u8; 16];
 
-    let pool_inline = EncoderPool::new(0);
-    let pool_workers = EncoderPool::new(2);
-    assert_eq!(pool_inline.worker_count(), 0);
-    assert_eq!(pool_workers.worker_count(), 2);
+    for workers in [2usize, 3usize] {
+        let pool_inline = EncoderPool::new(0);
+        let pool_workers = EncoderPool::new(workers);
+        assert_eq!(pool_inline.worker_count(), 0);
+        assert_eq!(pool_workers.worker_count(), workers);
 
-    let mut recipient_keys = Vec::new();
-    for i in 0..8u32 {
-        let conn_id = 1000 + i;
-        let keys = SessionKeys::from_psk(&psk, &salt, conn_id);
-        let obs = [(i as f32) * 15.0, 1.0, -(i as f32) * 10.0];
-        pool_inline.register_recipient(EncoderRecipient::new(conn_id, obs, keys.s2c));
-        pool_workers.register_recipient(EncoderRecipient::new(conn_id, obs, keys.s2c));
-        recipient_keys.push((conn_id, keys.s2c));
-    }
+        let mut recipient_keys = Vec::new();
+        for i in 0..8u32 {
+            let conn_id = 1000 + i;
+            let keys = SessionKeys::from_psk(&psk, &salt, conn_id);
+            let obs = [(i as f32) * 15.0, 1.0, -(i as f32) * 10.0];
+            pool_inline.register_recipient(EncoderRecipient::new(conn_id, obs, keys.s2c));
+            pool_workers.register_recipient(EncoderRecipient::new(conn_id, obs, keys.s2c));
+            recipient_keys.push((conn_id, keys.s2c));
+        }
 
-    let mut inline_dgrams = Vec::new();
-    let mut worker_dgrams = Vec::new();
-    for tick in 1u32..=6 {
-        let a = pool_inline.encode_tick(Arc::clone(&snap), tick, DT);
-        let b = pool_workers.encode_tick(Arc::clone(&snap), tick, DT);
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 8);
-        inline_dgrams.push(a);
-        worker_dgrams.push(b);
-    }
+        let mut worker_dgrams = Vec::new();
+        for tick in 1u32..=6 {
+            let a = pool_inline.encode_tick(Arc::clone(&snap), tick, DT);
+            let b = pool_workers.encode_tick(Arc::clone(&snap), tick, DT);
+            assert_eq!(a, b);
+            assert_eq!(a.len(), 8);
+            assert_eq!(pool_inline.snapshot_handoffs_last_tick(), 0);
+            assert_eq!(pool_workers.snapshot_handoffs_last_tick(), workers as u64);
+            assert_eq!(pool_inline.snapshot_clone_count(), 0);
+            assert_eq!(pool_workers.snapshot_clone_count(), 0);
+            worker_dgrams.push(b);
+        }
 
-    pool_workers.publish_tick(Arc::clone(&snap));
-    assert_eq!(pool_inline.snapshot_clone_count(), 0);
-    assert_eq!(pool_workers.snapshot_clone_count(), 0);
-    assert_eq!(Arc::strong_count(&snap), 1);
+        assert_eq!(Arc::strong_count(&snap), 1);
 
-    for (slot, &(conn_id, key)) in recipient_keys.iter().enumerate() {
-        let mut rx_window = PacketNumberWindow::new();
-        let mut decoder = Codec4Session::default();
-        let mut plain = Vec::new();
-        for tick_batch in &worker_dgrams {
-            let item = &tick_batch[slot];
-            assert_eq!(item.conn_id, conn_id);
-            assert!(item.datagram.len() <= MAX_DATAGRAM_LEN);
-            let hdr = open_v2_datagram(
-                &item.datagram,
-                NonceDirection::ServerToClient,
-                &key,
-                &mut rx_window,
-                &mut plain,
-            )
-            .expect("open encoded");
-            assert_eq!(hdr.kind, V2PacketKind::Bundle);
-            let frame = decoder.decode_tick(DT, &plain).expect("decode codec4");
-            assert_eq!(frame.tick, item.tick);
+        for (slot, &(conn_id, key)) in recipient_keys.iter().enumerate() {
+            let mut rx_window = PacketNumberWindow::new();
+            let mut decoder = Codec4Session::default();
+            let mut plain = Vec::new();
+            for tick_batch in &worker_dgrams {
+                let item = &tick_batch[slot];
+                assert_eq!(item.conn_id, conn_id);
+                assert!(item.datagram.len() <= MAX_DATAGRAM_LEN);
+                let hdr = open_v2_datagram(
+                    &item.datagram,
+                    NonceDirection::ServerToClient,
+                    &key,
+                    &mut rx_window,
+                    &mut plain,
+                )
+                .expect("open encoded");
+                assert_eq!(hdr.kind, V2PacketKind::Bundle);
+                let frame = decoder.decode_tick(DT, &plain).expect("decode codec4");
+                assert_eq!(frame.tick, item.tick);
+            }
         }
     }
 }
@@ -580,27 +582,15 @@ fn edge_sealed_input_batch_rejects_100_of_100_forged_and_simulcast_splitter_fano
 
     let key0 = [0x11u8; 32];
     let key1 = [0x22u8; 32];
-    let seats = vec![
-        EdgeSeatObserver {
-            seat_id: 0,
-            conn_id: 500,
-            observer_pos: [0.0, 1.0, 0.0],
-            relevance_bit: 0b01,
-            tx_key: key0,
-            pn: 1,
-        },
-        EdgeSeatObserver {
-            seat_id: 1,
-            conn_id: 501,
-            observer_pos: [150.0, 1.0, 0.0],
-            relevance_bit: 0b10,
-            tx_key: key1,
-            pn: 1,
-        },
+    let mut seats = vec![
+        EdgeSeatObserver::new(0, 500, [0.0, 1.0, 0.0], 0b01, key0, 1),
+        EdgeSeatObserver::new(1, 501, [150.0, 1.0, 0.0], 0b10, key1, 1),
     ];
 
-    let fanout = splitter.fanout_all(&seats).expect("fanout");
+    let fanout = splitter.fanout_all(&mut seats).expect("fanout");
     assert_eq!(fanout.len(), 2);
+    assert_eq!(seats[0].next_pn(), 2);
+    assert_eq!(seats[1].next_pn(), 2);
 
     let mut win0 = PacketNumberWindow::new();
     let mut plain0 = Vec::new();
@@ -643,4 +633,242 @@ fn edge_sealed_input_batch_rejects_100_of_100_forged_and_simulcast_splitter_fano
         recs1.iter().find(|r| r.body_id == 2).expect("b2").layer,
         SimulcastLayerKind::L2
     );
+}
+
+#[test]
+fn edge_simulcast_splitter_advances_nonce_across_consecutive_ticks() {
+    let mut splitter = EdgeSimulcastSplitter::new(16);
+    let body = BodyStateSample {
+        x: 15.0,
+        y: 1.0,
+        z: 0.0,
+        vx: 1.0,
+        vz: 0.0,
+        yaw: 0.1,
+        pitch: 0.0,
+        grounded: true,
+    };
+
+    let key0 = [0x31u8; 32];
+    let key1 = [0x42u8; 32];
+    let mut seats = vec![
+        EdgeSeatObserver::new(0, 600, [0.0, 1.0, 0.0], 0b01, key0, 1),
+        EdgeSeatObserver::new(1, 601, [50.0, 1.0, 0.0], 0b10, key1, 10),
+    ];
+
+    splitter.ingest_layer_records(
+        55,
+        &[
+            SimulcastLayerRecord::from_body(SimulcastLayerKind::L2, 1, &body, 0x11, 0),
+            SimulcastLayerRecord::from_body(SimulcastLayerKind::L0, 1, &body, 0x11, 0b11),
+        ],
+    );
+    let fanout_55 = splitter.fanout_all(&mut seats).expect("fanout 55");
+    assert_eq!(seats[0].next_pn(), 2);
+    assert_eq!(seats[1].next_pn(), 11);
+
+    let moved_body = BodyStateSample { x: 16.0, ..body };
+    splitter.ingest_layer_records(
+        56,
+        &[
+            SimulcastLayerRecord::from_body(SimulcastLayerKind::L2, 1, &moved_body, 0x12, 0),
+            SimulcastLayerRecord::from_body(SimulcastLayerKind::L0, 1, &moved_body, 0x12, 0b11),
+        ],
+    );
+    let fanout_56 = splitter.fanout_all(&mut seats).expect("fanout 56");
+    assert_eq!(seats[0].next_pn(), 3);
+    assert_eq!(seats[1].next_pn(), 12);
+
+    for (idx, key) in [key0, key1].iter().enumerate() {
+        let mut window = PacketNumberWindow::new();
+        let mut plain1 = Vec::new();
+        let mut plain2 = Vec::new();
+        let hdr1 = open_v2_datagram(
+            &fanout_55[idx].datagram,
+            NonceDirection::ServerToClient,
+            key,
+            &mut window,
+            &mut plain1,
+        )
+        .expect("open tick 55");
+        let hdr2 = open_v2_datagram(
+            &fanout_56[idx].datagram,
+            NonceDirection::ServerToClient,
+            key,
+            &mut window,
+            &mut plain2,
+        )
+        .expect("open tick 56");
+        assert!(hdr1.pn < hdr2.pn);
+        let (tick1, _) = decode_edge_fanout_payload(&plain1).expect("decode 55");
+        let (tick2, _) = decode_edge_fanout_payload(&plain2).expect("decode 56");
+        assert_eq!(tick1, 55);
+        assert_eq!(tick2, 56);
+    }
+}
+
+#[test]
+fn udp_v2_repair_req_deduplicates_and_caps_peer_pending_queue() {
+    let (mut server, _) = UdpV2Transport::bind(UdpV2Config::default()).expect("bind server");
+    let server_addr = server.local_addr().expect("server addr");
+
+    let psk = [0x91u8; 32];
+    let salt = [0x24u8; 16];
+    let conn_id = 0x55AA_0001u32;
+    let keys = SessionKeys::from_psk(&psk, &salt, conn_id);
+
+    let client = bind_loopback_client();
+    let client_addr = client.local_addr().expect("client addr");
+    server.register_peer(conn_id, client_addr, keys.clone());
+
+    let parts = vec![
+        vec![0x11u8; 48],
+        vec![0x22u8; 48],
+        vec![0x33u8; 48],
+        vec![0x44u8; 48],
+    ];
+    server.record_publication(10, parts.clone());
+
+    let dup_req = RepairReqPayload {
+        entries: vec![
+            RepairReqEntry {
+                tick: 10,
+                held_parts_mask: 0b0101,
+            };
+            97
+        ],
+    };
+    let mut req_plain = Vec::new();
+    let mut dgram = Vec::new();
+    dup_req.encode(&mut req_plain).expect("encode dup req");
+    seal_v2_datagram(
+        V2PacketKind::RepairReq,
+        conn_id,
+        1,
+        NonceDirection::ClientToServer,
+        &keys.c2s,
+        &req_plain,
+        &mut dgram,
+    )
+    .expect("seal dup req");
+    client.send_to(&dgram, server_addr).expect("send dup req");
+
+    let mut received = Vec::new();
+    let dup_stats = wait_poll_for(&mut server, &mut received, 1);
+    assert_eq!(dup_stats.repair_requests, 1);
+    assert_eq!(dup_stats.repairs_queued, 2);
+    assert_eq!(dup_stats.repair_queue_drops, 0);
+    let peer = server.peer(conn_id).expect("peer");
+    assert!(peer.pending_repairs.len() <= 2);
+    assert_eq!(peer.pending_repairs.len(), 2);
+
+    let _ = server.flush_repairs();
+
+    for tick in 20u32..60u32 {
+        server.record_publication(tick, parts.clone());
+    }
+
+    let mut next_client_pn = 2u64;
+    let mut total_drops = 0u64;
+    for chunk_start in [20u32, 36u32, 52u32] {
+        let entries: Vec<RepairReqEntry> = (chunk_start..chunk_start + 16)
+            .filter(|&t| t < 60)
+            .map(|tick| RepairReqEntry {
+                tick,
+                held_parts_mask: 0,
+            })
+            .collect();
+        let req = RepairReqPayload { entries };
+        req.encode(&mut req_plain).expect("encode cap req");
+        seal_v2_datagram(
+            V2PacketKind::RepairReq,
+            conn_id,
+            next_client_pn,
+            NonceDirection::ClientToServer,
+            &keys.c2s,
+            &req_plain,
+            &mut dgram,
+        )
+        .expect("seal cap req");
+        next_client_pn += 1;
+        client.send_to(&dgram, server_addr).expect("send cap req");
+        let stats = wait_poll_for(&mut server, &mut received, 1);
+        total_drops += stats.repair_queue_drops;
+    }
+
+    let peer = server.peer(conn_id).expect("peer");
+    assert_eq!(peer.pending_repairs.len(), MAX_PEER_PENDING_REPAIRS);
+    assert!(total_drops > 0);
+    assert_eq!(peer.next_tx_pn, 1 + 2 + MAX_PEER_PENDING_REPAIRS as u64);
+}
+
+#[test]
+fn udp_v2_nat_migration_is_monotonic_against_reordered_old_addr() {
+    let (mut server, _) = UdpV2Transport::bind(UdpV2Config::default()).expect("bind server");
+    let server_addr = server.local_addr().expect("server addr");
+
+    let psk = [0x6Bu8; 32];
+    let salt = [0xB6u8; 16];
+    let conn_id = 0x7788_99AAu32;
+    let keys = SessionKeys::from_psk(&psk, &salt, conn_id);
+
+    let client_a = bind_loopback_client();
+    let client_b = bind_loopback_client();
+    let addr_a = client_a.local_addr().expect("addr a");
+    let addr_b = client_b.local_addr().expect("addr b");
+    server.register_peer(conn_id, addr_a, keys.clone());
+
+    let mut dgram = Vec::new();
+    let mut received = Vec::new();
+
+    seal_v2_datagram(
+        V2PacketKind::Input,
+        conn_id,
+        10,
+        NonceDirection::ClientToServer,
+        &keys.c2s,
+        b"pn-10",
+        &mut dgram,
+    )
+    .expect("seal 10");
+    client_a.send_to(&dgram, server_addr).expect("send 10");
+    let s10 = wait_poll_for(&mut server, &mut received, 1);
+    assert_eq!(s10.accepted, 1);
+    assert_eq!(s10.migrations, 0);
+    assert_eq!(server.peer(conn_id).expect("peer").addr, addr_a);
+    assert!(!received.last().expect("r10").migrated);
+
+    seal_v2_datagram(
+        V2PacketKind::Input,
+        conn_id,
+        12,
+        NonceDirection::ClientToServer,
+        &keys.c2s,
+        b"pn-12",
+        &mut dgram,
+    )
+    .expect("seal 12");
+    client_b.send_to(&dgram, server_addr).expect("send 12");
+    let s12 = wait_poll_for(&mut server, &mut received, 1);
+    assert_eq!(s12.accepted, 1);
+    assert_eq!(s12.migrations, 1);
+    assert_eq!(server.peer(conn_id).expect("peer").addr, addr_b);
+    assert!(received.last().expect("r12").migrated);
+
+    seal_v2_datagram(
+        V2PacketKind::Input,
+        conn_id,
+        11,
+        NonceDirection::ClientToServer,
+        &keys.c2s,
+        b"pn-11-stale",
+        &mut dgram,
+    )
+    .expect("seal 11");
+    client_a.send_to(&dgram, server_addr).expect("send 11");
+    let s11 = wait_poll_for(&mut server, &mut received, 1);
+    assert_eq!(s11.accepted, 1);
+    assert_eq!(s11.migrations, 0);
+    assert_eq!(server.peer(conn_id).expect("peer").addr, addr_b);
+    assert!(!received.last().expect("r11").migrated);
 }

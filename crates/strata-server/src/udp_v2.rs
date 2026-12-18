@@ -2,9 +2,25 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "linux",
+    target_os = "android"
+))]
 use core::ffi::c_void;
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "linux",
+    target_os = "android"
+))]
 use std::os::fd::AsRawFd;
 
 use strata_net::codec4::{Codec4DecodedFrame, Codec4Session};
@@ -14,6 +30,9 @@ use strata_net::wire_v2::{
     PacketNumberWindow, PublicationHistory128, RepairDataPayload, RepairOutcome, RepairReqPayload,
     SessionKeys, V2Header, V2PacketKind, WireV2Error, REPAIR_DATA_MAX_BODY_LEN,
 };
+
+pub const MAX_PEER_PENDING_REPAIRS: usize = 128;
+const MAX_REPAIRS_PER_REQUEST: usize = 64;
 
 #[cfg(any(
     target_os = "macos",
@@ -40,14 +59,22 @@ const SO_SNDBUF: i32 = 0x1001;
 ))]
 const SO_RCVBUF: i32 = 0x1002;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const SOL_SOCKET: i32 = 1;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const SO_SNDBUF: i32 = 7;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const SO_RCVBUF: i32 = 8;
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "linux",
+    target_os = "android"
+))]
 extern "C" {
     fn setsockopt(
         socket: i32,
@@ -65,7 +92,15 @@ extern "C" {
     ) -> i32;
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "linux",
+    target_os = "android"
+))]
 fn set_and_read_sockbuf(fd: i32, opt_name: i32, requested: usize) -> usize {
     if requested > 0 {
         let clamped = requested.min(i32::MAX as usize) as i32;
@@ -97,7 +132,15 @@ fn set_and_read_sockbuf(fd: i32, opt_name: i32, requested: usize) -> usize {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "linux",
+    target_os = "android"
+))]
 fn configure_socket_buffers(
     socket: &UdpSocket,
     requested_rcvbuf: usize,
@@ -114,7 +157,15 @@ fn configure_socket_buffers(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "linux",
+    target_os = "android"
+)))]
 fn configure_socket_buffers(
     _socket: &UdpSocket,
     requested_rcvbuf: usize,
@@ -234,6 +285,7 @@ pub struct RecvPollStats {
     pub migrations: u64,
     pub repair_requests: u64,
     pub repairs_queued: u64,
+    pub repair_queue_drops: u64,
     pub keyframes_needed: u64,
     pub budget_hit: bool,
 }
@@ -339,12 +391,13 @@ impl UdpV2Transport {
         tick: u32,
         held_parts_mask: u64,
         outcome: RepairOutcome,
+        queued_for_req: &mut usize,
         stats: &mut RecvPollStats,
-    ) {
+    ) -> bool {
         match outcome {
             RepairOutcome::Parts(parts) => {
                 let Some(total_parts) = history.part_count(tick) else {
-                    return;
+                    return false;
                 };
                 let missing_mask =
                     DownlinkRepairHeader::missing_parts_mask(total_parts, held_parts_mask);
@@ -360,6 +413,12 @@ impl UdpV2Transport {
                     if data.len() > REPAIR_DATA_MAX_BODY_LEN {
                         continue;
                     }
+                    if peer.pending_repairs.len() >= MAX_PEER_PENDING_REPAIRS
+                        || *queued_for_req >= MAX_REPAIRS_PER_REQUEST
+                    {
+                        stats.repair_queue_drops += 1;
+                        return true;
+                    }
                     let repair_msg = RepairDataPayload {
                         tick,
                         part_idx,
@@ -374,14 +433,17 @@ impl UdpV2Transport {
                     {
                         if dgram.len() <= MAX_DATAGRAM_LEN {
                             peer.pending_repairs.push(dgram);
+                            *queued_for_req += 1;
                             stats.repairs_queued += 1;
                         }
                     }
                 }
+                false
             }
             RepairOutcome::ExpiredNeedsKeyframe { oldest_retained } => {
                 peer.needs_keyframe = Some(oldest_retained);
                 stats.keyframes_needed += 1;
+                false
             }
         }
     }
@@ -430,6 +492,8 @@ impl UdpV2Transport {
             };
 
             let rx_key = *peer.keys.key_for(peer.rx_dir);
+            let was_initialized = peer.rx_window.is_initialized();
+            let prev_highest = peer.rx_window.highest;
             let header = match open_v2_datagram(
                 raw,
                 peer.rx_dir,
@@ -462,7 +526,7 @@ impl UdpV2Transport {
             };
 
             stats.accepted += 1;
-            let migrated = peer.addr != from;
+            let migrated = peer.addr != from && (!was_initialized || header.pn > prev_highest);
             if migrated {
                 peer.addr = from;
                 peer.migrations += 1;
@@ -478,12 +542,14 @@ impl UdpV2Transport {
                             self.history.request_from_header(&ack_hdr)
                         {
                             stats.repair_requests += 1;
-                            Self::queue_repair_for_peer(
+                            let mut queued_for_req = 0usize;
+                            let _ = Self::queue_repair_for_peer(
                                 &self.history,
                                 peer,
                                 repair_tick,
                                 ack_hdr.parts_mask,
                                 outcome,
+                                &mut queued_for_req,
                                 &mut stats,
                             );
                         }
@@ -492,18 +558,29 @@ impl UdpV2Transport {
                 V2PacketKind::RepairReq => {
                     if let Ok(req) = RepairReqPayload::decode(&plaintext) {
                         stats.repair_requests += 1;
+                        let mut merged: BTreeMap<u32, u64> = BTreeMap::new();
                         for entry in req.entries {
+                            merged
+                                .entry(entry.tick)
+                                .and_modify(|mask| *mask |= entry.held_parts_mask)
+                                .or_insert(entry.held_parts_mask);
+                        }
+                        let mut queued_for_req = 0usize;
+                        for (tick, held_parts_mask) in merged {
                             let outcome = self
                                 .history
-                                .request_from_received(entry.tick, entry.held_parts_mask);
-                            Self::queue_repair_for_peer(
+                                .request_from_received(tick, held_parts_mask);
+                            if Self::queue_repair_for_peer(
                                 &self.history,
                                 peer,
-                                entry.tick,
-                                entry.held_parts_mask,
+                                tick,
+                                held_parts_mask,
                                 outcome,
+                                &mut queued_for_req,
                                 &mut stats,
-                            );
+                            ) {
+                                break;
+                            }
                         }
                     }
                 }
