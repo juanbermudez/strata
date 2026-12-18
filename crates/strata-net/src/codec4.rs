@@ -1052,17 +1052,18 @@ impl Codec4Session {
         let dt_elapsed = (elapsed_ticks as f32) * dt_s;
         let ax_now = (target.vx - prev.vx) / dt_elapsed;
         let az_now = (target.vz - prev.vz) / dt_elapsed;
-        let high_jerk = if prev.has_accel {
+        let dv = sqrt_f32(
+            (target.vx - prev.vx) * (target.vx - prev.vx)
+                + (target.vz - prev.vz) * (target.vz - prev.vz),
+        );
+        let jerk_exceeds = if prev.has_accel {
             let jx = (ax_now - prev.ax) / dt_elapsed;
             let jz = (az_now - prev.az) / dt_elapsed;
             sqrt_f32(jx * jx + jz * jz) > CODEC4_JERK_ESCAPE_MPS3
         } else {
-            let dv = sqrt_f32(
-                (target.vx - prev.vx) * (target.vx - prev.vx)
-                    + (target.vz - prev.vz) * (target.vz - prev.vz),
-            );
             (dv / (dt_elapsed * dt_elapsed)) > CODEC4_JERK_ESCAPE_MPS3
         };
+        let high_jerk = dv >= 0.5 && jerk_exceeds;
         self.true_motion.insert(
             body_id,
             TrueMotionSample {
