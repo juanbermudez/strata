@@ -154,7 +154,8 @@ impl WgpuRenderer {
             .request_adapter(&gpu::RequestAdapterOptions::default())
             .await
             .ok_or("no graphics adapter")?;
-        let required_features = physical.features() & gpu::Features::RG11B10UFLOAT_RENDERABLE;
+        let required_features =
+            physical.features() & (gpu::Features::RG11B10UFLOAT_RENDERABLE | gpu::Features::TIMESTAMP_QUERY);
         let (device, queue) = physical
             .request_device(
                 &gpu::DeviceDescriptor {
@@ -234,7 +235,8 @@ impl WgpuRenderer {
             _ => {}
         }
         self.attempts += 1;
-        let required_features = self.physical.features() & gpu::Features::RG11B10UFLOAT_RENDERABLE;
+        let required_features =
+            self.physical.features() & (gpu::Features::RG11B10UFLOAT_RENDERABLE | gpu::Features::TIMESTAMP_QUERY);
         let (d, q) = pollster::block_on(self.physical.request_device(
             &gpu::DeviceDescriptor {
                 required_features,

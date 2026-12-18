@@ -302,11 +302,12 @@ pub fn render_decal_drs_check(_: &mut Session, a: &Value) -> ToolResult {
     let load_ms = opt::<f32>(a, "load_ms")?.unwrap_or(30.0);
     let frames = opt::<u32>(a, "frames")?.unwrap_or(120);
     let capture = opt::<u32>(a, "capture_frames")?.unwrap_or(10);
-    if count > 8192
-        || !(1..=4096).contains(&cap)
-        || !(load_ms > 0.0 && load_ms <= 1000.0)
-        || !(1..=1000).contains(&frames)
-        || capture > frames
+    if !(count <= 8192
+        && (1..=4096).contains(&cap)
+        && load_ms > 0.0
+        && load_ms <= 1000.0
+        && (1..=1000).contains(&frames)
+        && capture <= frames)
     {
         return Err(bad(
             "decals <= 8192, cap 1..=4096, load_ms 0..=1000, frames 1..=1000, capture_frames <= frames.",

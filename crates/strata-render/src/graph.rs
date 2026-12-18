@@ -1,6 +1,6 @@
 mod passes;
 mod resources;
-mod ui_sdf;
+pub(crate) mod ui_sdf;
 pub(crate) use ui_sdf::UiSource;
 use crate::{
     geometry::{MeshBuilder, Vertex44B},

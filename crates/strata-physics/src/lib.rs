@@ -20,3 +20,7 @@ pub mod rigid;
 pub use rigid::*;
 pub mod motor;
 pub use motor::*;
+pub mod grid;
+pub use grid::*;
+pub mod thermal;
+pub use thermal::*;

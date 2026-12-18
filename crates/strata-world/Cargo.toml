@@ -10,5 +10,6 @@ description = "Deterministic copy-on-write world: paged storage, scene documents
 strata-core = { path = "../strata-core" }
 strata-physics = { path = "../strata-physics" }
 strata-spec = { path = "../strata-spec" }
+strata-ui = { path = "../strata-ui" }
 serde.workspace = true
 serde_json.workspace = true

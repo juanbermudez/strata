@@ -268,6 +268,12 @@ pub enum UiSdfCmd {
         track: UiPaint,
         fill: UiPaint,
     },
+    Glyph {
+        rect: [f32; 4],
+        uv_rect: [f32; 4],
+        px_range: f32,
+        paint: UiPaint,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]

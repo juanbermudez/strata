@@ -13,5 +13,6 @@ std = []
 [dependencies]
 strata-core = { path = "../strata-core" }
 strata-world = { path = "../strata-world" }
+strata-ui = { path = "../strata-ui" }
 serde.workspace = true
 serde_json.workspace = true

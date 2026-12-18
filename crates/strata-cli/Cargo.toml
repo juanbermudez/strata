@@ -9,8 +9,14 @@ license.workspace = true
 name = "strata"
 path = "src/main.rs"
 
+[[bin]]
+name = "strata-netbench"
+path = "src/netbench.rs"
+
 [dependencies]
 strata-core.workspace = true
+strata-physics.workspace = true
+strata-ui.workspace = true
 strata-server.workspace = true
 strata-net.workspace = true
 strata-world.workspace = true

@@ -2245,6 +2245,7 @@ dependencies = [
  "serde_json",
  "strata-core",
  "strata-render",
+ "strata-ui",
  "tiny-skia",
  "usvg",
  "winit",
@@ -2266,9 +2267,11 @@ dependencies = [
  "strata-mind",
  "strata-net",
  "strata-observe",
+ "strata-physics",
  "strata-render",
  "strata-server",
  "strata-spec",
+ "strata-ui",
  "strata-world",
 ]
 
@@ -2318,6 +2321,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strata-core",
+ "strata-ui",
  "strata-world",
 ]
 
@@ -2340,6 +2344,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strata-core",
+ "strata-ui",
  "wgpu",
 ]
 
@@ -2349,6 +2354,8 @@ version = "0.1.0"
 dependencies = [
  "strata-core",
  "strata-net",
+ "strata-physics",
+ "strata-world",
 ]
 
 [[package]]
@@ -2360,6 +2367,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-ui"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "serde",
+ "serde_json",
+ "strata-core",
+]
+
+[[package]]
 name = "strata-world"
 version = "0.1.0"
 dependencies = [
@@ -2368,6 +2385,7 @@ dependencies = [
  "strata-core",
  "strata-physics",
  "strata-spec",
+ "strata-ui",
 ]
 
 [[package]]

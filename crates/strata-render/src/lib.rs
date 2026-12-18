@@ -31,6 +31,7 @@ pub mod shading;
 pub use device::{GpuRecoveryState, RenderScaleConfig, RenderTelemetry, WgpuRenderer};
 pub use effects::*;
 pub use graph::{compute_shadow_cascades, ShadowCascades};
+pub use graph::ui_sdf::{compile_strata_ui_draw_list, measure_ui_sdf_gpu_ms, UiGpuTimingSample};
 use glam::{Mat4, Vec3};
 pub use strata_core::PoseInstance80B;
 

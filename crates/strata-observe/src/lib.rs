@@ -18,6 +18,7 @@ pub mod profile;
 pub mod query;
 #[cfg(feature = "std")]
 pub mod swarm;
+pub mod ui_lint;
 
 pub use codes::{all_codes, explain_code, CodeDoc, DiagCode, ExplanationDoc, Family, Severity};
 pub use critic::{

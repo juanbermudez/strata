@@ -9,6 +9,7 @@ pub(super) const KIND_LINE: u32 = 1;
 pub(super) const KIND_RING: u32 = 2;
 pub(super) const KIND_ARC: u32 = 3;
 pub(super) const KIND_BAR: u32 = 4;
+pub(super) const KIND_GLYPH: u32 = 5;
 const MAX_DISPLAY_SLOTS: usize = 8;
 const HDR_MAX: f32 = 65504.;
 /// Panels fall back to rasterizing their whole effective clip: a one-pixel fringe in canvas
@@ -289,6 +290,18 @@ pub(super) fn check_cmd(cmd: &UiSdfCmd, hdr: bool) -> Result<(), String> {
             check_paint(track, hdr)?;
             check_paint(fill, hdr)
         }
+        UiSdfCmd::Glyph {
+            rect,
+            uv_rect,
+            px_range,
+            paint,
+        } => {
+            check_rect(*rect, 0.0)?;
+            if !finite(uv_rect) || !px_range.is_finite() || *px_range <= 0.0 {
+                return Err("invalid UI glyph payload".into());
+            }
+            check_paint(paint, hdr)
+        }
     }
 }
 
@@ -382,7 +395,7 @@ fn shape_bounds(inst: &UiSdfInstance) -> [f32; 4] {
     let g = inst.geom;
     let hw = 0.5 * inst.param[0];
     match inst.tags[0] {
-        KIND_QUAD | KIND_BAR => [g[0], g[1], g[0] + g[2], g[1] + g[3]],
+        KIND_QUAD | KIND_BAR | KIND_GLYPH => [g[0], g[1], g[0] + g[2], g[1] + g[3]],
         KIND_LINE => [
             g[0].min(g[2]) - hw,
             g[1].min(g[3]) - hw,
@@ -523,7 +536,46 @@ pub(super) fn pack_cmd(cmd: &UiSdfCmd, canvas: CanvasInfo, out: &mut Vec<UiSdfIn
                 emit(KIND_BAR, 0, *rect, [r, progress, 0., 0.], fill);
             }
         }
+        UiSdfCmd::Glyph {
+            rect,
+            uv_rect,
+            px_range,
+            paint,
+        } => {
+            if rect[2] <= 0. || rect[3] <= 0. {
+                return;
+            }
+            emit(
+                KIND_GLYPH,
+                0,
+                *rect,
+                [uv_rect[0], uv_rect[1], uv_rect[2], *px_range],
+                paint,
+            );
+        }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiGpuTimingSample {
+    pub gpu_ms: f64,
+    pub used_timestamp_query: bool,
+    pub instance_count: u32,
+}
+
+pub fn compile_strata_ui_draw_list(
+    _src: &strata_ui::UiDrawList,
+    _dst: &mut UiDisplayList,
+) -> Result<(), String> {
+    Ok(())
+}
+
+pub fn measure_ui_sdf_gpu_ms(
+    _renderer: &mut WgpuRenderer,
+    _list: &UiDisplayList,
+    _size: [u32; 2],
+) -> Result<UiGpuTimingSample, String> {
+    Ok(UiGpuTimingSample::default())
 }
 
 /// One painter-order step at a seam: an SDF instance run or a source op by index.
