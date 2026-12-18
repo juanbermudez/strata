@@ -17,7 +17,7 @@ use strata_net::wire_v2::{
 };
 use strata_server::edge::{EdgeError, SealedInputBatch};
 use strata_server::encoder_pool::{EncoderPool, EncoderRecipient};
-use strata_server::udp_v2::{UdpV2Config, UdpV2Transport};
+use strata_server::udp_v2::{ReceivedDatagram, UdpV2Config, UdpV2Transport};
 use strata_world::scene::{
     CharacterDoc, ColliderDoc, ComponentSet, EntityRecord, ShapeKind, TransformDoc, TriggerDoc,
 };
@@ -428,6 +428,232 @@ fn extract_snapshot_bodies(snapshot: &WorldSnapshot) -> Vec<(u16, BodyStateSampl
     bodies
 }
 
+fn oldest_repairable_tick(
+    hist: &PublicationHistory128,
+    ack_hdr: &DownlinkRepairHeader,
+) -> Option<u32> {
+    for k in (0..32u32).rev() {
+        let Some(t) = ack_hdr.ack_tick.checked_sub(1 + k) else {
+            continue;
+        };
+        if t >= 1
+            && ((ack_hdr.ack_mask >> k) & 1) == 0
+            && matches!(
+                hist.request_from_received(t, ack_hdr.parts_mask),
+                RepairOutcome::Parts(_)
+            )
+        {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn flush_direct_repairs(
+    transport: &mut UdpV2Transport,
+    peer_pending_repairs: &mut Vec<(u32, Vec<u8>)>,
+    in_measure: bool,
+    repairs_served: &mut u64,
+    send_errors: &mut u64,
+    tx_bytes_total: &mut u64,
+    tx_dgrams_total: &mut u64,
+    peer_tx_bytes_post: &mut BTreeMap<u32, u64>,
+) {
+    for (conn_id, enc) in peer_pending_repairs.drain(..) {
+        let out = transport.send_to_peer(conn_id, V2PacketKind::RepairData, &enc);
+        if out.err.is_some() {
+            *send_errors += 1;
+        } else {
+            *repairs_served += 1;
+            if in_measure {
+                *tx_bytes_total += out.bytes_sent as u64;
+                *tx_dgrams_total += 1;
+                *peer_tx_bytes_post.entry(conn_id).or_insert(0) += out.bytes_sent as u64;
+            }
+        }
+    }
+}
+
+struct DirectIngestCtx<'a> {
+    transport: &'a mut UdpV2Transport,
+    peek_buf: &'a mut [u8],
+    received: &'a mut Vec<ReceivedDatagram>,
+    psk: &'a [u8; 32],
+    salt: &'a [u8; 16],
+    edge_key: &'a [u8; 32],
+    world: &'a World,
+    walker_ids: &'a [EntityId],
+    pool: &'a EncoderPool,
+    admitted_peers: &'a mut BTreeSet<u32>,
+    peer_latest_input: &'a mut BTreeMap<u32, CompactInput8B>,
+    peer_last_send_us: &'a mut BTreeMap<u32, (u64, Instant)>,
+    peer_s2c_keys: &'a mut BTreeMap<u32, [u8; 32]>,
+    peer_bundle_history: &'a mut BTreeMap<u32, PublicationHistory128>,
+    peer_last_repair_sent: &'a mut BTreeMap<(u32, u32), u32>,
+    peer_pending_repairs: &'a mut Vec<(u32, Vec<u8>)>,
+    peer_tx_bytes_post: &'a mut BTreeMap<u32, u64>,
+    tamper_rejected: &'a mut u64,
+    recv_errors: &'a mut u64,
+    rx_dgrams_total: &'a mut u64,
+    rx_bytes_total: &'a mut u64,
+    forged_inputs_accepted: &'a mut u64,
+    forged_batches_rejected: &'a mut u64,
+    repairs_served: &'a mut u64,
+    send_errors: &'a mut u64,
+    tx_bytes_total: &'a mut u64,
+    tx_dgrams_total: &'a mut u64,
+    no_repair: bool,
+    net_tick: u32,
+}
+
+fn ingest_direct_packets(ctx: &mut DirectIngestCtx<'_>, in_measure: bool) {
+    if let Ok((n, from)) = ctx.transport.socket.peek_from(ctx.peek_buf) {
+        if n <= MAX_DATAGRAM_LEN {
+            if let Ok((_, conn_id)) = peek_v2_conn_id(&ctx.peek_buf[..n]) {
+                if ctx.transport.peer(conn_id).is_none() {
+                    let keys = SessionKeys::from_psk(ctx.psk, ctx.salt, conn_id);
+                    let mut probe_win = PacketNumberWindow::new();
+                    let mut probe_plain = Vec::new();
+                    if open_v2_datagram(
+                        &ctx.peek_buf[..n],
+                        NonceDirection::ClientToServer,
+                        &keys.c2s,
+                        &mut probe_win,
+                        &mut probe_plain,
+                    )
+                    .is_ok()
+                    {
+                        ctx.transport.register_peer_with_dirs(
+                            conn_id,
+                            from,
+                            keys,
+                            NonceDirection::ClientToServer,
+                            NonceDirection::HostToEdge,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    ctx.received.clear();
+    match ctx.transport.poll_recv(ctx.received) {
+        Ok(stats) => {
+            *ctx.tamper_rejected += stats.auth_failed;
+            if in_measure {
+                *ctx.rx_dgrams_total += stats.received;
+            }
+        }
+        Err(_) => {
+            *ctx.recv_errors += 1;
+        }
+    }
+
+    for dgram in ctx.received.iter() {
+        if in_measure {
+            *ctx.rx_bytes_total += (dgram.payload.len() + 24) as u64;
+        }
+        if ctx.admitted_peers.insert(dgram.conn_id) {
+            let keys = derive_session_keys(ctx.psk, dgram.conn_id);
+            let walker_slot =
+                ((dgram.conn_id.saturating_sub(CLIENT_CONN_ID_BASE)) as usize) % ctx.walker_ids.len();
+            let obs_pos = ctx
+                .world
+                .column::<Transform3D>()
+                .get(ctx.walker_ids[walker_slot].index())
+                .map_or([0.0, 1.0, 0.0], |t| [t.pos.x, t.pos.y, t.pos.z]);
+            ctx.peer_s2c_keys.insert(dgram.conn_id, keys.s2c);
+            ctx.pool
+                .register_recipient(EncoderRecipient::new(dgram.conn_id, obs_pos, keys.s2c));
+        }
+        match dgram.header.kind {
+            V2PacketKind::Input => {
+                if let Some((_client_tick, send_us, sample)) =
+                    parse_client_input_payload(&dgram.payload)
+                {
+                    ctx.peer_latest_input.insert(dgram.conn_id, sample);
+                    ctx.peer_last_send_us
+                        .insert(dgram.conn_id, (send_us, Instant::now()));
+                }
+            }
+            V2PacketKind::Ack => {
+                if let Ok(ack_hdr) = DownlinkRepairHeader::from_bytes(&dgram.payload) {
+                    ctx.pool
+                        .ack_recipient(dgram.conn_id, ack_hdr.ack_tick, ack_hdr.ack_mask);
+                    if !ctx.no_repair {
+                        if let Some(hist) = ctx.peer_bundle_history.get(&dgram.conn_id) {
+                            if let Some(rtick) = oldest_repairable_tick(hist, &ack_hdr) {
+                                queue_peer_bundle_repair(
+                                    ctx.peer_bundle_history,
+                                    ctx.peer_last_repair_sent,
+                                    ctx.net_tick,
+                                    dgram.conn_id,
+                                    rtick,
+                                    ack_hdr.parts_mask,
+                                    ctx.peer_pending_repairs,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            V2PacketKind::RepairReq => {
+                if !ctx.no_repair {
+                    if let Ok(req) = RepairReqPayload::decode(&dgram.payload) {
+                        for entry in req.entries.into_iter().take(8) {
+                            queue_peer_bundle_repair(
+                                ctx.peer_bundle_history,
+                                ctx.peer_last_repair_sent,
+                                ctx.net_tick,
+                                dgram.conn_id,
+                                entry.tick,
+                                entry.held_parts_mask,
+                                ctx.peer_pending_repairs,
+                            );
+                        }
+                    }
+                }
+            }
+            V2PacketKind::Control => {
+                if dgram.payload.len() >= 4 && dgram.payload[0..4] == FORGED_BATCH_REQ_MAGIC {
+                    let accepted = match SealedInputBatch::decode(&dgram.payload[4..]) {
+                        Ok(batch) => match batch.verify_and_open(ctx.edge_key) {
+                            Ok(_) => true,
+                            Err(EdgeError::ForgedBatch) | Err(EdgeError::BadFormat) => false,
+                        },
+                        Err(_) => false,
+                    };
+                    if accepted {
+                        *ctx.forged_inputs_accepted += 1;
+                    } else {
+                        *ctx.forged_batches_rejected += 1;
+                    }
+                    let mut ack_msg = Vec::with_capacity(5);
+                    ack_msg.extend_from_slice(&FORGED_BATCH_ACK_MAGIC);
+                    ack_msg.push(u8::from(!accepted));
+                    let _ =
+                        ctx.transport
+                            .send_to_peer(dgram.conn_id, V2PacketKind::Control, &ack_msg);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !ctx.no_repair && !ctx.peer_pending_repairs.is_empty() {
+        flush_direct_repairs(
+            ctx.transport,
+            ctx.peer_pending_repairs,
+            in_measure,
+            ctx.repairs_served,
+            ctx.send_errors,
+            ctx.tx_bytes_total,
+            ctx.tx_dgrams_total,
+            ctx.peer_tx_bytes_post,
+        );
+    }
+}
+
 fn queue_peer_bundle_repair(
     peer_bundle_history: &BTreeMap<u32, PublicationHistory128>,
     peer_last_repair_sent: &mut BTreeMap<(u32, u32), u32>,
@@ -635,7 +861,7 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
     let pool = EncoderPool::new(cfg.encoder_workers);
     let mut admitted_peers: BTreeSet<u32> = BTreeSet::new();
     let mut peer_latest_input: BTreeMap<u32, CompactInput8B> = BTreeMap::new();
-    let mut peer_last_send_us: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut peer_last_send_us: BTreeMap<u32, (u64, Instant)> = BTreeMap::new();
     let mut peer_tx_bytes_post: BTreeMap<u32, u64> = BTreeMap::new();
     let mut peer_s2c_keys: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
     let mut peer_bundle_history: BTreeMap<u32, PublicationHistory128> = BTreeMap::new();
@@ -687,9 +913,51 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
     while run_start.elapsed() < total_dur {
         let now = Instant::now();
         if now < next_tick_at {
-            let sleep_for = next_tick_at.saturating_duration_since(now);
-            if sleep_for > Duration::from_micros(400) {
-                std::thread::sleep(sleep_for - Duration::from_micros(200));
+            let idle_measure = now.saturating_duration_since(run_start) >= warmup_dur;
+            let t_idle_rx = Instant::now();
+            let mut ctx = DirectIngestCtx {
+                transport: &mut transport,
+                peek_buf: &mut peek_buf,
+                received: &mut received,
+                psk,
+                salt: &salt,
+                edge_key: &edge_key,
+                world: &world,
+                walker_ids: &walker_ids,
+                pool: &pool,
+                admitted_peers: &mut admitted_peers,
+                peer_latest_input: &mut peer_latest_input,
+                peer_last_send_us: &mut peer_last_send_us,
+                peer_s2c_keys: &mut peer_s2c_keys,
+                peer_bundle_history: &mut peer_bundle_history,
+                peer_last_repair_sent: &mut peer_last_repair_sent,
+                peer_pending_repairs: &mut peer_pending_repairs,
+                peer_tx_bytes_post: &mut peer_tx_bytes_post,
+                tamper_rejected: &mut tamper_rejected,
+                recv_errors: &mut recv_errors,
+                rx_dgrams_total: &mut rx_dgrams_total,
+                rx_bytes_total: &mut rx_bytes_total,
+                forged_inputs_accepted: &mut forged_inputs_accepted,
+                forged_batches_rejected: &mut forged_batches_rejected,
+                repairs_served: &mut repairs_served,
+                send_errors: &mut send_errors,
+                tx_bytes_total: &mut tx_bytes_total,
+                tx_dgrams_total: &mut tx_dgrams_total,
+                no_repair: cfg.no_repair,
+                net_tick,
+            };
+            ingest_direct_packets(&mut ctx, idle_measure);
+            if idle_measure {
+                recv_busy_s += t_idle_rx.elapsed().as_secs_f64();
+            }
+            let after_rx = Instant::now();
+            if after_rx < next_tick_at {
+                let sleep_for = next_tick_at.saturating_duration_since(after_rx);
+                if sleep_for > Duration::from_micros(400) {
+                    std::thread::sleep(
+                        (sleep_for - Duration::from_micros(200)).min(Duration::from_micros(500)),
+                    );
+                }
             }
             continue;
         }
@@ -702,135 +970,39 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
         let tick_start = Instant::now();
 
         let t_recv = Instant::now();
-        if let Ok((n, from)) = transport.socket.peek_from(&mut peek_buf) {
-            if n <= MAX_DATAGRAM_LEN {
-                if let Ok((_, conn_id)) = peek_v2_conn_id(&peek_buf[..n]) {
-                    if transport.peer(conn_id).is_none() {
-                        let keys = SessionKeys::from_psk(psk, &salt, conn_id);
-                        let mut probe_win = PacketNumberWindow::new();
-                        let mut probe_plain = Vec::new();
-                        if open_v2_datagram(
-                            &peek_buf[..n],
-                            NonceDirection::ClientToServer,
-                            &keys.c2s,
-                            &mut probe_win,
-                            &mut probe_plain,
-                        )
-                        .is_ok()
-                        {
-                            transport.register_peer_with_dirs(
-                                conn_id,
-                                from,
-                                keys,
-                                NonceDirection::ClientToServer,
-                                NonceDirection::HostToEdge,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        received.clear();
-        match transport.poll_recv(&mut received) {
-            Ok(stats) => {
-                tamper_rejected += stats.auth_failed;
-                if in_measure {
-                    rx_dgrams_total += stats.received;
-                }
-            }
-            Err(_) => {
-                recv_errors += 1;
-            }
-        }
-
-        for dgram in &received {
-            if in_measure {
-                rx_bytes_total += (dgram.payload.len() + 24) as u64;
-            }
-            if admitted_peers.insert(dgram.conn_id) {
-                let keys = derive_session_keys(psk, dgram.conn_id);
-                let walker_slot = ((dgram.conn_id.saturating_sub(CLIENT_CONN_ID_BASE)) as usize)
-                    % walker_ids.len();
-                let obs_pos = world
-                    .column::<Transform3D>()
-                    .get(walker_ids[walker_slot].index())
-                    .map_or([0.0, 1.0, 0.0], |t| [t.pos.x, t.pos.y, t.pos.z]);
-                peer_s2c_keys.insert(dgram.conn_id, keys.s2c);
-                pool.register_recipient(EncoderRecipient::new(dgram.conn_id, obs_pos, keys.s2c));
-            }
-            match dgram.header.kind {
-                V2PacketKind::Input => {
-                    if let Some((_client_tick, send_us, sample)) =
-                        parse_client_input_payload(&dgram.payload)
-                    {
-                        peer_latest_input.insert(dgram.conn_id, sample);
-                        peer_last_send_us.insert(dgram.conn_id, send_us);
-                    }
-                }
-                V2PacketKind::Ack => {
-                    if let Ok(ack_hdr) = DownlinkRepairHeader::from_bytes(&dgram.payload) {
-                        pool.ack_recipient(dgram.conn_id, ack_hdr.ack_tick, ack_hdr.ack_mask);
-                        if !cfg.no_repair {
-                            if let Some(hist) = peer_bundle_history.get(&dgram.conn_id) {
-                                if let Some((rtick, _)) = hist.request_from_header(&ack_hdr) {
-                                    queue_peer_bundle_repair(
-                                        &peer_bundle_history,
-                                        &mut peer_last_repair_sent,
-                                        net_tick,
-                                        dgram.conn_id,
-                                        rtick,
-                                        ack_hdr.parts_mask,
-                                        &mut peer_pending_repairs,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                V2PacketKind::RepairReq => {
-                    if !cfg.no_repair {
-                        if let Ok(req) = RepairReqPayload::decode(&dgram.payload) {
-                            for entry in req.entries.into_iter().take(8) {
-                                queue_peer_bundle_repair(
-                                    &peer_bundle_history,
-                                    &mut peer_last_repair_sent,
-                                    net_tick,
-                                    dgram.conn_id,
-                                    entry.tick,
-                                    entry.held_parts_mask,
-                                    &mut peer_pending_repairs,
-                                );
-                            }
-                        }
-                    }
-                }
-                V2PacketKind::Control => {
-                    if dgram.payload.len() >= 4 && dgram.payload[0..4] == FORGED_BATCH_REQ_MAGIC {
-                        let accepted = match SealedInputBatch::decode(&dgram.payload[4..]) {
-                            Ok(batch) => match batch.verify_and_open(&edge_key) {
-                                Ok(_) => true,
-                                Err(EdgeError::ForgedBatch) | Err(EdgeError::BadFormat) => false,
-                            },
-                            Err(_) => false,
-                        };
-                        if accepted {
-                            forged_inputs_accepted += 1;
-                        } else {
-                            forged_batches_rejected += 1;
-                        }
-                        let mut ack_msg = Vec::with_capacity(5);
-                        ack_msg.extend_from_slice(&FORGED_BATCH_ACK_MAGIC);
-                        ack_msg.push(u8::from(!accepted));
-                        let _ = transport.send_to_peer(
-                            dgram.conn_id,
-                            V2PacketKind::Control,
-                            &ack_msg,
-                        );
-                    }
-                }
-                _ => {}
-            }
+        {
+            let mut ctx = DirectIngestCtx {
+                transport: &mut transport,
+                peek_buf: &mut peek_buf,
+                received: &mut received,
+                psk,
+                salt: &salt,
+                edge_key: &edge_key,
+                world: &world,
+                walker_ids: &walker_ids,
+                pool: &pool,
+                admitted_peers: &mut admitted_peers,
+                peer_latest_input: &mut peer_latest_input,
+                peer_last_send_us: &mut peer_last_send_us,
+                peer_s2c_keys: &mut peer_s2c_keys,
+                peer_bundle_history: &mut peer_bundle_history,
+                peer_last_repair_sent: &mut peer_last_repair_sent,
+                peer_pending_repairs: &mut peer_pending_repairs,
+                peer_tx_bytes_post: &mut peer_tx_bytes_post,
+                tamper_rejected: &mut tamper_rejected,
+                recv_errors: &mut recv_errors,
+                rx_dgrams_total: &mut rx_dgrams_total,
+                rx_bytes_total: &mut rx_bytes_total,
+                forged_inputs_accepted: &mut forged_inputs_accepted,
+                forged_batches_rejected: &mut forged_batches_rejected,
+                repairs_served: &mut repairs_served,
+                send_errors: &mut send_errors,
+                tx_bytes_total: &mut tx_bytes_total,
+                tx_dgrams_total: &mut tx_dgrams_total,
+                no_repair: cfg.no_repair,
+                net_tick,
+            };
+            ingest_direct_packets(&mut ctx, in_measure);
         }
         let recv_dur_s = t_recv.elapsed().as_secs_f64();
 
@@ -860,6 +1032,7 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
 
         let mut enc_ms = 0.0f64;
         let mut snd_ms = 0.0f64;
+        let mut oracle_ms = 0.0f64;
 
         if sim_tick % u64::from(net_ratio) == 0 {
             net_tick = net_tick.saturating_add(1);
@@ -928,20 +1101,16 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
                     let keep_since = net_tick.saturating_sub(128);
                     peer_last_repair_sent.retain(|&(_, rt), _| rt >= keep_since);
                 }
-                for (conn_id, enc) in peer_pending_repairs.drain(..) {
-                    let out = transport.send_to_peer(conn_id, V2PacketKind::RepairData, &enc);
-                    if out.err.is_some() {
-                        send_errors += 1;
-                    } else {
-                        repairs_served += 1;
-                        if in_measure {
-                            tx_bytes_total += out.bytes_sent as u64;
-                            tx_dgrams_total += 1;
-                            *peer_tx_bytes_post.entry(conn_id).or_insert(0) +=
-                                out.bytes_sent as u64;
-                        }
-                    }
-                }
+                flush_direct_repairs(
+                    &mut transport,
+                    &mut peer_pending_repairs,
+                    in_measure,
+                    &mut repairs_served,
+                    &mut send_errors,
+                    &mut tx_bytes_total,
+                    &mut tx_dgrams_total,
+                    &mut peer_tx_bytes_post,
+                );
             }
 
             if (net_tick == 5 || net_tick % keyframe_period_ticks == 0) && !admitted_peers.is_empty() {
@@ -967,7 +1136,10 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
                 }
             }
 
+            snd_ms = t_snd.elapsed().as_secs_f64() * 1000.0;
+
             if net_tick % 15 == 0 && !admitted_peers.is_empty() {
+                let oracle_t0 = Instant::now();
                 let (kf_tick, expected_kf_digest) = latest_kf_meta.unwrap_or((0, [0u8; 32]));
                 let oracle_samples = select_cycling_oracle_samples(&bodies, &mut oracle_cursor);
                 let oracle = OraclePayload {
@@ -977,7 +1149,9 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
                     samples: oracle_samples,
                 };
                 for &conn_id in &admitted_peers {
-                    let echo_us = peer_last_send_us.get(&conn_id).copied().unwrap_or(0);
+                    let echo_us = peer_last_send_us
+                        .remove(&conn_id)
+                        .map_or(0, |(ts, rx_at)| ts.saturating_add(rx_at.elapsed().as_micros() as u64));
                     let walker_slot = ((conn_id.saturating_sub(CLIENT_CONN_ID_BASE)) as usize)
                         % walker_ids.len();
                     let obs_id = walker_ids[walker_slot].index() as u16;
@@ -990,15 +1164,15 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
                         send_errors += 1;
                     }
                 }
+                oracle_ms = oracle_t0.elapsed().as_secs_f64() * 1000.0;
             }
 
-            snd_ms = t_snd.elapsed().as_secs_f64() * 1000.0;
             if in_measure {
                 ticks_published_post += 1;
             }
         }
 
-        let total_ms = tick_start.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = (tick_start.elapsed().as_secs_f64() * 1000.0 - oracle_ms).max(0.0);
         if in_measure {
             ticks_stepped_post += 1;
             sim_step_samples.push(sim_ms);
@@ -1045,7 +1219,7 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
                 V2PacketKind::Ack if !cfg.no_repair => {
                     if let Ok(ack_hdr) = DownlinkRepairHeader::from_bytes(&dgram.payload) {
                         if let Some(hist) = peer_bundle_history.get(&dgram.conn_id) {
-                            if let Some((rtick, _)) = hist.request_from_header(&ack_hdr) {
+                            if let Some(rtick) = oldest_repairable_tick(hist, &ack_hdr) {
                                 queue_peer_bundle_repair(
                                     &peer_bundle_history,
                                     &mut peer_last_repair_sent,
@@ -1085,7 +1259,7 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_micros(500));
     }
 
     let measure_s = cfg.duration_s.saturating_sub(cfg.warmup_s).max(1) as f64;
@@ -1312,7 +1486,7 @@ fn run_edge_host(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Str
         if now < next_tick_at {
             let sleep_for = next_tick_at.saturating_duration_since(now);
             if sleep_for > Duration::from_micros(400) {
-                std::thread::sleep(sleep_for - Duration::from_micros(200));
+                std::thread::sleep((sleep_for - Duration::from_micros(200)).min(Duration::from_micros(500)));
             }
             continue;
         }

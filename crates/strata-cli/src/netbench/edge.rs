@@ -206,7 +206,7 @@ struct SimulcastClientPeer {
     keys: SessionKeys,
     rx_window: PacketNumberWindow,
     observer: EdgeSeatObserver,
-    last_send_us: u64,
+    last_send_us: Option<(u64, Instant)>,
     latest_input: Option<CompactInput8B>,
     pending_repairs: Vec<Vec<u8>>,
     control_pn: u64,
@@ -397,7 +397,7 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
         if now < next_tick_at {
             let sleep_for = next_tick_at.saturating_duration_since(now);
             if sleep_for > Duration::from_micros(400) {
-                std::thread::sleep(sleep_for - Duration::from_micros(200));
+                std::thread::sleep((sleep_for - Duration::from_micros(200)).min(Duration::from_micros(500)));
             }
             continue;
         }
@@ -603,7 +603,7 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                                         keys,
                                         rx_window,
                                         observer,
-                                        last_send_us: 0,
+                                        last_send_us: None,
                                         latest_input: None,
                                         pending_repairs: Vec::new(),
                                         control_pn: 1,
@@ -627,7 +627,7 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                     match hdr.kind {
                         V2PacketKind::Input => {
                             if let Some((send_us, sample)) = parse_client_input(&plain_buf) {
-                                peer.last_send_us = send_us;
+                                peer.last_send_us = Some((send_us, Instant::now()));
                                 peer.latest_input = Some(sample);
                             }
                         }
@@ -871,8 +871,12 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
             }
             if send_pong {
                 let t_seal = Instant::now();
+                let echo_us = peer
+                    .last_send_us
+                    .take()
+                    .map_or(0, |(ts, rx_at)| ts.saturating_add(rx_at.elapsed().as_micros() as u64));
                 let pong = encode_control_pong(
-                    peer.last_send_us,
+                    echo_us,
                     peer.observer.observer_pos,
                     latest_oracle.as_ref(),
                 );
@@ -1030,7 +1034,7 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_micros(500));
         }
     }
 
@@ -1207,7 +1211,7 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
         if now < next_slice_at {
             let sleep_for = next_slice_at.saturating_duration_since(now);
             if sleep_for > Duration::from_micros(300) {
-                std::thread::sleep(sleep_for - Duration::from_micros(150));
+                std::thread::sleep((sleep_for - Duration::from_micros(150)).min(Duration::from_micros(500)));
             }
             continue;
         }
@@ -1561,7 +1565,7 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_micros(500));
         }
     }
 
