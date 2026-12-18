@@ -461,6 +461,9 @@ impl ClientSocketState {
     }
 
     fn record_codec4_snapshot(&mut self, tick: u32) {
+        if tick % 15 != 7 && !self.pending_oracles.iter().any(|o| o.oracle_net_tick == tick) {
+            return;
+        }
         let mut snap = self.snap_pool.pop().unwrap_or_default();
         snap.entries.clear();
         snap.entries.reserve(self.codec4.predictors.len());
@@ -1335,9 +1338,9 @@ fn run_medium_swarm_loop(
         let now = Instant::now();
         if now < next_subslice_at {
             let sleep_for = next_subslice_at.saturating_duration_since(now);
-            if sleep_for > Duration::from_micros(300) {
+            if sleep_for > Duration::from_micros(80) {
                 thread::sleep(
-                    (sleep_for - Duration::from_micros(180)).min(Duration::from_micros(800)),
+                    (sleep_for - Duration::from_micros(40)).min(Duration::from_micros(950)),
                 );
             } else {
                 while Instant::now() < next_subslice_at {
@@ -2402,9 +2405,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "workload motion formula: 0.90 rad/s continuous turning (rate-normalized by input_hz); bit-0 jumps every 40 s staggered by 151 * client_idx ticks".to_string(),
     );
     if cfg.sockets > 512 && !cfg.input_hz_explicit {
-        report.question6_assumptions.notes.push(
-            "5000-socket relay mode runs 30 Hz x 25-subslice RX/repair polling and 1 Hz staggered discrete seat input updates (5,000 uplink inputs/s alongside 150,000 30 Hz downlink bundles/s) to remain below macOS XNU lo0 single-queue dlil_input_thread burst drops".to_string(),
-        );
+        report.question6_assumptions.notes.push(format!(
+            "{}-socket relay mode runs 30 Hz x 25-subslice RX/repair polling and 1 Hz staggered non-redundant (count=1) discrete seat input updates ({} uplink inputs/s alongside {} 30 Hz downlink bundles/s) to remain below macOS XNU lo0 single-queue dlil_input_thread burst drops",
+            cfg.sockets,
+            cfg.sockets,
+            cfg.sockets * 30
+        ));
     }
 
     report.question7_happened.datagrams_sent = total.tx_dgrams;
