@@ -16,11 +16,11 @@ const MAX_POOL_WORKERS: usize = 8;
 const AOI_NEAR_MAX_M: f32 = 120.0;
 const AOI_MID_MAX_M: f32 = 350.0;
 const AOI_FAR_MAX_M: f32 = 1200.0;
-const AOI_NEAR_COUNT: usize = 16;
-const AOI_MID_COUNT: usize = 32;
-const AOI_NEAR_RATE: f32 = 1.0;
-const AOI_MID_RATE: f32 = 0.5;
-const AOI_FAR_RATE: f32 = 5.0 / 30.0;
+const AOI_NEAR_COUNT: usize = 12;
+const AOI_MID_COUNT: usize = 24;
+const AOI_NEAR_RATE: f32 = 10.0 / 30.0;
+const AOI_MID_RATE: f32 = 3.0 / 30.0;
+const AOI_FAR_RATE: f32 = 0.5 / 30.0;
 const MAX_BODIES_PER_DATAGRAM: usize = 48;
 
 #[derive(Clone, Debug, Default)]
@@ -136,29 +136,42 @@ fn encode_recipient(
 
     let mut near_used = 0usize;
     let mut mid_used = 0usize;
-    let mut due: Vec<(f32, f32, u16, BodyStateSample)> = Vec::new();
+    let mut due: Vec<(f32, f32, u16, BodyStateSample, bool)> = Vec::new();
 
-    for &(dist, body_id, sample) in &ranked {
+    for &(dist, body_id, mut sample) in &ranked {
+        if dist > AOI_FAR_MAX_M {
+            continue;
+        }
         let rate = if dist < AOI_NEAR_MAX_M && near_used < AOI_NEAR_COUNT {
             near_used += 1;
             AOI_NEAR_RATE
         } else if dist < AOI_MID_MAX_M && mid_used < AOI_MID_COUNT {
             mid_used += 1;
             AOI_MID_RATE
-        } else if dist <= AOI_FAR_MAX_M {
-            AOI_FAR_RATE
         } else {
-            0.0
+            AOI_FAR_RATE
         };
-
-        if rate <= 0.0 {
-            continue;
-        }
 
         let entry = recipient.priority.entry(body_id).or_insert(0.0);
         *entry += rate;
-        if *entry >= 1.0 {
-            due.push((*entry, dist, body_id, sample));
+        let scheduled = *entry >= 1.0;
+
+        let eps = strata_net::codec4::epsilon_m(dist);
+        let (pred_err, grounded_changed) =
+            recipient
+                .codec4
+                .predicted_pose_error_m(tick, dt_s, body_id, &sample);
+        if grounded_changed || pred_err > 0.85 * eps {
+            if !scheduled {
+                if let Some((ay, ap)) = recipient.codec4.acked_or_pending_aim(body_id) {
+                    sample.yaw = ay;
+                    sample.pitch = ap;
+                }
+            }
+            let urgency = 10.0 + (pred_err / eps.max(1e-3)).min(1000.0);
+            due.push((urgency, dist, body_id, sample, scheduled));
+        } else if scheduled {
+            due.push((*entry, dist, body_id, sample, true));
         }
     }
 
@@ -168,21 +181,25 @@ fn encode_recipient(
             .then(a.2.cmp(&b.2))
     });
 
-    let mut selected: Vec<(u16, BodyStateSample)> = due
+    let selected: Vec<(u16, BodyStateSample, bool)> = due
         .iter()
         .take(MAX_BODIES_PER_DATAGRAM)
-        .map(|&(_, _, id, sample)| (id, sample))
+        .map(|&(_, _, id, sample, scheduled)| (id, sample, scheduled))
+        .collect();
+    let selected_samples: Vec<(u16, BodyStateSample)> = selected
+        .iter()
+        .map(|&(id, sample, _)| (id, sample))
         .collect();
 
     let mut plaintext = Vec::new();
-    let mut encoded_count = selected.len();
+    let mut encoded_count = selected_samples.len();
     loop {
         let mut session_try = recipient.codec4.clone();
         let tick_input = Codec4TickInput {
             tick,
             dt_s,
             observer_pos: recipient.observer_pos,
-            bodies: &selected[..encoded_count],
+            bodies: &selected_samples[..encoded_count],
             heat_updates: &[],
             part_updates: &[],
             bursts: &[],
@@ -199,10 +216,11 @@ fn encode_recipient(
         encoded_count /= 2;
     }
 
-    selected.truncate(encoded_count);
-    for &(body_id, _) in &selected {
-        if let Some(p) = recipient.priority.get_mut(&body_id) {
-            *p = (*p - 1.0).max(0.0);
+    for &(body_id, _, scheduled) in selected.iter().take(encoded_count) {
+        if scheduled {
+            if let Some(p) = recipient.priority.get_mut(&body_id) {
+                *p = (*p - 1.0).max(0.0);
+            }
         }
     }
 
@@ -399,5 +417,210 @@ impl Drop for EncoderPool {
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strata_net::codec4::epsilon_m;
+    use strata_net::wire_v2::{open_v2_datagram, PacketNumberWindow, SessionKeys};
+    use strata_world::scene::{
+        CharacterDoc, ColliderDoc, ComponentSet, EntityRecord, ShapeKind, TransformDoc,
+    };
+    use strata_world::{BodyIntent, EntityId, SceneDoc, TickInputs, World};
+
+    #[test]
+    fn aoi_pose_preemption_128_walkers_accuracy_and_bandwidth() {
+        const WALKER_COUNT: usize = 128;
+        const NET_DT_S: f32 = 1.0 / 30.0;
+        const BOOTSTRAP_NET_TICKS: u32 = 6;
+
+        let mut doc = SceneDoc::new("aoi_accuracy_128");
+        doc.entities.insert(
+            "ground".into(),
+            EntityRecord {
+                parent: None,
+                tags: Vec::new(),
+                components: ComponentSet {
+                    transform: Some(TransformDoc {
+                        pos: [0.0, -0.5, 0.0],
+                        rot: [0.0, 0.0, 0.0, 1.0],
+                        scale: [1.0, 1.0, 1.0],
+                    }),
+                    collider: Some(ColliderDoc {
+                        shape: ShapeKind::Box,
+                        half_extents: [1200.0, 0.5, 1200.0],
+                        radius: 0.0,
+                        half_height: 0.0,
+                        solid: true,
+                    }),
+                    ..ComponentSet::default()
+                },
+            },
+        );
+
+        for idx in 0..WALKER_COUNT {
+            let band = idx % 3;
+            let radius = match band {
+                0 => 18.0 + (idx as f32) * 0.45,
+                1 => 145.0 + (idx as f32) * 0.85,
+                _ => 380.0 + (idx as f32) * 1.9,
+            }
+            .min(920.0);
+            let angle = (idx as f32) * 0.618_033_9 * std::f32::consts::TAU;
+            let x = radius * angle.cos();
+            let z = radius * angle.sin();
+            doc.entities.insert(
+                format!("walker_{idx:03}"),
+                EntityRecord {
+                    parent: None,
+                    tags: Vec::new(),
+                    components: ComponentSet {
+                        transform: Some(TransformDoc {
+                            pos: [x, 0.9001, z],
+                            rot: [0.0, 0.0, 0.0, 1.0],
+                            scale: [1.0, 1.0, 1.0],
+                        }),
+                        collider: Some(ColliderDoc {
+                            shape: ShapeKind::Capsule,
+                            half_extents: [0.0, 0.0, 0.0],
+                            radius: 0.3,
+                            half_height: 0.9,
+                            solid: true,
+                        }),
+                        character: Some(CharacterDoc {
+                            move_speed: 4.0,
+                            jump_speed: 5.0,
+                            gravity: 9.81,
+                            radius: 0.3,
+                            half_height: 0.9,
+                            step_height: 0.3,
+                        }),
+                        ..ComponentSet::default()
+                    },
+                },
+            );
+        }
+
+        let mut world = World::from_scene(&doc).expect("world");
+        let walker_entities: Vec<EntityId> = (0..WALKER_COUNT)
+            .map(|idx| {
+                let key = format!("walker_{idx:03}");
+                world.entity_by_key(&key).expect("walker entity")
+            })
+            .collect();
+
+        let conn_id = 42u32;
+        let keys = SessionKeys::from_psk(&[0x42u8; 32], &[0x24u8; 16], conn_id);
+        let pool = EncoderPool::new(0);
+        pool.register_recipient(EncoderRecipient::new(conn_id, [0.0, 0.9, 0.0], keys.s2c));
+
+        let mut rx_window = PacketNumberWindow::new();
+        let mut rx_session = Codec4Session::new(300);
+        let mut plain = Vec::new();
+        let mut pending_ack: Option<u32> = None;
+
+        let mut total_samples = 0u64;
+        let mut within_eps_samples = 0u64;
+        let mut total_bytes = 0usize;
+        let mut jumps_triggered = 0u64;
+        let mut airborne_samples = 0u64;
+
+        for sim_tick in 1u64..=240 {
+            let mut inputs = TickInputs::new();
+            for (idx, &entity) in walker_entities.iter().enumerate() {
+                let angle = (sim_tick as f32) * 0.015 + (idx as f32) * 0.17;
+                let jump = (sim_tick + (idx as u64) * 151) % 2400 == 30;
+                if jump {
+                    jumps_triggered += 1;
+                }
+                inputs = inputs.with_body_intent(
+                    entity,
+                    BodyIntent {
+                        move_xz: [angle.cos() * 2.0, angle.sin() * 2.0],
+                        aim_yaw_pitch: [angle.sin() * 0.99, 0.0],
+                        jump,
+                        buttons: u16::from(jump),
+                    },
+                );
+            }
+            world.step(&inputs).expect("step");
+
+            if sim_tick % 2 != 0 {
+                continue;
+            }
+            let net_tick = (sim_tick / 2) as u32;
+
+            if let Some(ack_t) = pending_ack.take() {
+                pool.ack_recipient(conn_id, ack_t, u32::MAX);
+            }
+
+            let snap = Arc::new(world.snapshot());
+            let truth_bodies = extract_world_bodies(&snap);
+            let observer_pos = truth_bodies
+                .iter()
+                .find(|&&(id, _)| id == walker_entities[0].index() as u16)
+                .map(|&(_, s)| [s.x, s.y, s.z])
+                .expect("walker 0");
+            assert!(pool.update_observer(conn_id, observer_pos));
+
+            let dgrams = pool.encode_tick(Arc::clone(&snap), net_tick, NET_DT_S);
+            if let Some(dg) = dgrams.first() {
+                if net_tick > BOOTSTRAP_NET_TICKS {
+                    total_bytes += dg.datagram.len();
+                }
+                let hdr = open_v2_datagram(
+                    &dg.datagram,
+                    NonceDirection::ServerToClient,
+                    &keys.s2c,
+                    &mut rx_window,
+                    &mut plain,
+                )
+                .expect("open v2 datagram");
+                assert_eq!(hdr.kind, V2PacketKind::Bundle);
+                let frame = rx_session
+                    .decode_tick(NET_DT_S, &plain)
+                    .expect("decode codec4");
+                assert_eq!(frame.tick, net_tick);
+                pending_ack = Some(net_tick);
+            } else {
+                rx_session.step_unobserved_tick(net_tick, NET_DT_S);
+            }
+
+            if net_tick > BOOTSTRAP_NET_TICKS {
+                for &(body_id, truth) in &truth_bodies {
+                    let dist = distance_to_observer(&truth, observer_pos);
+                    if dist > AOI_FAR_MAX_M {
+                        continue;
+                    }
+                    total_samples += 1;
+                    if !truth.grounded {
+                        airborne_samples += 1;
+                    }
+                    if let Some(pred) = rx_session.predictors.get(&body_id) {
+                        let err = pred.last.position_error_m(&truth);
+                        let eps = epsilon_m(dist);
+                        if err <= eps + 0.003 {
+                            within_eps_samples += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(jumps_triggered > 0);
+        assert!(airborne_samples > 0);
+        assert!(total_samples > 10_000);
+        let accuracy_pct = (within_eps_samples as f64) * 100.0 / (total_samples as f64);
+        let downlink_kbps = (total_bytes as f64) / 1000.0 / 3.8;
+        assert!(
+            accuracy_pct >= 99.9,
+            "reconstruction accuracy {accuracy_pct:.3}% ({within_eps_samples}/{total_samples}) < 99.9% (downlink {downlink_kbps:.3} KB/s)"
+        );
+        assert!(
+            downlink_kbps <= 4.7,
+            "downlink rate {downlink_kbps:.3} KB/s > 4.7 KB/s (accuracy {accuracy_pct:.3}%)"
+        );
     }
 }
