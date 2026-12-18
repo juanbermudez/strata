@@ -1,6 +1,8 @@
 mod authority;
 pub use authority::*;
 
+pub mod edge;
+pub mod encoder_pool;
 pub mod gateway;
 pub use gateway::*;
 
@@ -9,6 +11,7 @@ pub use ledger::*;
 
 pub mod relay;
 pub use relay::*;
+pub mod udp_v2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MigrationSpec {

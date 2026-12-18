@@ -304,6 +304,7 @@ pub struct World {
     pub(crate) overlaps: Arc<BTreeSet<(EntityId, EntityId)>>,
     pub(crate) pending: Arc<Vec<PendingEnter>>,
     pub(crate) cols: Columns,
+    pub(crate) body_intents: PagedColumn<crate::input::BodyIntent>,
 }
 
 /// Immutable world state. Clone and restore cost `O(pages)`.
@@ -312,6 +313,11 @@ pub struct WorldSnapshot {
     pub(crate) world: World,
     pub(crate) hash: u64,
 }
+
+const _: fn() = || {
+    fn ok<T: Send + Sync>() {}
+    ok::<WorldSnapshot>();
+};
 
 impl WorldSnapshot {
     pub fn stamp(&self) -> Stamp {
@@ -384,6 +390,7 @@ impl World {
             overlaps: Arc::new(BTreeSet::new()),
             pending: Arc::new(Vec::new()),
             cols: Columns::default(),
+            body_intents: PagedColumn::default(),
         };
         w.apply_edit(&edit);
         w.revision = rev;
@@ -466,6 +473,15 @@ impl World {
     {
         ColumnAccess::<T>::col(&self.cols)
     }
+    pub fn body_intents(&self) -> &PagedColumn<crate::input::BodyIntent> {
+        &self.body_intents
+    }
+    pub fn get_body_intent(&self, e: EntityId) -> Option<&crate::input::BodyIntent> {
+        if !self.is_alive(e) {
+            return None;
+        }
+        self.body_intents.get(e.index())
+    }
     /// Names of the components an entity holds, canonical order.
     pub fn component_names(&self, e: EntityId) -> Vec<&'static str> {
         if self.is_alive(e) {
@@ -496,6 +512,9 @@ impl World {
         h.write_u64(self.next_input_seq);
         h.write_u64(self.alloc.digest);
         self.cols.fold_hash(&mut h);
+        if self.body_intents.iter().next().is_some() {
+            self.body_intents.fold_hash(&mut h);
+        }
         h.write_u64(self.overlaps.len() as u64);
         for (a, b) in self.overlaps.iter() {
             h.write_u64(a.to_bits());
@@ -545,6 +564,7 @@ impl World {
             Arc::make_mut(&mut self.keys).remove(&key);
         }
         self.cols.remove_entity(e.index());
+        self.body_intents.remove(e.index());
         Arc::make_mut(&mut self.alloc).free(e);
         if self.overlaps.iter().any(|(a, b)| *a == e || *b == e) {
             Arc::make_mut(&mut self.overlaps).retain(|(a, b)| *a != e && *b != e);
@@ -896,6 +916,16 @@ impl World {
             self.next_input_seq += 1;
         }
         scratch.units[Phase::Admit as usize] += captures.len() as u32;
+        if !inputs.body_intents.is_empty() {
+            let mut sorted = inputs.body_intents.clone();
+            sorted.sort_by_key(|(e, _)| *e);
+            for (entity, intent) in sorted {
+                if self.is_alive(entity) {
+                    self.body_intents.insert(entity.index(), intent);
+                    scratch.units[Phase::Admit as usize] += 1;
+                }
+            }
+        }
 
         // Route.
         let ui_order = self.ui_order();
@@ -943,7 +973,18 @@ impl World {
                 field,
             });
         }
-        let stats = self.cols.commit();
+        if let Some((index, field)) = self.body_intents.first_nonfinite() {
+            let entity = self.entity_at(index).unwrap_or_default();
+            return Err(StepFault::NonFinite {
+                entity,
+                component: "body_intent",
+                field,
+            });
+        }
+        let mut stats = self.cols.commit();
+        let intent_stats = self.body_intents.commit();
+        stats.changed_pages += intent_stats.changed_pages;
+        stats.restored_pages += intent_stats.restored_pages;
         scratch.units[Phase::Commit as usize] += stats.changed_pages;
         self.tick += 1;
 

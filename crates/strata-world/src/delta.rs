@@ -814,6 +814,7 @@ fn empty_world() -> World {
         overlaps: Arc::new(BTreeSet::new()),
         pending: Arc::new(Vec::new()),
         cols: Default::default(),
+        body_intents: Default::default(),
     }
 }
 

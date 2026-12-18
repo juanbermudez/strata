@@ -32,6 +32,7 @@ pub mod scene;
 pub mod smart_object;
 pub mod storage;
 pub mod tags;
+pub mod ui_fate_adapter;
 pub mod visual_spring;
 mod vm;
 pub use vm::{Cause as FiringCause, RuleFiring};
@@ -48,7 +49,8 @@ pub use delta::{
 };
 pub use id::{to_mm, EntityId, RevisionId, Stamp};
 pub use input::{
-    ExternalEvent, FateRecord, InputFate, InputFateLedger, TickInputs, BUILTIN_CHARACTER_HANDLER,
+    BodyIntent, ExternalEvent, FateRecord, InputFate, InputFateLedger, TickInputs,
+    BUILTIN_CHARACTER_HANDLER,
 };
 pub use motion::JumpTrace;
 pub use replay::{Mismatch, ReplayError, ReplayTape, ReplayVerdict, SegmentVerdict};

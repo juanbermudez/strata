@@ -2,9 +2,63 @@
 
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use serde::{Deserialize, Serialize};
-use strata_core::ActionEdge;
+use strata_core::{ActionEdge, DetHasher};
 
-use crate::{behavior::GuardCode, scene::SceneEdit, EntityId};
+use crate::{
+    behavior::GuardCode,
+    scene::SceneEdit,
+    storage::{Component, FieldDelta, FieldValue},
+    EntityId,
+};
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BodyIntent {
+    pub move_xz: [f32; 2],
+    pub aim_yaw_pitch: [f32; 2],
+    pub jump: bool,
+    pub buttons: u16,
+}
+
+impl FieldValue for BodyIntent {
+    fn hash_field(&self, h: &mut DetHasher) {
+        h.write_f32(self.move_xz[0]);
+        h.write_f32(self.move_xz[1]);
+        h.write_f32(self.aim_yaw_pitch[0]);
+        h.write_f32(self.aim_yaw_pitch[1]);
+        h.write_u64(u64::from(self.jump));
+        h.write_u64(u64::from(self.buttons));
+    }
+
+    fn all_finite(&self) -> bool {
+        self.move_xz[0].is_finite()
+            && self.move_xz[1].is_finite()
+            && self.aim_yaw_pitch[0].is_finite()
+            && self.aim_yaw_pitch[1].is_finite()
+    }
+}
+
+impl Component for BodyIntent {
+    const NAME: &'static str = "body_intent";
+    const AUTHORED: bool = false;
+
+    fn hash_into(&self, h: &mut DetHasher) {
+        self.hash_field(h);
+    }
+
+    fn first_nonfinite(&self) -> Option<&'static str> {
+        (!self.all_finite()).then_some("move_xz")
+    }
+
+    fn diff_fields(&self, other: &Self, out: &mut Vec<FieldDelta>) {
+        if self != other {
+            out.push(FieldDelta {
+                field: String::from("intent"),
+                left: alloc::format!("{self:?}"),
+                right: alloc::format!("{other:?}"),
+            });
+        }
+    }
+}
 
 /// A recorded external decision, for example the output of an in-game AI
 /// model. The host produces it outside the step; the tape records it inside
@@ -33,6 +87,8 @@ pub struct TickInputs {
     /// Scene edits due this tick, in revision order. The only path by which a
     /// scene edit reaches a world (`INV-13`).
     pub edits: Vec<SceneEdit>,
+    /// Per-entity body intents admitted in ascending `EntityId` order.
+    pub body_intents: Vec<(EntityId, BodyIntent)>,
 }
 
 impl TickInputs {
@@ -41,6 +97,10 @@ impl TickInputs {
     }
     pub fn with_axes(mut self, axes: [f32; 3]) -> Self {
         self.axes = axes;
+        self
+    }
+    pub fn with_body_intent(mut self, entity: EntityId, intent: BodyIntent) -> Self {
+        self.body_intents.push((entity, intent));
         self
     }
     pub fn press(mut self, action: u16) -> Self {

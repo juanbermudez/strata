@@ -1,5 +1,6 @@
 mod canvas;
 mod schematic;
+pub mod strata_ui_bridge;
 
 pub use canvas::*;
 pub use schematic::*;
