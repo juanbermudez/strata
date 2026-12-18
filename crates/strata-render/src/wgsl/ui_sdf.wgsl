@@ -1,23 +1,13 @@
-// Antialiased vector UI shapes. One instance record per shape, six generated vertices,
-// no vertex buffer. Canvas space: +x right, +y down, origin top-left.
-
 struct Inst {
-    // quad/bar/glyph: rect xywh; line: endpoints; ring/arc: center.xy, radius, 0
     geom: vec4f,
-    // quad/bar: corner radius, fill fraction; line/ring: width; arc: width, start, sweep; glyph: uv_rect
     param: vec4f,
-    // premultiplied linear RGBA
     color: vec4f,
-    // effective canvas clip min.xy, max.xy
     clip: vec4f,
-    // kind (0 quad, 1 line, 2 ring, 3 arc, 4 bar fill, 5 glyph), cap (0 butt, 1 round), canvas, glyph px_range f32 bits
     tags: vec4u,
 }
 
 struct Canvas {
-    // unit display plane -> clip space (camera already applied)
     mvp: mat4x4f,
-    // canvas width, height, conservative AA padding x, y (canvas units)
     size_pad: vec4f,
 }
 
@@ -57,7 +47,6 @@ struct V {
     @location(2) glyph_uv: vec2f,
 }
 
-// Conservative axis-aligned canvas bounds of the shape (min.xy, max.xy), caps included.
 fn shape_bounds(s: Inst) -> vec4f {
     let kind = s.tags.x;
     let hw = 0.5 * s.param.x;
@@ -163,7 +152,6 @@ fn round_box(p: vec2f, rect: vec4f, radius: f32) -> f32 {
         }
     }
 
-    // Uniform control flow: derivatives before any clip mask or return.
     let w = max(fwidth(d), 1e-5);
     let duv = max(fwidth(v.glyph_uv), vec2f(1e-5));
     let shape_cov = 1.0 - smoothstep(-0.5 * w, 0.5 * w, d);
