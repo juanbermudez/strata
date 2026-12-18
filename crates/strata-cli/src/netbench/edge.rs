@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use strata_net::wire::{
@@ -26,7 +29,9 @@ use crate::{
 
 const RELAY_ROOMS: usize = 250;
 const RELAY_SEATS_PER_ROOM: usize = 20;
-const RELAY_SUBSLICES: usize = 10;
+const RELAY_SUBSLICES: usize = 25;
+const RELAY_TX_WORKERS: usize = 4;
+const RELAY_REPAIR_FLUSH_PER_SLICE_PER_WORKER: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EdgeMode {
@@ -1110,17 +1115,632 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
     Ok(report)
 }
 
-struct RelaySeatState {
+struct RelayCoordSeat {
     session_idx: u32,
-    conn_id: u32,
     room_idx: usize,
     addr: Option<SocketAddr>,
-    keys: SessionKeys,
-    rx_window: PacketNumberWindow,
+    pending_repair_plaintexts: Vec<Vec<u8>>,
+    last_repair_sent: Vec<(u32, u64)>,
+    in_dirty_repairs: bool,
+}
+
+struct RelayTxSeatState {
+    conn_id: u32,
+    addr: Option<SocketAddr>,
+    s2c: [u8; 32],
+    h2e: [u8; 32],
     next_tx_pn: u64,
     aux_tx_pn: u64,
-    last_send_us: u64,
-    pending_repairs: Vec<Vec<u8>>,
+    last_send_us: Option<(u64, Instant)>,
+}
+
+struct RelayTxWorkerState {
+    socket: UdpSocket,
+    wire_version: u8,
+    seats: Vec<RelayTxSeatState>,
+    seal_buf: Vec<u8>,
+}
+
+impl RelayTxWorkerState {
+    fn seat_index(&self, global_slot: usize) -> Option<usize> {
+        let global_room = global_slot / RELAY_SEATS_PER_ROOM;
+        let seat_in_room = global_slot % RELAY_SEATS_PER_ROOM;
+        let local_room = global_room / RELAY_TX_WORKERS;
+        let idx = local_room * RELAY_SEATS_PER_ROOM + seat_in_room;
+        (idx < self.seats.len()).then_some(idx)
+    }
+}
+
+struct RelayTxRoomWork {
+    room_idx: usize,
+    emit_control: bool,
+    parts: Vec<Vec<u8>>,
+}
+
+struct RelayTxJob {
+    in_measure: bool,
+    count_repairs_only: bool,
+    rooms: Vec<RelayTxRoomWork>,
+    addr_updates: Vec<(usize, SocketAddr)>,
+    send_us_updates: Vec<(usize, u64, Instant)>,
+    repair_plaintexts: Vec<(usize, Vec<u8>)>,
+}
+
+#[derive(Default)]
+struct RelayTxDone {
+    tx_bytes: u64,
+    tx_dgrams: u64,
+    send_errors: u64,
+    repairs_served: u64,
+    max_datagram_bytes: usize,
+    seal_s: f64,
+    send_s: f64,
+    busy_s: f64,
+}
+
+enum RelayIngressKind {
+    V1Input {
+        len: u8,
+        bytes: [u8; 56],
+    },
+    V2Input {
+        send_us: u64,
+        rx_at: Instant,
+        len: u8,
+        bytes: [u8; 56],
+    },
+    Ack(DownlinkRepairHeader),
+    RepairReq(RepairReqPayload),
+}
+
+struct RelayIngressMsg {
+    slot: usize,
+    from: SocketAddr,
+    kind: RelayIngressKind,
+}
+
+struct RelayRxStats {
+    rx_bytes: u64,
+    rx_dgrams: u64,
+    recv_errors: u64,
+    tamper_rejected: u64,
+    rx_busy_s: f64,
+}
+
+struct RelayRxConfig {
+    wire_version: u8,
+    no_repair: bool,
+    active_rooms: usize,
+    run_start: Instant,
+    warmup_dur: Duration,
+    total_dur: Duration,
+}
+
+fn upsert_repair_sent(history: &mut Vec<(u32, u64)>, tick: u32, relay_tick: u64) {
+    if let Some(entry) = history.iter_mut().find(|(t, _)| *t == tick) {
+        entry.1 = relay_tick;
+    } else {
+        if history.len() >= 32 {
+            let cutoff = relay_tick.saturating_sub(64);
+            history.retain(|&(_, at)| at >= cutoff);
+        }
+        history.push((tick, relay_tick));
+    }
+}
+
+struct RelayDrainCtx<'a> {
+    rx_chan: &'a mpsc::Receiver<Vec<RelayIngressMsg>>,
+    relay: &'a mut InputRelay,
+    seats: &'a mut [RelayCoordSeat],
+    room_histories: &'a [PublicationHistory128],
+    dirty_repair_slots: &'a mut [Vec<usize>; RELAY_TX_WORKERS],
+    pending_addrs: &'a mut [Vec<(usize, SocketAddr)>; RELAY_TX_WORKERS],
+    pending_send_us: &'a mut [Vec<(usize, u64, Instant)>; RELAY_TX_WORKERS],
+    relay_tick: u64,
+    debounce_ticks: u64,
+    allow_repairs: bool,
+}
+
+struct RelayRepairSchedule<'a> {
+    hist: &'a PublicationHistory128,
+    dirty_repair_slots: &'a mut [Vec<usize>; RELAY_TX_WORKERS],
+    relay_tick: u64,
+    debounce_ticks: u64,
+}
+
+fn queue_debounced_relay_repair(
+    st: &mut RelayCoordSeat,
+    slot: usize,
+    rtick: u32,
+    held_parts_mask: u64,
+    outcome: RepairOutcome,
+    sched: &mut RelayRepairSchedule<'_>,
+) {
+    let debounced = st
+        .last_repair_sent
+        .iter()
+        .any(|&(t, at)| t == rtick && sched.relay_tick.saturating_sub(at) < sched.debounce_ticks);
+    if debounced {
+        return;
+    }
+    let RepairOutcome::Parts(parts) = outcome else {
+        return;
+    };
+    let Some(total_parts) = sched.hist.part_count(rtick) else {
+        return;
+    };
+    let missing_mask = DownlinkRepairHeader::missing_parts_mask(total_parts, held_parts_mask);
+    let mut part_iter = parts.into_iter();
+    let mut encoded = Vec::new();
+    let mut queued = 0u64;
+    for part_idx in 0..total_parts {
+        if ((missing_mask >> part_idx) & 1) == 0 {
+            continue;
+        }
+        let Some(data) = part_iter.next() else {
+            break;
+        };
+        if data.len() > REPAIR_DATA_MAX_BODY_LEN || st.pending_repair_plaintexts.len() >= 64 {
+            break;
+        }
+        let msg = RepairDataPayload {
+            tick: rtick,
+            part_idx,
+            total_parts,
+            data,
+        };
+        if msg.encode(&mut encoded).is_ok() && encoded.len() <= MAX_DATAGRAM_LEN {
+            st.pending_repair_plaintexts.push(encoded.clone());
+            queued += 1;
+        }
+    }
+    if queued > 0 {
+        upsert_repair_sent(&mut st.last_repair_sent, rtick, sched.relay_tick);
+        if !st.in_dirty_repairs {
+            st.in_dirty_repairs = true;
+            sched.dirty_repair_slots[st.room_idx % RELAY_TX_WORKERS].push(slot);
+        }
+    }
+}
+
+fn drain_relay_rx_channel(ctx: &mut RelayDrainCtx<'_>) {
+    while let Ok(batch) = ctx.rx_chan.try_recv() {
+        for msg in batch {
+            let Some(st) = ctx.seats.get_mut(msg.slot) else {
+                continue;
+            };
+            let worker_id = st.room_idx % RELAY_TX_WORKERS;
+            if st.addr != Some(msg.from) {
+                st.addr = Some(msg.from);
+                let _ = ctx.relay.set_endpoint(st.session_idx, msg.from);
+                ctx.pending_addrs[worker_id].push((msg.slot, msg.from));
+            }
+            match msg.kind {
+                RelayIngressKind::V1Input { len, bytes } => {
+                    let _ = ctx
+                        .relay
+                        .ingest_datagram(st.session_idx, &bytes[..usize::from(len)]);
+                }
+                RelayIngressKind::V2Input {
+                    send_us,
+                    rx_at,
+                    len,
+                    bytes,
+                } => {
+                    ctx.pending_send_us[worker_id].push((msg.slot, send_us, rx_at));
+                    let _ = ctx
+                        .relay
+                        .ingest_datagram(st.session_idx, &bytes[..usize::from(len)]);
+                }
+                RelayIngressKind::Ack(ack_hdr) => {
+                    if ctx.allow_repairs {
+                        let hist = &ctx.room_histories[st.room_idx];
+                        if let Some((rtick, outcome)) = hist.request_from_header(&ack_hdr) {
+                            let mut sched = RelayRepairSchedule {
+                                hist,
+                                dirty_repair_slots: ctx.dirty_repair_slots,
+                                relay_tick: ctx.relay_tick,
+                                debounce_ticks: ctx.debounce_ticks,
+                            };
+                            queue_debounced_relay_repair(
+                                st,
+                                msg.slot,
+                                rtick,
+                                ack_hdr.parts_mask,
+                                outcome,
+                                &mut sched,
+                            );
+                        }
+                    }
+                }
+                RelayIngressKind::RepairReq(req) => {
+                    if ctx.allow_repairs {
+                        let hist = &ctx.room_histories[st.room_idx];
+                        let mut sched = RelayRepairSchedule {
+                            hist,
+                            dirty_repair_slots: ctx.dirty_repair_slots,
+                            relay_tick: ctx.relay_tick,
+                            debounce_ticks: ctx.debounce_ticks,
+                        };
+                        for entry in req.entries.into_iter().take(8) {
+                            let outcome =
+                                hist.request_from_received(entry.tick, entry.held_parts_mask);
+                            queue_debounced_relay_repair(
+                                st,
+                                msg.slot,
+                                entry.tick,
+                                entry.held_parts_mask,
+                                outcome,
+                                &mut sched,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn execute_relay_tx_job(worker: &mut RelayTxWorkerState, job: RelayTxJob) -> RelayTxDone {
+    let t_job = Instant::now();
+    let mut done = RelayTxDone::default();
+    let in_measure = job.in_measure;
+
+    for (slot, addr) in job.addr_updates {
+        if let Some(idx) = worker.seat_index(slot) {
+            worker.seats[idx].addr = Some(addr);
+        }
+    }
+    for (slot, send_us, rx_at) in job.send_us_updates {
+        if let Some(idx) = worker.seat_index(slot) {
+            worker.seats[idx].last_send_us = Some((send_us, rx_at));
+        }
+    }
+
+    for (slot, plain) in job.repair_plaintexts {
+        let Some(idx) = worker.seat_index(slot) else {
+            continue;
+        };
+        let st = &mut worker.seats[idx];
+        let Some(endpoint) = st.addr else {
+            continue;
+        };
+        let t_s = Instant::now();
+        let sealed_ok = seal_v2_datagram(
+            V2PacketKind::RepairData,
+            st.conn_id,
+            st.aux_tx_pn,
+            NonceDirection::HostToEdge,
+            &st.h2e,
+            &plain,
+            &mut worker.seal_buf,
+        )
+        .is_ok()
+            && worker.seal_buf.len() <= MAX_DATAGRAM_LEN;
+        if in_measure {
+            done.seal_s += t_s.elapsed().as_secs_f64();
+        }
+        if sealed_ok {
+            st.aux_tx_pn = st.aux_tx_pn.saturating_add(1);
+            let t_snd = Instant::now();
+            match worker.socket.send_to(&worker.seal_buf, endpoint) {
+                Ok(n) => {
+                    done.repairs_served += 1;
+                    if in_measure && !job.count_repairs_only {
+                        done.tx_bytes += n as u64;
+                        done.tx_dgrams += 1;
+                    }
+                }
+                Err(_) => {
+                    done.send_errors += 1;
+                }
+            }
+            if in_measure {
+                done.send_s += t_snd.elapsed().as_secs_f64();
+            }
+        }
+    }
+
+    for room_work in job.rooms {
+        let local_room = room_work.room_idx / RELAY_TX_WORKERS;
+        let seat_base = local_room * RELAY_SEATS_PER_ROOM;
+        for st in &mut worker.seats[seat_base..seat_base + RELAY_SEATS_PER_ROOM] {
+            let Some(endpoint) = st.addr else {
+                continue;
+            };
+            for part in &room_work.parts {
+                if worker.wire_version == 1 {
+                    if part.len() > done.max_datagram_bytes {
+                        done.max_datagram_bytes = part.len();
+                    }
+                    let t_snd = Instant::now();
+                    match worker.socket.send_to(part, endpoint) {
+                        Ok(n) => {
+                            if in_measure {
+                                done.tx_bytes += n as u64;
+                                done.tx_dgrams += 1;
+                            }
+                        }
+                        Err(_) => {
+                            done.send_errors += 1;
+                        }
+                    }
+                    if in_measure {
+                        done.send_s += t_snd.elapsed().as_secs_f64();
+                    }
+                } else {
+                    let pn = st.next_tx_pn;
+                    let t_s = Instant::now();
+                    let sealed_ok = seal_v2_datagram(
+                        V2PacketKind::Bundle,
+                        st.conn_id,
+                        pn,
+                        NonceDirection::ServerToClient,
+                        &st.s2c,
+                        part,
+                        &mut worker.seal_buf,
+                    )
+                    .is_ok();
+                    if in_measure {
+                        done.seal_s += t_s.elapsed().as_secs_f64();
+                    }
+                    if sealed_ok {
+                        st.next_tx_pn = st.next_tx_pn.saturating_add(1);
+                        if worker.seal_buf.len() > done.max_datagram_bytes {
+                            done.max_datagram_bytes = worker.seal_buf.len();
+                        }
+                        let t_snd = Instant::now();
+                        match worker.socket.send_to(&worker.seal_buf, endpoint) {
+                            Ok(n) => {
+                                if in_measure {
+                                    done.tx_bytes += n as u64;
+                                    done.tx_dgrams += 1;
+                                }
+                            }
+                            Err(_) => {
+                                done.send_errors += 1;
+                            }
+                        }
+                        if in_measure {
+                            done.send_s += t_snd.elapsed().as_secs_f64();
+                        }
+                    }
+                }
+            }
+            if room_work.emit_control {
+                if let Some((orig_us, rx_at)) = st.last_send_us.take() {
+                    let adj_us = orig_us.saturating_add(rx_at.elapsed().as_micros() as u64);
+                    let t_s = Instant::now();
+                    let pong = encode_control_pong(adj_us, [0.0, 0.0, 0.0], None);
+                    let pn = st.aux_tx_pn;
+                    let sealed_ok = seal_v2_datagram(
+                        V2PacketKind::Control,
+                        st.conn_id,
+                        pn,
+                        NonceDirection::HostToEdge,
+                        &st.h2e,
+                        &pong,
+                        &mut worker.seal_buf,
+                    )
+                    .is_ok();
+                    if in_measure {
+                        done.seal_s += t_s.elapsed().as_secs_f64();
+                    }
+                    if sealed_ok {
+                        st.aux_tx_pn = st.aux_tx_pn.saturating_add(1);
+                        let t_snd = Instant::now();
+                        let _ = worker.socket.send_to(&worker.seal_buf, endpoint);
+                        if in_measure {
+                            done.send_s += t_snd.elapsed().as_secs_f64();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if in_measure {
+        done.busy_s = t_job.elapsed().as_secs_f64();
+    }
+    done
+}
+
+fn run_relay_tx_thread(
+    mut worker: RelayTxWorkerState,
+    job_rx: mpsc::Receiver<Option<RelayTxJob>>,
+    done_tx: mpsc::Sender<RelayTxDone>,
+) {
+    while let Ok(Some(job)) = job_rx.recv() {
+        let done = execute_relay_tx_job(&mut worker, job);
+        if done_tx.send(done).is_err() {
+            break;
+        }
+    }
+}
+
+fn run_relay_rx_thread(
+    socket: UdpSocket,
+    cfg: RelayRxConfig,
+    mut c2s_keys: Vec<[u8; 32]>,
+    mut rx_windows: Vec<PacketNumberWindow>,
+    stop: Arc<AtomicBool>,
+    tx: mpsc::Sender<Vec<RelayIngressMsg>>,
+) -> RelayRxStats {
+    let mut recv_buf = [0u8; MAX_DATAGRAM_LEN + 64];
+    let mut plain_buf = Vec::with_capacity(MAX_DATAGRAM_LEN);
+    let mut stats = RelayRxStats {
+        rx_bytes: 0,
+        rx_dgrams: 0,
+        recv_errors: 0,
+        tamper_rejected: 0,
+        rx_busy_s: 0.0,
+    };
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut batch: Vec<RelayIngressMsg> = Vec::with_capacity(256);
+        let t_rx = Instant::now();
+        let elapsed_rx = cfg.run_start.elapsed();
+        let count_measure = elapsed_rx >= cfg.warmup_dur && elapsed_rx < cfg.total_dur;
+        let mut hit_would_block = false;
+
+        for _ in 0..256 {
+            match socket.recv_from(&mut recv_buf) {
+                Ok((n, from)) => {
+                    if count_measure {
+                        stats.rx_bytes += n as u64;
+                        stats.rx_dgrams += 1;
+                    }
+                    let raw = &recv_buf[..n];
+                    if cfg.wire_version == 1 {
+                        if raw.len() >= 18 && raw.len() <= 56 {
+                            if let Ok(hdr) = peek_header(raw) {
+                                let room_idx = usize::from(hdr.room.0);
+                                let seat_raw = u16::from_le_bytes([raw[16], raw[17]]) as usize;
+                                if hdr.kind == PacketKind::Input
+                                    && room_idx < cfg.active_rooms
+                                    && seat_raw < RELAY_SEATS_PER_ROOM
+                                {
+                                    let slot = room_idx * RELAY_SEATS_PER_ROOM + seat_raw;
+                                    let mut bytes = [0u8; 56];
+                                    bytes[..raw.len()].copy_from_slice(raw);
+                                    batch.push(RelayIngressMsg {
+                                        slot,
+                                        from,
+                                        kind: RelayIngressKind::V1Input {
+                                            len: raw.len() as u8,
+                                            bytes,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        let Ok((_, conn_id)) = peek_v2_conn_id(raw) else {
+                            continue;
+                        };
+                        let slot = conn_id.saturating_sub(CLIENT_CONN_ID_BASE) as usize;
+                        if slot >= c2s_keys.len() {
+                            continue;
+                        }
+                        let rx_key = &mut c2s_keys[slot];
+                        let rx_win = &mut rx_windows[slot];
+                        match open_v2_datagram(
+                            raw,
+                            NonceDirection::ClientToServer,
+                            rx_key,
+                            rx_win,
+                            &mut plain_buf,
+                        ) {
+                            Ok(hdr) => match hdr.kind {
+                                V2PacketKind::Input => {
+                                    if plain_buf.len() >= 16
+                                        && plain_buf.len() - 16 <= 56
+                                        && plain_buf[0..4] == INPUT_MAGIC
+                                    {
+                                        let send_us = u64::from_le_bytes([
+                                            plain_buf[8],
+                                            plain_buf[9],
+                                            plain_buf[10],
+                                            plain_buf[11],
+                                            plain_buf[12],
+                                            plain_buf[13],
+                                            plain_buf[14],
+                                            plain_buf[15],
+                                        ]);
+                                        let rx_at = Instant::now();
+                                        let v1_slice = &plain_buf[16..];
+                                        let mut bytes = [0u8; 56];
+                                        bytes[..v1_slice.len()].copy_from_slice(v1_slice);
+                                        batch.push(RelayIngressMsg {
+                                            slot,
+                                            from,
+                                            kind: RelayIngressKind::V2Input {
+                                                send_us,
+                                                rx_at,
+                                                len: v1_slice.len() as u8,
+                                                bytes,
+                                            },
+                                        });
+                                    }
+                                }
+                                V2PacketKind::Ack => {
+                                    if !cfg.no_repair {
+                                        if let Ok(ack_hdr) =
+                                            DownlinkRepairHeader::from_bytes(&plain_buf)
+                                        {
+                                            if ack_hdr.ack_mask != u32::MAX
+                                                || ack_hdr.parts_mask != u64::MAX
+                                            {
+                                                batch.push(RelayIngressMsg {
+                                                    slot,
+                                                    from,
+                                                    kind: RelayIngressKind::Ack(ack_hdr),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                V2PacketKind::RepairReq => {
+                                    if !cfg.no_repair {
+                                        if let Ok(req) = RepairReqPayload::decode(&plain_buf) {
+                                            batch.push(RelayIngressMsg {
+                                                slot,
+                                                from,
+                                                kind: RelayIngressKind::RepairReq(req),
+                                            });
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            },
+                            Err(WireV2Error::AuthFailed) => {
+                                stats.tamper_rejected += 1;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    hit_would_block = true;
+                    break;
+                }
+                Err(_) => {
+                    stats.recv_errors += 1;
+                    hit_would_block = true;
+                    break;
+                }
+            }
+        }
+        if count_measure {
+            stats.rx_busy_s += t_rx.elapsed().as_secs_f64();
+        }
+        if !batch.is_empty() && tx.send(batch).is_err() {
+            break;
+        }
+        if hit_would_block {
+            thread::sleep(Duration::from_micros(120));
+        }
+    }
+
+    stats
+}
+
+fn build_repair_plaintexts_for_worker(
+    seats: &mut [RelayCoordSeat],
+    dirty_slots: &mut Vec<usize>,
+    limit: usize,
+) -> Vec<(usize, Vec<u8>)> {
+    let flush_count = dirty_slots.len().min(limit);
+    let mut out = Vec::with_capacity(flush_count);
+    for slot in dirty_slots.drain(..flush_count) {
+        if let Some(st) = seats.get_mut(slot) {
+            st.in_dirty_repairs = false;
+            for rep in st.pending_repair_plaintexts.drain(..) {
+                out.push((slot, rep));
+            }
+        }
+    }
+    out
 }
 
 fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
@@ -1137,7 +1757,13 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
     let mut relay =
         InputRelay::new(server_cfg, limits).map_err(|e| format!("InputRelay::new failed: {e:?}"))?;
 
-    let mut seats: Vec<RelaySeatState> = Vec::with_capacity(active_rooms * RELAY_SEATS_PER_ROOM);
+    let seat_cap = active_rooms * RELAY_SEATS_PER_ROOM;
+    let mut seats: Vec<RelayCoordSeat> = Vec::with_capacity(seat_cap);
+    let mut tx_seats: [Vec<RelayTxSeatState>; RELAY_TX_WORKERS] = std::array::from_fn(|_| {
+        Vec::with_capacity(seat_cap / RELAY_TX_WORKERS + RELAY_SEATS_PER_ROOM)
+    });
+    let mut c2s_keys: Vec<[u8; 32]> = Vec::with_capacity(seat_cap);
+    let mut rx_windows: Vec<PacketNumberWindow> = Vec::with_capacity(seat_cap);
     for r in 0..active_rooms {
         let room_id = RoomId(r as u16);
         relay
@@ -1150,23 +1776,37 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
             let slot = r * RELAY_SEATS_PER_ROOM + s;
             let conn_id = CLIENT_CONN_ID_BASE + slot as u32;
             let keys = SessionKeys::from_psk(psk, &salt, conn_id);
-            seats.push(RelaySeatState {
+            c2s_keys.push(keys.c2s);
+            rx_windows.push(PacketNumberWindow::new());
+            seats.push(RelayCoordSeat {
                 session_idx: adm.session_idx,
-                conn_id,
                 room_idx: r,
                 addr: None,
-                keys,
-                rx_window: PacketNumberWindow::new(),
+                pending_repair_plaintexts: Vec::new(),
+                last_repair_sent: Vec::new(),
+                in_dirty_repairs: false,
+            });
+            let tx_seat = RelayTxSeatState {
+                conn_id,
+                addr: None,
+                s2c: keys.s2c,
+                h2e: keys.h2e,
                 next_tx_pn: 1,
                 aux_tx_pn: 1,
-                last_send_us: 0,
-                pending_repairs: Vec::new(),
-            });
+                last_send_us: None,
+            };
+            tx_seats[r % RELAY_TX_WORKERS].push(tx_seat);
         }
     }
 
     let mut room_histories: Vec<PublicationHistory128> =
         (0..active_rooms).map(|_| PublicationHistory128::new()).collect();
+    let mut dirty_repair_slots: [Vec<usize>; RELAY_TX_WORKERS] =
+        std::array::from_fn(|_| Vec::with_capacity(128));
+    let mut pending_addrs: [Vec<(usize, SocketAddr)>; RELAY_TX_WORKERS] =
+        std::array::from_fn(|_| Vec::new());
+    let mut pending_send_us: [Vec<(usize, u64, Instant)>; RELAY_TX_WORKERS] =
+        std::array::from_fn(|_| Vec::new());
 
     let socket = UdpSocket::bind(cfg.client_bind)
         .map_err(|e| format!("failed to bind relay socket {}: {e}", cfg.client_bind))?;
@@ -1174,10 +1814,40 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
         .set_nonblocking(true)
         .map_err(|e| format!("set_nonblocking relay socket: {e}"))?;
     let (act_rcv, act_snd) = configure_udp_buffers(&socket, cfg.so_rcvbuf, cfg.so_sndbuf);
+    let rx_socket = socket
+        .try_clone()
+        .map_err(|e| format!("try_clone relay socket: {e}"))?;
 
-    let mut recv_buf = [0u8; MAX_DATAGRAM_LEN + 64];
-    let mut plain_buf = Vec::with_capacity(MAX_DATAGRAM_LEN);
-    let mut seal_buf = Vec::with_capacity(MAX_DATAGRAM_LEN);
+    let mut tx_seats_iter = tx_seats.into_iter();
+    let tx0_seats = tx_seats_iter.next().unwrap_or_default();
+    let mut tx0_worker = RelayTxWorkerState {
+        socket: socket
+            .try_clone()
+            .map_err(|e| format!("try_clone tx0 relay socket: {e}"))?,
+        wire_version: cfg.wire_version,
+        seats: tx0_seats,
+        seal_buf: Vec::with_capacity(MAX_DATAGRAM_LEN),
+    };
+    let mut tx_job_txs = Vec::with_capacity(RELAY_TX_WORKERS - 1);
+    let mut tx_done_rxs = Vec::with_capacity(RELAY_TX_WORKERS - 1);
+    let mut tx_handles = Vec::with_capacity(RELAY_TX_WORKERS - 1);
+    for (idx, w_seats) in tx_seats_iter.enumerate() {
+        let w_sock = socket
+            .try_clone()
+            .map_err(|e| format!("try_clone tx{} relay socket: {e}", idx + 1))?;
+        let worker = RelayTxWorkerState {
+            socket: w_sock,
+            wire_version: cfg.wire_version,
+            seats: w_seats,
+            seal_buf: Vec::with_capacity(MAX_DATAGRAM_LEN),
+        };
+        let (job_tx, job_rx) = mpsc::channel::<Option<RelayTxJob>>();
+        let (done_tx, done_rx) = mpsc::channel::<RelayTxDone>();
+        let handle = thread::spawn(move || run_relay_tx_thread(worker, job_rx, done_tx));
+        tx_job_txs.push(job_tx);
+        tx_done_rxs.push(done_rx);
+        tx_handles.push(handle);
+    }
 
     let subslice_dt = Duration::from_secs_f64(1.0 / (30.0 * RELAY_SUBSLICES as f64));
     let rooms_per_slice = active_rooms.div_ceil(RELAY_SUBSLICES);
@@ -1185,6 +1855,23 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
     let run_start = Instant::now();
     let warmup_dur = Duration::from_secs(cfg.warmup_s);
     let total_dur = Duration::from_secs(cfg.duration_s);
+
+    let rx_stop = Arc::new(AtomicBool::new(false));
+    let rx_stop_clone = Arc::clone(&rx_stop);
+    let (rx_tx, rx_rx) = mpsc::channel::<Vec<RelayIngressMsg>>();
+    let rx_cfg = RelayRxConfig {
+        wire_version: cfg.wire_version,
+        no_repair: cfg.no_repair,
+        active_rooms,
+        run_start,
+        warmup_dur,
+        total_dur,
+    };
+    let rx_handle = thread::spawn(move || {
+        run_relay_rx_thread(rx_socket, rx_cfg, c2s_keys, rx_windows, rx_stop_clone, rx_tx)
+    });
+
+    let mut relay_started = false;
     let mut next_slice_at = run_start;
     let mut slice_idx = 0usize;
     let mut relay_tick = 1u64;
@@ -1192,26 +1879,75 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
 
     let mut tick_samples_ms: Vec<f64> = Vec::new();
     let mut total_busy_s = 0.0f64;
+    let mut tx_other_busy_s = [0.0f64; RELAY_TX_WORKERS - 1];
     let mut relay_decode_s = 0.0f64;
     let mut relay_seal_s = 0.0f64;
     let mut relay_send_s = 0.0f64;
     let mut tx_bytes = 0u64;
-    let mut rx_bytes = 0u64;
     let mut tx_dgrams = 0u64;
-    let mut rx_dgrams = 0u64;
     let mut send_errors = 0u64;
-    let mut recv_errors = 0u64;
-    let mut tamper_rejected = 0u64;
     let mut repairs_served = 0u64;
     let mut max_datagram_bytes = 0usize;
     let mut ticks_published_post = 0u64;
 
     while run_start.elapsed() < total_dur {
         let now = Instant::now();
+        if !relay_started {
+            {
+                let mut drain_ctx = RelayDrainCtx {
+                    rx_chan: &rx_rx,
+                    relay: &mut relay,
+                    seats: &mut seats,
+                    room_histories: &room_histories,
+                    dirty_repair_slots: &mut dirty_repair_slots,
+                    pending_addrs: &mut pending_addrs,
+                    pending_send_us: &mut pending_send_us,
+                    relay_tick,
+                    debounce_ticks: 4,
+                    allow_repairs: false,
+                };
+                drain_relay_rx_channel(&mut drain_ctx);
+            }
+            if seats.iter().any(|s| s.addr.is_some()) {
+                relay_started = true;
+                next_slice_at = Instant::now() + Duration::from_millis(66);
+            } else {
+                thread::sleep(Duration::from_micros(400));
+            }
+            continue;
+        }
         if now < next_slice_at {
-            let sleep_for = next_slice_at.saturating_duration_since(now);
-            if sleep_for > Duration::from_micros(300) {
-                std::thread::sleep((sleep_for - Duration::from_micros(150)).min(Duration::from_micros(500)));
+            let in_idle_measure = run_start.elapsed() >= warmup_dur;
+            let t_idle_rx = Instant::now();
+            let mut drain_ctx = RelayDrainCtx {
+                rx_chan: &rx_rx,
+                relay: &mut relay,
+                seats: &mut seats,
+                room_histories: &room_histories,
+                dirty_repair_slots: &mut dirty_repair_slots,
+                pending_addrs: &mut pending_addrs,
+                pending_send_us: &mut pending_send_us,
+                relay_tick,
+                debounce_ticks: 4,
+                allow_repairs: cfg.wire_version == 2 && !cfg.no_repair,
+            };
+            drain_relay_rx_channel(&mut drain_ctx);
+            if in_idle_measure {
+                let d = t_idle_rx.elapsed().as_secs_f64();
+                relay_decode_s += d;
+                total_busy_s += d;
+                current_tick_work_s += d;
+            }
+            let after_rx = Instant::now();
+            if after_rx < next_slice_at {
+                let sleep_for = next_slice_at.saturating_duration_since(after_rx);
+                if sleep_for > Duration::from_micros(250) {
+                    thread::sleep((sleep_for - Duration::from_micros(150)).min(Duration::from_micros(600)));
+                } else {
+                    while Instant::now() < next_slice_at {
+                        std::hint::spin_loop();
+                    }
+                }
             }
             continue;
         }
@@ -1224,140 +1960,39 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
         let t_slice = Instant::now();
 
         let t_rx = Instant::now();
-        for _ in 0..4096 {
-            match socket.recv_from(&mut recv_buf) {
-                Ok((n, from)) => {
-                    if in_measure {
-                        rx_bytes += n as u64;
-                        rx_dgrams += 1;
-                    }
-                    let raw = &recv_buf[..n];
-                    if cfg.wire_version == 1 {
-                        if let Ok(hdr) = peek_header(raw) {
-                            if hdr.kind == PacketKind::Input && raw.len() >= 18 {
-                                let seat_raw = u16::from_le_bytes([raw[16], raw[17]]) as usize;
-                                let room_idx = usize::from(hdr.room.0);
-                                let slot = room_idx * RELAY_SEATS_PER_ROOM + seat_raw;
-                                if let Some(st) = seats.get_mut(slot) {
-                                    if st.addr != Some(from) {
-                                        st.addr = Some(from);
-                                        let _ = relay.set_endpoint(st.session_idx, from);
-                                    }
-                                    let _ = relay.ingest_datagram(st.session_idx, raw);
-                                }
-                            }
-                        }
-                    } else {
-                        let Ok((_, conn_id)) = peek_v2_conn_id(raw) else {
-                            continue;
-                        };
-                        let slot = conn_id.saturating_sub(CLIENT_CONN_ID_BASE) as usize;
-                        let Some(st) = seats.get_mut(slot) else {
-                            continue;
-                        };
-                        let rx_key = st.keys.c2s;
-                        match open_v2_datagram(
-                            raw,
-                            NonceDirection::ClientToServer,
-                            &rx_key,
-                            &mut st.rx_window,
-                            &mut plain_buf,
-                        ) {
-                            Ok(hdr) => {
-                                if st.addr != Some(from) {
-                                    st.addr = Some(from);
-                                    let _ = relay.set_endpoint(st.session_idx, from);
-                                }
-                                match hdr.kind {
-                                    V2PacketKind::Input => {
-                                        if plain_buf.len() >= 16 && plain_buf[0..4] == INPUT_MAGIC {
-                                            st.last_send_us = u64::from_le_bytes([
-                                                plain_buf[8],
-                                                plain_buf[9],
-                                                plain_buf[10],
-                                                plain_buf[11],
-                                                plain_buf[12],
-                                                plain_buf[13],
-                                                plain_buf[14],
-                                                plain_buf[15],
-                                            ]);
-                                            let _ = relay
-                                                .ingest_datagram(st.session_idx, &plain_buf[16..]);
-                                        }
-                                    }
-                                    V2PacketKind::Ack => {
-                                        if !cfg.no_repair {
-                                            if let Ok(ack_hdr) =
-                                                DownlinkRepairHeader::from_bytes(&plain_buf)
-                                            {
-                                                let hist = &room_histories[st.room_idx];
-                                                if let Some((rtick, outcome)) =
-                                                    hist.request_from_header(&ack_hdr)
-                                                {
-                                                    let tx_k = st.keys.h2e;
-                                                    let _ = queue_repairs_from_outcome(
-                                                        hist,
-                                                        rtick,
-                                                        ack_hdr.parts_mask,
-                                                        outcome,
-                                                        RepairTarget {
-                                                            conn_id: st.conn_id,
-                                                            tx_key: &tx_k,
-                                                            next_pn: &mut st.aux_tx_pn,
-                                                            pending_repairs: &mut st.pending_repairs,
-                                                        },
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                    V2PacketKind::RepairReq => {
-                                        if !cfg.no_repair {
-                                            if let Ok(req) = RepairReqPayload::decode(&plain_buf) {
-                                                let hist = &room_histories[st.room_idx];
-                                                let tx_k = st.keys.h2e;
-                                                for entry in req.entries.into_iter().take(8) {
-                                                    let outcome = hist.request_from_received(
-                                                        entry.tick,
-                                                        entry.held_parts_mask,
-                                                    );
-                                                    let _ = queue_repairs_from_outcome(
-                                                        hist,
-                                                        entry.tick,
-                                                        entry.held_parts_mask,
-                                                        outcome,
-                                                        RepairTarget {
-                                                            conn_id: st.conn_id,
-                                                            tx_key: &tx_k,
-                                                            next_pn: &mut st.aux_tx_pn,
-                                                            pending_repairs: &mut st.pending_repairs,
-                                                        },
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            Err(WireV2Error::AuthFailed) => {
-                                tamper_rejected += 1;
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    recv_errors += 1;
-                    break;
-                }
-            }
+        {
+            let mut drain_ctx = RelayDrainCtx {
+                rx_chan: &rx_rx,
+                relay: &mut relay,
+                seats: &mut seats,
+                room_histories: &room_histories,
+                dirty_repair_slots: &mut dirty_repair_slots,
+                pending_addrs: &mut pending_addrs,
+                pending_send_us: &mut pending_send_us,
+                relay_tick,
+                debounce_ticks: 4,
+                allow_repairs: cfg.wire_version == 2 && !cfg.no_repair,
+            };
+            drain_relay_rx_channel(&mut drain_ctx);
         }
         if in_measure {
             relay_decode_s += t_rx.elapsed().as_secs_f64();
         }
 
+        let repair_p: [Vec<(usize, Vec<u8>)>; RELAY_TX_WORKERS] = if cfg.wire_version == 2 && !cfg.no_repair {
+            std::array::from_fn(|w| {
+                build_repair_plaintexts_for_worker(
+                    &mut seats,
+                    &mut dirty_repair_slots[w],
+                    RELAY_REPAIR_FLUSH_PER_SLICE_PER_WORKER,
+                )
+            })
+        } else {
+            std::array::from_fn(|_| Vec::new())
+        };
+
+        let mut rooms_by_worker: [Vec<RelayTxRoomWork>; RELAY_TX_WORKERS] =
+            std::array::from_fn(|_| Vec::with_capacity(rooms_per_slice / RELAY_TX_WORKERS + 1));
         let room_start = slice_idx * rooms_per_slice;
         let room_end = (room_start + rooms_per_slice).min(active_rooms);
         for (r, room_hist) in room_histories
@@ -1380,116 +2015,69 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
             if cfg.wire_version == 2 && !cfg.no_repair && !parts.is_empty() {
                 room_hist.record_tick(relay_tick as u32, parts.clone());
             }
+            let work = RelayTxRoomWork {
+                room_idx: r,
+                emit_control: cfg.wire_version == 2 && ((relay_tick as usize + r) % 60 == 0),
+                parts,
+            };
+            rooms_by_worker[r % RELAY_TX_WORKERS].push(work);
+        }
 
-            let seat_base = r * RELAY_SEATS_PER_ROOM;
-            for st in &mut seats[seat_base..seat_base + RELAY_SEATS_PER_ROOM] {
-                let Some(endpoint) = st.addr else {
-                    continue;
-                };
-                for part in &parts {
-                    if cfg.wire_version == 1 {
-                        if part.len() > max_datagram_bytes {
-                            max_datagram_bytes = part.len();
-                        }
-                        let t_snd = Instant::now();
-                        match socket.send_to(part, endpoint) {
-                            Ok(n) => {
-                                if in_measure {
-                                    tx_bytes += n as u64;
-                                    tx_dgrams += 1;
-                                }
-                            }
-                            Err(_) => {
-                                send_errors += 1;
-                            }
-                        }
-                        if in_measure {
-                            relay_send_s += t_snd.elapsed().as_secs_f64();
-                        }
-                    } else {
-                        let pn = st.next_tx_pn;
-                        let t_s = Instant::now();
-                        let sealed_ok = seal_v2_datagram(
-                            V2PacketKind::Bundle,
-                            st.conn_id,
-                            pn,
-                            NonceDirection::ServerToClient,
-                            &st.keys.s2c,
-                            part,
-                            &mut seal_buf,
-                        )
-                        .is_ok();
-                        if in_measure {
-                            relay_seal_s += t_s.elapsed().as_secs_f64();
-                        }
-                        if sealed_ok {
-                            st.next_tx_pn = st.next_tx_pn.saturating_add(1);
-                            if seal_buf.len() > max_datagram_bytes {
-                                max_datagram_bytes = seal_buf.len();
-                            }
-                            let t_snd = Instant::now();
-                            match socket.send_to(&seal_buf, endpoint) {
-                                Ok(n) => {
-                                    if in_measure {
-                                        tx_bytes += n as u64;
-                                        tx_dgrams += 1;
-                                    }
-                                }
-                                Err(_) => {
-                                    send_errors += 1;
-                                }
-                            }
-                            if in_measure {
-                                relay_send_s += t_snd.elapsed().as_secs_f64();
-                            }
-                        }
-                    }
-                }
-                for rep in st.pending_repairs.drain(..) {
-                    let t_snd = Instant::now();
-                    match socket.send_to(&rep, endpoint) {
-                        Ok(n) => {
-                            repairs_served += 1;
-                            if in_measure {
-                                tx_bytes += n as u64;
-                                tx_dgrams += 1;
-                            }
-                        }
-                        Err(_) => {
-                            send_errors += 1;
-                        }
-                    }
-                    if in_measure {
-                        relay_send_s += t_snd.elapsed().as_secs_f64();
-                    }
-                }
-                if cfg.wire_version == 2 && relay_tick % 15 == 0 {
-                    let t_s = Instant::now();
-                    let pong = encode_control_pong(st.last_send_us, [0.0, 0.0, 0.0], None);
-                    let pn = st.aux_tx_pn;
-                    let sealed_ok = seal_v2_datagram(
-                        V2PacketKind::Control,
-                        st.conn_id,
-                        pn,
-                        NonceDirection::HostToEdge,
-                        &st.keys.h2e,
-                        &pong,
-                        &mut seal_buf,
-                    )
-                    .is_ok();
-                    if in_measure {
-                        relay_seal_s += t_s.elapsed().as_secs_f64();
-                    }
-                    if sealed_ok {
-                        st.aux_tx_pn = st.aux_tx_pn.saturating_add(1);
-                        let t_snd = Instant::now();
-                        let _ = socket.send_to(&seal_buf, endpoint);
-                        if in_measure {
-                            relay_send_s += t_snd.elapsed().as_secs_f64();
-                        }
-                    }
-                }
+        let mut jobs_iter = rooms_by_worker
+            .into_iter()
+            .zip(repair_p)
+            .enumerate()
+            .map(|(w, (rooms, repair_plaintexts))| RelayTxJob {
+                in_measure,
+                count_repairs_only: false,
+                rooms,
+                addr_updates: core::mem::take(&mut pending_addrs[w]),
+                send_us_updates: core::mem::take(&mut pending_send_us[w]),
+                repair_plaintexts,
+            });
+        let job0 = jobs_iter.next().unwrap_or(RelayTxJob {
+            in_measure,
+            count_repairs_only: false,
+            rooms: Vec::new(),
+            addr_updates: Vec::new(),
+            send_us_updates: Vec::new(),
+            repair_plaintexts: Vec::new(),
+        });
+        let mut remote_sent = [false; RELAY_TX_WORKERS - 1];
+        for (i, job) in jobs_iter.enumerate() {
+            remote_sent[i] = tx_job_txs[i].send(Some(job)).is_ok();
+        }
+        let done0 = execute_relay_tx_job(&mut tx0_worker, job0);
+        let mut dones = Vec::with_capacity(RELAY_TX_WORKERS);
+        dones.push(done0);
+        for (i, &was_sent) in remote_sent.iter().enumerate() {
+            let done_w = if was_sent {
+                tx_done_rxs[i].recv().unwrap_or_default()
+            } else {
+                RelayTxDone::default()
+            };
+            if in_measure {
+                tx_other_busy_s[i] += done_w.busy_s;
             }
+            dones.push(done_w);
+        }
+
+        let mut max_seal_s = 0.0f64;
+        let mut max_send_s = 0.0f64;
+        for d in dones {
+            repairs_served += d.repairs_served;
+            send_errors += d.send_errors;
+            max_datagram_bytes = max_datagram_bytes.max(d.max_datagram_bytes);
+            if in_measure {
+                tx_bytes += d.tx_bytes;
+                tx_dgrams += d.tx_dgrams;
+                max_seal_s = max_seal_s.max(d.seal_s);
+                max_send_s = max_send_s.max(d.send_s);
+            }
+        }
+        if in_measure {
+            relay_seal_s += max_seal_s;
+            relay_send_s += max_send_s;
         }
 
         let slice_work_s = t_slice.elapsed().as_secs_f64();
@@ -1512,75 +2100,102 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
 
     if cfg.wire_version == 2 && !cfg.no_repair {
         let drain_start = Instant::now();
-        while drain_start.elapsed() < Duration::from_millis(300) {
-            for _ in 0..4096 {
-                let Ok((n, _from)) = socket.recv_from(&mut recv_buf) else {
-                    break;
+        let mut drain_round = relay_tick.saturating_add(1);
+        while drain_start.elapsed() < Duration::from_millis(650) {
+            {
+                let mut drain_ctx = RelayDrainCtx {
+                    rx_chan: &rx_rx,
+                    relay: &mut relay,
+                    seats: &mut seats,
+                    room_histories: &room_histories,
+                    dirty_repair_slots: &mut dirty_repair_slots,
+                    pending_addrs: &mut pending_addrs,
+                    pending_send_us: &mut pending_send_us,
+                    relay_tick: drain_round,
+                    debounce_ticks: 1,
+                    allow_repairs: true,
                 };
-                let Ok((_, conn_id)) = peek_v2_conn_id(&recv_buf[..n]) else {
-                    continue;
-                };
-                let slot = conn_id.saturating_sub(CLIENT_CONN_ID_BASE) as usize;
-                let Some(st) = seats.get_mut(slot) else {
-                    continue;
-                };
-                let rx_key = st.keys.c2s;
-                if let Ok(hdr) = open_v2_datagram(
-                    &recv_buf[..n],
-                    NonceDirection::ClientToServer,
-                    &rx_key,
-                    &mut st.rx_window,
-                    &mut plain_buf,
-                ) {
-                    if hdr.kind == V2PacketKind::RepairReq {
-                        if let Ok(req) = RepairReqPayload::decode(&plain_buf) {
-                            let hist = &room_histories[st.room_idx];
-                            let tx_k = st.keys.h2e;
-                            for entry in req.entries.into_iter().take(8) {
-                                let outcome =
-                                    hist.request_from_received(entry.tick, entry.held_parts_mask);
-                                let _ = queue_repairs_from_outcome(
-                                    hist,
-                                    entry.tick,
-                                    entry.held_parts_mask,
-                                    outcome,
-                                    RepairTarget {
-                                        conn_id: st.conn_id,
-                                        tx_key: &tx_k,
-                                        next_pn: &mut st.aux_tx_pn,
-                                        pending_repairs: &mut st.pending_repairs,
-                                    },
-                                );
-                            }
-                        }
+                drain_relay_rx_channel(&mut drain_ctx);
+            }
+            let repair_batch: [Vec<(usize, Vec<u8>)>; RELAY_TX_WORKERS] =
+                std::array::from_fn(|w| {
+                    build_repair_plaintexts_for_worker(
+                        &mut seats,
+                        &mut dirty_repair_slots[w],
+                        RELAY_REPAIR_FLUSH_PER_SLICE_PER_WORKER * 2,
+                    )
+                });
+            if repair_batch.iter().any(|r| !r.is_empty()) {
+                let mut jobs_iter = repair_batch.into_iter().enumerate().map(|(w, repair_plaintexts)| RelayTxJob {
+                    in_measure: false,
+                    count_repairs_only: true,
+                    rooms: Vec::new(),
+                    addr_updates: core::mem::take(&mut pending_addrs[w]),
+                    send_us_updates: Vec::new(),
+                    repair_plaintexts,
+                });
+                let job0 = jobs_iter.next().unwrap_or(RelayTxJob {
+                    in_measure: false,
+                    count_repairs_only: true,
+                    rooms: Vec::new(),
+                    addr_updates: Vec::new(),
+                    send_us_updates: Vec::new(),
+                    repair_plaintexts: Vec::new(),
+                });
+                let mut remote_sent = [false; RELAY_TX_WORKERS - 1];
+                for (i, job) in jobs_iter.enumerate() {
+                    remote_sent[i] = tx_job_txs[i].send(Some(job)).is_ok();
+                }
+                let d0 = execute_relay_tx_job(&mut tx0_worker, job0);
+                repairs_served += d0.repairs_served;
+                for (i, &was_sent) in remote_sent.iter().enumerate() {
+                    if was_sent {
+                        repairs_served += tx_done_rxs[i].recv().unwrap_or_default().repairs_served;
                     }
                 }
             }
-            for st in &mut seats {
-                if let Some(ep) = st.addr {
-                    for rep in st.pending_repairs.drain(..) {
-                        if socket.send_to(&rep, ep).is_ok() {
-                            repairs_served += 1;
-                        }
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_micros(500));
+            drain_round = drain_round.saturating_add(1);
+            thread::sleep(Duration::from_millis(2));
         }
     }
 
+    for tx in tx_job_txs {
+        let _ = tx.send(None);
+    }
+    for h in tx_handles {
+        let _ = h.join();
+    }
+    rx_stop.store(true, Ordering::Relaxed);
+    let rx_stats = rx_handle.join().unwrap_or(RelayRxStats {
+        rx_bytes: 0,
+        rx_dgrams: 0,
+        recv_errors: 0,
+        tamper_rejected: 0,
+        rx_busy_s: 0.0,
+    });
+
     let measure_s = cfg.duration_s.saturating_sub(cfg.warmup_s).max(1) as f64;
-    let cpu_busy_pct = (total_busy_s / measure_s) * 100.0;
+    let tx0_busy_pct = (total_busy_s / measure_s) * 100.0;
+    let tx1_busy_pct = (tx_other_busy_s[0] / measure_s) * 100.0;
+    let tx2_busy_pct = (tx_other_busy_s[1] / measure_s) * 100.0;
+    let tx3_busy_pct = (tx_other_busy_s[2] / measure_s) * 100.0;
+    let rx_busy_pct = (rx_stats.rx_busy_s / measure_s) * 100.0;
+    let cpu_thread_busy_pct = tx0_busy_pct
+        .max(tx1_busy_pct)
+        .max(tx2_busy_pct)
+        .max(tx3_busy_pct)
+        .max(rx_busy_pct);
     let active_endpoints = seats.iter().filter(|s| s.addr.is_some()).count();
     let tick_stats = StatsMs::from_samples(&tick_samples_ms);
 
-    let relay_limiter = if relay_seal_s >= relay_decode_s && relay_seal_s >= relay_send_s {
-        "seal"
-    } else if relay_decode_s >= relay_send_s {
-        "decoder"
-    } else {
-        "socket_send"
-    };
+    let relay_limiter =
+        if relay_seal_s >= relay_decode_s && relay_seal_s >= relay_send_s && relay_seal_s >= rx_stats.rx_busy_s {
+            "seal"
+        } else if relay_send_s >= relay_decode_s && relay_send_s >= rx_stats.rx_busy_s {
+            "socket_send"
+        } else {
+            "decoder"
+        };
 
     let mut report = NetbenchReport::new(
         "edge",
@@ -1590,8 +2205,16 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
         cfg.duration_s,
         cfg.warmup_s,
     );
-    report.question1_limiter.io_busy_pct = ((relay_decode_s + relay_send_s) / measure_s) * 100.0;
-    report.question1_limiter.cpu_thread_busy_pct = cpu_busy_pct;
+    report.question1_limiter.io_busy_pct =
+        ((relay_decode_s + relay_send_s).max(rx_stats.rx_busy_s) / measure_s) * 100.0;
+    report.question1_limiter.worker_busy_pct = vec![
+        rx_busy_pct,
+        tx0_busy_pct,
+        tx1_busy_pct,
+        tx2_busy_pct,
+        tx3_busy_pct,
+    ];
+    report.question1_limiter.cpu_thread_busy_pct = cpu_thread_busy_pct;
     report.question1_limiter.limiter_tag = relay_limiter.to_string();
 
     report.question2_tuning.so_rcvbuf_requested = cfg.so_rcvbuf;
@@ -1599,24 +2222,24 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
     report.question2_tuning.so_sndbuf_requested = cfg.so_sndbuf;
     report.question2_tuning.so_sndbuf_actual = act_snd;
     report.question2_tuning.pacing_mode = format!(
-        "relay-5k-v{}-paced-{}slices",
-        cfg.wire_version, RELAY_SUBSLICES
+        "relay-5k-v{}-1rx{}tx-{}slices",
+        cfg.wire_version, RELAY_TX_WORKERS, RELAY_SUBSLICES
     );
-    report.question2_tuning.worker_count = 1;
+    report.question2_tuning.worker_count = RELAY_TX_WORKERS + 1;
     report.question2_tuning.wire_version = cfg.wire_version;
     report.question2_tuning.repair_enabled = !cfg.no_repair && cfg.wire_version == 2;
 
     report.question3_limits.tx_bytes_per_s = (tx_bytes as f64) / measure_s;
-    report.question3_limits.rx_bytes_per_s = (rx_bytes as f64) / measure_s;
+    report.question3_limits.rx_bytes_per_s = (rx_stats.rx_bytes as f64) / measure_s;
     report.question3_limits.tx_datagrams_per_s = (tx_dgrams as f64) / measure_s;
-    report.question3_limits.rx_datagrams_per_s = (rx_dgrams as f64) / measure_s;
+    report.question3_limits.rx_datagrams_per_s = (rx_stats.rx_dgrams as f64) / measure_s;
     report.question3_limits.max_datagram_bytes = max_datagram_bytes;
     report.question3_limits.ops_per_s = (tx_dgrams as f64) / measure_s;
     report.question3_limits.estimated_core_cost = ((tx_dgrams as f64) / measure_s) * 3.0e-6;
 
     report.question4_errors.send_errors = send_errors;
-    report.question4_errors.recv_errors = recv_errors;
-    report.question4_errors.tamper_rejected = tamper_rejected;
+    report.question4_errors.recv_errors = rx_stats.recv_errors;
+    report.question4_errors.tamper_rejected = rx_stats.tamper_rejected;
     report.question4_errors.repairs_served = repairs_served;
 
     report.question6_assumptions.notes.push(format!(
@@ -1628,7 +2251,7 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
     ));
 
     report.question7_happened.datagrams_sent = tx_dgrams;
-    report.question7_happened.datagrams_received = rx_dgrams;
+    report.question7_happened.datagrams_received = rx_stats.rx_dgrams;
     report.question7_happened.ticks_published = ticks_published_post;
     report.question7_happened.encoded_bytes_consumed = tx_bytes;
 

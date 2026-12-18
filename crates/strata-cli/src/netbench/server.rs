@@ -926,6 +926,7 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
     let mut kf_chunk_cursor = 0usize;
     let mut oracle_cursor = 0usize;
     let mut latest_kf_meta: Option<(u32, [u8; 32])> = None;
+    let mut pending_kf_broadcast: Option<(Vec<u8>, usize)> = None;
     let mut pending_oracle_snap: Option<PendingOracleSnapshot> = None;
 
     while run_start.elapsed() < total_dur {
@@ -1144,7 +1145,8 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
                 tx_dgrams_total += res.tx_dgrams;
             }
 
-            if (net_tick == 5 || net_tick % keyframe_period_ticks == 0) && !admitted_peers.is_empty() {
+            if (net_tick == 4 || net_tick % keyframe_period_ticks == 0) && !admitted_peers.is_empty()
+            {
                 if snap.world().state_hash() != world.state_hash() {
                     keyframe_hash_mismatches += 1;
                 }
@@ -1152,7 +1154,15 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
                     build_keyframe_payload(net_tick, &bodies, &mut kf_chunk_cursor)
                 {
                     latest_kf_meta = Some((net_tick, expected_kf_digest));
-                    for &conn_id in &admitted_peers {
+                    pending_kf_broadcast = Some((kf_payload, 0));
+                }
+            }
+
+            if let Some((kf_payload, mut cursor)) = pending_kf_broadcast.take() {
+                if !admitted_peers.is_empty() {
+                    let batch_limit = 64usize;
+                    let mut sent_this_tick = 0usize;
+                    for &conn_id in admitted_peers.iter().skip(cursor) {
                         let outcome =
                             transport.send_to_peer(conn_id, V2PacketKind::Keyframe, &kf_payload);
                         if outcome.err.is_some() {
@@ -1163,6 +1173,14 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
                             *peer_tx_bytes_post.entry(conn_id).or_insert(0) +=
                                 outcome.bytes_sent as u64;
                         }
+                        cursor += 1;
+                        sent_this_tick += 1;
+                        if sent_this_tick >= batch_limit {
+                            break;
+                        }
+                    }
+                    if cursor < admitted_peers.len() {
+                        pending_kf_broadcast = Some((kf_payload, cursor));
                     }
                 }
             }
@@ -1401,7 +1419,7 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
         "encoder_busy_max_pct reports parallel encode_tick wall time as % of measurement window (upper bound on slowest worker); encoder_busy_mean_pct divides wall time by worker_count (lower-bound per-worker mean)".to_string(),
     );
     report.question6_assumptions.notes.push(
-        "out-of-band Control pong oracle verification metadata (~177 B at 2 Hz) is excluded from game downlink bandwidth accounting".to_string(),
+        "out-of-band Control pong oracle verification metadata (~177 B at 2 Hz) is excluded from both game downlink bandwidth accounting and server_tick_total_ms".to_string(),
     );
 
     report.question7_happened.datagrams_sent = tx_dgrams_total;
