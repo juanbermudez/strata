@@ -916,6 +916,16 @@ impl World {
             self.next_input_seq += 1;
         }
         scratch.units[Phase::Admit as usize] += captures.len() as u32;
+        let jump_reset: Vec<u32> = self
+            .body_intents
+            .iter()
+            .filter_map(|(idx, intent)| intent.jump.then_some(idx))
+            .collect();
+        for idx in jump_reset {
+            if let Some(intent) = self.body_intents.get_mut(idx) {
+                intent.jump = false;
+            }
+        }
         if !inputs.body_intents.is_empty() {
             let mut sorted = inputs.body_intents.clone();
             sorted.sort_by_key(|(e, _)| *e);
@@ -1238,7 +1248,7 @@ impl World {
             .cols
             .character
             .iter()
-            .filter(|(i, _)| !self.cols.behavior.contains(*i))
+            .filter(|(i, _)| !self.cols.behavior.contains(*i) && !self.body_intents.contains(*i))
             .map(|(i, c)| (i, c.move_speed))
             .collect();
         for (i, speed) in free {
