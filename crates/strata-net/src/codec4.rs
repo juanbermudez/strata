@@ -835,21 +835,42 @@ pub struct Codec4Session {
     pub heartbeat_ticks: u32,
     acked_kinematics: BTreeMap<u16, PredictorKinematics>,
     acked_escape_tick: BTreeMap<u16, u32>,
-    acked_aim: BTreeMap<u16, (f32, f32)>,
-    acked_heat: BTreeMap<u16, [u8; 4]>,
-    acked_parts: BTreeMap<u16, u32>,
-    acked_occupancy: BTreeMap<u16, Bitboard64<Planar8x8>>,
+    acked_aim: BTreeMap<u16, (u32, (f32, f32))>,
+    acked_heat: BTreeMap<u16, (u32, [u8; 4])>,
+    acked_parts: BTreeMap<u16, (u32, u32)>,
+    acked_occupancy: BTreeMap<u16, (u32, Bitboard64<Planar8x8>)>,
     latest_heat: BTreeMap<u16, [u8; 4]>,
     latest_parts: BTreeMap<u16, u32>,
-    latest_sent_kinematics: BTreeMap<u16, PredictorKinematics>,
     true_motion: BTreeMap<u16, TrueMotionSample>,
     pending_sent: BTreeMap<u32, PendingTickSnapshot>,
     highest_ack_tick: u32,
     has_ack: bool,
     rx_kinematics: BTreeMap<u16, PredictorKinematics>,
+    rx_anchor_kinematics: BTreeMap<u16, PredictorKinematics>,
+    rx_pose_tick: BTreeMap<u16, u32>,
+    rx_aim_tick: BTreeMap<u16, u32>,
+    rx_aim: BTreeMap<u16, (f32, f32)>,
+    rx_heat_tick: BTreeMap<u16, u32>,
+    rx_parts_tick: BTreeMap<u16, u32>,
+    rx_occ_tick: BTreeMap<u16, u32>,
     last_decoded_tick: Option<u32>,
     pub grounded_delta_count: u64,
     pub escape_pose_count: u64,
+}
+
+enum ParsedPose {
+    None,
+    Escape([u8; 10]),
+    Delta([u8; 6]),
+}
+
+struct ParsedBodyRecord {
+    body_id: u16,
+    grounded: bool,
+    pose: ParsedPose,
+    aim: Option<(f32, f32)>,
+    heat: Option<[u8; 4]>,
+    parts: Option<u32>,
 }
 
 impl Codec4Session {
@@ -876,7 +897,7 @@ impl Codec4Session {
         for &sent_tick in self.pending_sent.keys() {
             if ack_hdr.acks_tick(sent_tick) {
                 confirmed_ticks.push(sent_tick);
-            } else if sent_tick < self.highest_ack_tick {
+            } else if sent_tick.saturating_add(32) < self.highest_ack_tick {
                 dropped_ticks.push(sent_tick);
             }
         }
@@ -888,7 +909,7 @@ impl Codec4Session {
                         let advance = self
                             .acked_kinematics
                             .get(&body_id)
-                            .is_none_or(|cur| kin.last_pose_tick >= cur.last_pose_tick);
+                            .is_none_or(|cur| cur.last_pose_tick < kin.last_pose_tick);
                         if advance {
                             self.acked_kinematics.insert(body_id, kin);
                         }
@@ -896,23 +917,47 @@ impl Codec4Session {
                             && self
                                 .acked_escape_tick
                                 .get(&body_id)
-                                .is_none_or(|&prev| sent_tick >= prev)
+                                .is_none_or(|&prev| sent_tick > prev)
                         {
                             self.acked_escape_tick.insert(body_id, sent_tick);
                         }
                     }
                     if let Some(aim) = upd.aim {
-                        self.acked_aim.insert(body_id, aim);
+                        if self
+                            .acked_aim
+                            .get(&body_id)
+                            .is_none_or(|&(cur_t, _)| sent_tick > cur_t)
+                        {
+                            self.acked_aim.insert(body_id, (sent_tick, aim));
+                        }
                     }
                     if let Some(heat) = upd.heat {
-                        self.acked_heat.insert(body_id, heat);
+                        if self
+                            .acked_heat
+                            .get(&body_id)
+                            .is_none_or(|&(cur_t, _)| sent_tick > cur_t)
+                        {
+                            self.acked_heat.insert(body_id, (sent_tick, heat));
+                        }
                     }
                     if let Some(parts) = upd.parts {
-                        self.acked_parts.insert(body_id, parts);
+                        if self
+                            .acked_parts
+                            .get(&body_id)
+                            .is_none_or(|&(cur_t, _)| sent_tick > cur_t)
+                        {
+                            self.acked_parts.insert(body_id, (sent_tick, parts));
+                        }
                     }
                 }
                 for (structure_id, bb) in snap.occupancy {
-                    self.acked_occupancy.insert(structure_id, bb);
+                    if self
+                        .acked_occupancy
+                        .get(&structure_id)
+                        .is_none_or(|&(cur_t, _)| sent_tick > cur_t)
+                    {
+                        self.acked_occupancy.insert(structure_id, (sent_tick, bb));
+                    }
                 }
             }
         }
@@ -920,18 +965,6 @@ impl Codec4Session {
         for dropped in dropped_ticks {
             self.pending_sent.remove(&dropped);
         }
-    }
-
-    fn has_in_flight_pose(&self, body_id: u16) -> bool {
-        let acked_pose_tick = self
-            .acked_kinematics
-            .get(&body_id)
-            .map(|k| k.last_pose_tick)
-            .unwrap_or(0);
-        self.pending_sent.iter().any(|(&sent_tick, snap)| {
-            sent_tick > acked_pose_tick
-                && snap.bodies.get(&body_id).is_some_and(|u| u.pose.is_some())
-        })
     }
 
     fn update_true_motion_jerk(
@@ -1018,15 +1051,11 @@ impl Codec4Session {
 
             let acked_anchor = self.acked_kinematics.get(&body_id).copied();
             let has_acked_anchor = acked_anchor.is_some();
-            let in_flight_pose = self.has_in_flight_pose(body_id);
+            let acked_pose_tick = acked_anchor.map(|k| k.last_pose_tick);
 
             let pred_acked = acked_anchor.map(|anchor| {
                 let steps = input.tick.saturating_sub(anchor.last_pose_tick);
                 anchor.step_n_ticks(steps, input.dt_s)
-            });
-            let pred_latest = self.latest_sent_kinematics.get(&body_id).map(|k| {
-                let steps = input.tick.saturating_sub(k.last_pose_tick);
-                k.step_n_ticks(steps, input.dt_s)
             });
 
             let dist = target.distance_to_point(input.observer_pos);
@@ -1036,16 +1065,27 @@ impl Codec4Session {
             let err_acked = pred_acked
                 .map(|p| target.position_error_m(&p.sample))
                 .unwrap_or(f32::INFINITY);
-            let err_latest = pred_latest
-                .map(|p| target.position_error_m(&p.sample))
-                .unwrap_or(err_acked);
-            let worst_pos_err = if in_flight_pose {
-                err_acked.max(err_latest)
-            } else {
-                err_acked
-            };
+            let mut worst_pos_err = err_acked;
+            let mut in_flight_pose = false;
+            let mut grounded_changed =
+                pred_acked.is_none_or(|p| target.grounded != p.sample.grounded);
 
-            let grounded_changed = pred_acked.is_none_or(|p| target.grounded != p.sample.grounded);
+            for (&sent_tick, snap) in &self.pending_sent {
+                if acked_pose_tick.is_none_or(|t| sent_tick > t) {
+                    if let Some((kin, _)) = snap.bodies.get(&body_id).and_then(|u| u.pose) {
+                        in_flight_pose = true;
+                        let steps = input.tick.saturating_sub(kin.last_pose_tick);
+                        let pred = kin.step_n_ticks(steps, input.dt_s);
+                        let err = target.position_error_m(&pred.sample);
+                        if err > worst_pos_err {
+                            worst_pos_err = err;
+                        }
+                        if target.grounded != pred.sample.grounded {
+                            grounded_changed = true;
+                        }
+                    }
+                }
+            }
 
             let heartbeat_due = self.heartbeat_ticks > 0
                 && self
@@ -1060,8 +1100,10 @@ impl Codec4Session {
                 || grounded_changed
                 || worst_pos_err > eps;
 
-            let acked_aim = self.acked_aim.get(&body_id).copied();
-            let want_aim = match acked_aim {
+            let acked_aim_entry = self.acked_aim.get(&body_id).copied();
+            let acked_aim_tick = acked_aim_entry.map(|(t, _)| t);
+            let acked_aim = acked_aim_entry.map(|(_, v)| v);
+            let mut want_aim = match acked_aim {
                 None => true,
                 Some((ay, ap)) => {
                     input.force_resync
@@ -1069,15 +1111,51 @@ impl Codec4Session {
                         || angle_error_rad(target.pitch, ap) > CODEC4_AIM_EPSILON_RAD
                 }
             };
+            if !want_aim {
+                for (&sent_tick, snap) in &self.pending_sent {
+                    if acked_aim_tick.is_none_or(|t| sent_tick > t) {
+                        if let Some((iy, ip)) = snap.bodies.get(&body_id).and_then(|u| u.aim) {
+                            if angle_error_rad(target.yaw, iy) > CODEC4_AIM_EPSILON_RAD
+                                || angle_error_rad(target.pitch, ip) > CODEC4_AIM_EPSILON_RAD
+                            {
+                                want_aim = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
 
             let desired_heat = self.latest_heat.get(&body_id).copied();
+            let acked_heat_entry = self.acked_heat.get(&body_id).copied();
+            let acked_heat_tick = acked_heat_entry.map(|(t, _)| t);
             let want_heat = desired_heat.is_some_and(|bins| {
-                input.force_resync || self.acked_heat.get(&body_id).copied() != Some(bins)
+                input.force_resync
+                    || acked_heat_entry.map(|(_, v)| v) != Some(bins)
+                    || self.pending_sent.iter().any(|(&sent_tick, snap)| {
+                        acked_heat_tick.is_none_or(|t| sent_tick > t)
+                            && snap
+                                .bodies
+                                .get(&body_id)
+                                .and_then(|u| u.heat)
+                                .is_some_and(|v| v != bins)
+                    })
             });
 
             let desired_parts = self.latest_parts.get(&body_id).copied();
+            let acked_parts_entry = self.acked_parts.get(&body_id).copied();
+            let acked_parts_tick = acked_parts_entry.map(|(t, _)| t);
             let want_parts = desired_parts.is_some_and(|mask| {
-                input.force_resync || self.acked_parts.get(&body_id).copied() != Some(mask)
+                input.force_resync
+                    || acked_parts_entry.map(|(_, v)| v) != Some(mask)
+                    || self.pending_sent.iter().any(|(&sent_tick, snap)| {
+                        acked_parts_tick.is_none_or(|t| sent_tick > t)
+                            && snap
+                                .bodies
+                                .get(&body_id)
+                                .and_then(|u| u.parts)
+                                .is_some_and(|v| v != mask)
+                    })
             });
 
             if !(want_pose || want_aim || want_heat || want_parts) {
@@ -1167,7 +1245,6 @@ impl Codec4Session {
                     let prior_aim = if want_aim { None } else { acked_aim };
                     let kin = PredictorKinematics::from_escape(input.tick, decoded, prior_aim);
                     updated_sample = kin.sample;
-                    self.latest_sent_kinematics.insert(body_id, kin);
                     body_pending.pose = Some((kin, true));
                     self.escape_pose_count += 1;
                 } else {
@@ -1177,7 +1254,6 @@ impl Codec4Session {
                         updated_sample.yaw = ay;
                         updated_sample.pitch = ap;
                     }
-                    self.latest_sent_kinematics.insert(body_id, grounded_kin);
                     body_pending.pose = Some((grounded_kin, false));
                     self.grounded_delta_count += 1;
                 }
@@ -1191,10 +1267,6 @@ impl Codec4Session {
                 updated_sample.pitch = pitch;
                 body_pending.aim = Some((yaw, pitch));
                 if let Some((ref mut kin, _)) = body_pending.pose {
-                    kin.sample.yaw = yaw;
-                    kin.sample.pitch = pitch;
-                }
-                if let Some(kin) = self.latest_sent_kinematics.get_mut(&body_id) {
                     kin.sample.yaw = yaw;
                     kin.sample.pitch = pitch;
                 }
@@ -1230,8 +1302,18 @@ impl Codec4Session {
         let mut occ_bytes = Vec::new();
         let mut occ_count: u16 = 0;
         for (&structure_id, &truth_bb) in &self.occupancy {
+            let acked_occ_entry = self.acked_occupancy.get(&structure_id).copied();
+            let acked_occ_tick = acked_occ_entry.map(|(t, _)| t);
+            let in_flight_differs = self.pending_sent.iter().any(|(&sent_tick, snap)| {
+                acked_occ_tick.is_none_or(|t| sent_tick > t)
+                    && snap
+                        .occupancy
+                        .iter()
+                        .any(|&(sid, bb)| sid == structure_id && bb != truth_bb)
+            });
             let needs_send = input.force_resync
-                || self.acked_occupancy.get(&structure_id).copied() != Some(truth_bb);
+                || acked_occ_entry.map(|(_, v)| v) != Some(truth_bb)
+                || in_flight_differs;
             if needs_send {
                 encode_occupancy_abs(structure_id, truth_bb, &mut occ_bytes);
                 pending_snap.occupancy.push((structure_id, truth_bb));
@@ -1279,102 +1361,187 @@ impl Codec4Session {
         let burst_count = usize::from(cur.read_u16()?);
         let occ_count = usize::from(cur.read_u16()?);
 
-        let step_ticks = match self.last_decoded_tick {
-            Some(prev) if tick > prev => tick - prev,
-            _ => 0,
-        };
-        if step_ticks > 0 {
-            for (&body_id, kin) in &mut self.rx_kinematics {
-                *kin = kin.step_n_ticks(step_ticks, dt_s);
-                if let Some(state) = self.predictors.get_mut(&body_id) {
-                    state.last = kin.sample;
-                }
-            }
-        }
-
-        let mut bodies = Vec::with_capacity(body_count);
-        let mut heat_updates = Vec::new();
-        let mut part_updates = Vec::new();
-
+        let mut parsed_bodies = Vec::with_capacity(body_count.min(cur.remaining() / 3));
         for _ in 0..body_count {
             let body_id = cur.read_u16()?;
             let header = cur.read_u8()?;
-            let _layer = SimulcastLayerKind::from_u8((header & CODEC4_LAYER_MASK) >> CODEC4_LAYER_SHIFT)?;
+            let _layer =
+                SimulcastLayerKind::from_u8((header & CODEC4_LAYER_MASK) >> CODEC4_LAYER_SHIFT)?;
             let grounded = (header & CODEC4_FLAG_GROUNDED) != 0;
-            let existed = self.rx_kinematics.contains_key(&body_id);
-            let mut kin = self.rx_kinematics.get(&body_id).copied().unwrap_or_default();
-            kin.sample.grounded = grounded;
 
-            if (header & CODEC4_DIRTY_POSE) != 0 {
+            let pose = if (header & CODEC4_DIRTY_POSE) != 0 {
                 if (header & CODEC4_FLAG_ESCAPE) != 0 {
                     let s = cur.take(10)?;
                     let mut arr = [0u8; 10];
                     arr.copy_from_slice(s);
-                    let decoded = decode_escape_pose(&arr, grounded);
-                    let prior_aim = if existed && (header & CODEC4_DIRTY_AIM) == 0 {
-                        Some((kin.sample.yaw, kin.sample.pitch))
-                    } else {
-                        None
-                    };
-                    kin = PredictorKinematics::from_escape(tick, decoded, prior_aim);
+                    ParsedPose::Escape(arr)
                 } else {
-                    if !existed {
+                    if !self.rx_anchor_kinematics.contains_key(&body_id) {
                         return Err(Codec4Error::InvalidField);
                     }
                     let s = cur.take(6)?;
                     let mut arr = [0u8; 6];
                     arr.copy_from_slice(s);
-                    kin = kin.apply_grounded_delta(tick, dt_s, &arr, grounded);
+                    ParsedPose::Delta(arr)
                 }
-            }
+            } else {
+                ParsedPose::None
+            };
 
-            if (header & CODEC4_DIRTY_AIM) != 0 {
+            let aim = if (header & CODEC4_DIRTY_AIM) != 0 {
                 let s = cur.take(3)?;
-                let (yaw, pitch) = decode_aim_3b([s[0], s[1], s[2]]);
-                kin.sample.yaw = yaw;
-                kin.sample.pitch = pitch;
-            }
+                Some(decode_aim_3b([s[0], s[1], s[2]]))
+            } else {
+                None
+            };
 
-            let state = self.predictors.entry(body_id).or_default();
-            if (header & CODEC4_DIRTY_HEAT) != 0 {
+            let heat = if (header & CODEC4_DIRTY_HEAT) != 0 {
                 let s = cur.take(2)?;
-                let bins = unpack_heat_bins_16([s[0], s[1]]);
-                state.heat_bins = bins;
-                heat_updates.push((body_id, bins));
-            }
+                Some(unpack_heat_bins_16([s[0], s[1]]))
+            } else {
+                None
+            };
 
-            if (header & CODEC4_DIRTY_PARTS) != 0 {
-                let mask = cur.read_u32()?;
-                state.part_mask = mask;
-                part_updates.push((body_id, mask));
-            }
+            let parts = if (header & CODEC4_DIRTY_PARTS) != 0 {
+                Some(cur.read_u32()?)
+            } else {
+                None
+            };
 
-            state.last = kin.sample;
-            self.rx_kinematics.insert(body_id, kin);
-            bodies.push((body_id, kin.sample));
+            parsed_bodies.push(ParsedBodyRecord {
+                body_id,
+                grounded,
+                pose,
+                aim,
+                heat,
+                parts,
+            });
         }
 
-        let mut bursts = Vec::with_capacity(burst_count);
+        let mut bursts = Vec::with_capacity(burst_count.min(cur.remaining() / 8));
         for _ in 0..burst_count {
             let (burst, consumed) = decode_burst(&cur.bytes[cur.pos..])?;
             cur.pos += consumed;
             bursts.push(burst);
         }
 
-        let mut occupancy = Vec::with_capacity(occ_count);
+        let mut parsed_occ =
+            Vec::with_capacity(occ_count.min(cur.remaining() / CODEC4_OCCUPANCY_ABS_LEN));
         for _ in 0..occ_count {
             let (structure_id, bb, consumed) = decode_occupancy_abs(&cur.bytes[cur.pos..])?;
             cur.pos += consumed;
-            self.occupancy.insert(structure_id, bb);
-            occupancy.push((structure_id, bb));
+            parsed_occ.push((structure_id, bb));
         }
 
         if cur.remaining() != 0 {
             return Err(Codec4Error::InvalidField);
         }
 
-        if self.last_decoded_tick.is_none_or(|prev| tick > prev) {
-            self.last_decoded_tick = Some(tick);
+        let front_tick = self.last_decoded_tick.map_or(tick, |prev| prev.max(tick));
+        let mut heat_updates = Vec::new();
+        let mut part_updates = Vec::new();
+
+        for rec in &parsed_bodies {
+            let apply_aim = rec.aim.is_some()
+                && self.rx_aim_tick.get(&rec.body_id).is_none_or(|&t| tick > t);
+            if apply_aim {
+                if let Some((yaw, pitch)) = rec.aim {
+                    self.rx_aim.insert(rec.body_id, (yaw, pitch));
+                    self.rx_aim_tick.insert(rec.body_id, tick);
+                }
+            }
+
+            let apply_pose = self
+                .rx_pose_tick
+                .get(&rec.body_id)
+                .is_none_or(|&t| tick > t);
+            if apply_pose {
+                match rec.pose {
+                    ParsedPose::None => {}
+                    ParsedPose::Escape(arr) => {
+                        let decoded = decode_escape_pose(&arr, rec.grounded);
+                        let prior_aim = self.rx_aim.get(&rec.body_id).copied();
+                        let anchor = PredictorKinematics::from_escape(tick, decoded, prior_aim);
+                        self.rx_anchor_kinematics.insert(rec.body_id, anchor);
+                        self.rx_pose_tick.insert(rec.body_id, tick);
+                    }
+                    ParsedPose::Delta(arr) => {
+                        if let Some(&anchor) = self.rx_anchor_kinematics.get(&rec.body_id) {
+                            let steps = tick.saturating_sub(anchor.last_pose_tick);
+                            let stepped = anchor.step_n_ticks(steps, dt_s);
+                            let new_anchor =
+                                stepped.apply_grounded_delta(tick, dt_s, &arr, rec.grounded);
+                            self.rx_anchor_kinematics.insert(rec.body_id, new_anchor);
+                            self.rx_pose_tick.insert(rec.body_id, tick);
+                        }
+                    }
+                }
+            }
+
+            let state = self.predictors.entry(rec.body_id).or_default();
+            if let Some(bins) = rec.heat {
+                if self.rx_heat_tick.get(&rec.body_id).is_none_or(|&t| tick > t) {
+                    state.heat_bins = bins;
+                    self.rx_heat_tick.insert(rec.body_id, tick);
+                    heat_updates.push((rec.body_id, bins));
+                }
+            }
+            if let Some(mask) = rec.parts {
+                if self
+                    .rx_parts_tick
+                    .get(&rec.body_id)
+                    .is_none_or(|&t| tick > t)
+                {
+                    state.part_mask = mask;
+                    self.rx_parts_tick.insert(rec.body_id, tick);
+                    part_updates.push((rec.body_id, mask));
+                }
+            }
+        }
+
+        let mut occupancy = Vec::new();
+        for (structure_id, bb) in parsed_occ {
+            if self
+                .rx_occ_tick
+                .get(&structure_id)
+                .is_none_or(|&t| tick > t)
+            {
+                self.occupancy.insert(structure_id, bb);
+                self.rx_occ_tick.insert(structure_id, tick);
+                occupancy.push((structure_id, bb));
+            }
+        }
+
+        self.last_decoded_tick = Some(front_tick);
+
+        for (&body_id, &anchor) in &self.rx_anchor_kinematics {
+            let steps = front_tick.saturating_sub(anchor.last_pose_tick);
+            let mut eval = anchor.step_n_ticks(steps, dt_s);
+            if let Some(&(ay, ap)) = self.rx_aim.get(&body_id) {
+                eval.sample.yaw = ay;
+                eval.sample.pitch = ap;
+            }
+            self.rx_kinematics.insert(body_id, eval);
+            let state = self.predictors.entry(body_id).or_default();
+            state.last = eval.sample;
+        }
+
+        let mut bodies = Vec::with_capacity(parsed_bodies.len());
+        for rec in &parsed_bodies {
+            let sample = if let Some(eval) = self.rx_kinematics.get(&rec.body_id) {
+                eval.sample
+            } else {
+                let state = self.predictors.entry(rec.body_id).or_default();
+                let mut sample = state.last;
+                sample.grounded = rec.grounded;
+                if let Some(&(ay, ap)) = self.rx_aim.get(&rec.body_id) {
+                    sample.yaw = ay;
+                    sample.pitch = ap;
+                }
+                state.last = sample;
+                sample
+            };
+            bodies.push((rec.body_id, sample));
         }
 
         Ok(Codec4DecodedFrame {
