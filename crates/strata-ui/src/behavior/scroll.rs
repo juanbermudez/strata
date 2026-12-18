@@ -1,5 +1,6 @@
+use alloc::vec::Vec;
 use core::ops::Range;
-use strata_core::math::floor_f32;
+use strata_core::math::{abs_f32, exp_f32, floor_f32};
 
 use crate::behavior::{BehaviorDispatch, StateFlags, UiEvent, UiKey, build_state_mask};
 use crate::fate::{UiFateKind, UiFateLog, emit_fate};
@@ -10,7 +11,7 @@ fn ceil_f32(x: f32) -> f32 {
     -floor_f32(-x)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScrollAreaBehavior {
     pub id: UiNodeId,
     pub layer: i32,
@@ -18,10 +19,19 @@ pub struct ScrollAreaBehavior {
     pub content_h: f32,
     pub offset_y: f32,
     pub wheel_scale: f32,
+    pub velocity_y: f32,
+    pub inertia_damping: f32,
+    pub wheel_inertia_gain: f32,
+    pub edge_fade_distance: f32,
+    pub dragging: bool,
     pub hovered: bool,
     pub focused: bool,
     pub focus_visible: bool,
     pub disabled: bool,
+    last_pointer_y: Option<f32>,
+    drag_velocity_y: f32,
+    drag_elapsed_ms: u32,
+    saved_offsets: Vec<(u32, f32)>,
 }
 
 impl ScrollAreaBehavior {
@@ -41,10 +51,19 @@ impl ScrollAreaBehavior {
             },
             offset_y: 0.0,
             wheel_scale: 1.0,
+            velocity_y: 0.0,
+            inertia_damping: 8.0,
+            wheel_inertia_gain: 4.0,
+            edge_fade_distance: 32.0,
+            dragging: false,
             hovered: false,
             focused: false,
             focus_visible: false,
             disabled: false,
+            last_pointer_y: None,
+            drag_velocity_y: 0.0,
+            drag_elapsed_ms: 0,
+            saved_offsets: Vec::new(),
         }
     }
 
@@ -58,7 +77,7 @@ impl ScrollAreaBehavior {
         } else {
             0.0
         };
-        let changed = (next - self.offset_y).abs() > 1e-6;
+        let changed = abs_f32(next - self.offset_y) > 1e-6;
         self.offset_y = next;
         changed
     }
@@ -82,6 +101,66 @@ impl ScrollAreaBehavior {
             0.0
         };
         self.offset_y = self.offset_y.clamp(0.0, self.max_scroll());
+    }
+
+    pub fn edge_fade(&self) -> (f32, f32) {
+        let max_s = self.max_scroll();
+        if max_s <= 1e-6 {
+            return (0.0, 0.0);
+        }
+        let fade_dist = if self.edge_fade_distance.is_finite() && self.edge_fade_distance > 0.0 {
+            self.edge_fade_distance.min(max_s)
+        } else {
+            max_s
+        };
+        let top_remaining = self.offset_y.max(0.0);
+        let bottom_remaining = (max_s - self.offset_y).max(0.0);
+        let top_fade = (top_remaining / fade_dist).clamp(0.0, 1.0);
+        let bottom_fade = (bottom_remaining / fade_dist).clamp(0.0, 1.0);
+        (top_fade, bottom_fade)
+    }
+
+    pub fn save_scroll_offset(&mut self, scope_id: u32) {
+        if let Some(entry) = self
+            .saved_offsets
+            .iter_mut()
+            .find(|(id, _)| *id == scope_id)
+        {
+            entry.1 = self.offset_y;
+        } else {
+            self.saved_offsets.push((scope_id, self.offset_y));
+        }
+    }
+
+    pub fn restore_scroll_offset(&mut self, scope_id: u32) -> bool {
+        if let Some((_, saved)) = self
+            .saved_offsets
+            .iter()
+            .find(|(id, _)| *id == scope_id)
+            .copied()
+        {
+            self.set_offset(saved);
+            self.velocity_y = 0.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn saved_scroll_offset(&self, scope_id: u32) -> Option<f32> {
+        self.saved_offsets
+            .iter()
+            .find(|(id, _)| *id == scope_id)
+            .map(|(_, offset)| *offset)
+    }
+
+    pub fn clear_saved_scroll_offset(&mut self, scope_id: u32) -> bool {
+        if let Some(pos) = self.saved_offsets.iter().position(|(id, _)| *id == scope_id) {
+            self.saved_offsets.remove(pos);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn thumb_ratio(&self) -> f32 {
@@ -121,6 +200,7 @@ impl ScrollAreaBehavior {
         build_state_mask(StateFlags {
             hovered: self.hovered,
             focus_visible: self.focus_visible,
+            pressed: self.dragging,
             disabled: self.disabled,
             ..StateFlags::default()
         })
@@ -128,9 +208,52 @@ impl ScrollAreaBehavior {
 
     pub fn handle_event(&mut self, event: UiEvent, bounds: UiRect) -> BehaviorDispatch {
         match event {
+            UiEvent::PointerDown { x, y, button } => {
+                if button != 0 || self.disabled || !bounds.contains(x, y) || !y.is_finite() {
+                    return BehaviorDispatch::ignored();
+                }
+                self.hovered = true;
+                self.dragging = true;
+                self.last_pointer_y = Some(y);
+                self.velocity_y = 0.0;
+                self.drag_velocity_y = 0.0;
+                self.drag_elapsed_ms = 0;
+                BehaviorDispatch::consumed()
+            }
             UiEvent::PointerMove { x, y } => {
                 self.hovered = !self.disabled && bounds.contains(x, y);
+                if self.dragging && !self.disabled {
+                    if let Some(prev_y) = self.last_pointer_y {
+                        if y.is_finite() {
+                            let delta_y = prev_y - y;
+                            self.scroll_by(delta_y);
+                            let dt_s = (self.drag_elapsed_ms.max(16) as f32) * 0.001;
+                            self.drag_velocity_y = (delta_y / dt_s).clamp(-4000.0, 4000.0);
+                            self.drag_elapsed_ms = 0;
+                            self.last_pointer_y = Some(y);
+                            return BehaviorDispatch::consumed();
+                        }
+                    }
+                }
                 BehaviorDispatch::ignored()
+            }
+            UiEvent::PointerUp { button, .. } => {
+                if button != 0 || !self.dragging {
+                    return BehaviorDispatch::ignored();
+                }
+                self.dragging = false;
+                self.last_pointer_y = None;
+                let max_s = self.max_scroll();
+                let blocked = (self.drag_velocity_y > 0.0 && self.offset_y >= max_s)
+                    || (self.drag_velocity_y < 0.0 && self.offset_y <= 0.0);
+                self.velocity_y = if blocked || self.disabled {
+                    0.0
+                } else {
+                    self.drag_velocity_y
+                };
+                self.drag_velocity_y = 0.0;
+                self.drag_elapsed_ms = 0;
+                BehaviorDispatch::consumed()
             }
             UiEvent::Wheel { dy, .. } => {
                 if self.disabled || (!self.hovered && !self.focused) {
@@ -141,15 +264,69 @@ impl ScrollAreaBehavior {
                 } else {
                     1.0
                 };
-                self.scroll_by(dy * scale);
+                let delta = if dy.is_finite() { dy * scale } else { 0.0 };
+                self.scroll_by(delta);
+                let max_s = self.max_scroll();
+                let blocked =
+                    (delta > 0.0 && self.offset_y >= max_s) || (delta < 0.0 && self.offset_y <= 0.0);
+                if blocked {
+                    self.velocity_y = 0.0;
+                } else {
+                    let gain = if self.wheel_inertia_gain.is_finite() {
+                        self.wheel_inertia_gain.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    self.velocity_y = (self.velocity_y + delta * gain).clamp(-4000.0, 4000.0);
+                }
                 BehaviorDispatch::consumed()
+            }
+            UiEvent::Tick { dt_ms } => {
+                if self.disabled {
+                    self.velocity_y = 0.0;
+                    self.dragging = false;
+                    self.last_pointer_y = None;
+                    return BehaviorDispatch::ignored();
+                }
+                if dt_ms == 0 {
+                    return BehaviorDispatch::ignored();
+                }
+                if self.dragging {
+                    self.drag_elapsed_ms = self.drag_elapsed_ms.saturating_add(dt_ms);
+                    if self.drag_elapsed_ms >= 80 {
+                        self.drag_velocity_y = 0.0;
+                    }
+                    return BehaviorDispatch::ignored();
+                }
+                if !self.velocity_y.is_finite() || abs_f32(self.velocity_y) < 0.5 {
+                    self.velocity_y = 0.0;
+                    return BehaviorDispatch::ignored();
+                }
+                let dt_s = (dt_ms as f32) * 0.001;
+                let damping = if self.inertia_damping.is_finite() && self.inertia_damping > 0.0 {
+                    self.inertia_damping
+                } else {
+                    8.0
+                };
+                let decay = exp_f32(-damping * dt_s).clamp(0.0, 1.0);
+                let step_dy = self.velocity_y * ((1.0 - decay) / damping);
+                let moved = self.scroll_by(step_dy);
+                self.velocity_y *= decay;
+                if !moved || abs_f32(self.velocity_y) < 0.5 {
+                    self.velocity_y = 0.0;
+                }
+                if moved {
+                    BehaviorDispatch::consumed()
+                } else {
+                    BehaviorDispatch::ignored()
+                }
             }
             _ => BehaviorDispatch::ignored(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VirtualListBehavior {
     pub id: UiNodeId,
     pub layer: i32,
@@ -272,7 +449,7 @@ impl VirtualListBehavior {
         fates: Option<&mut UiFateLog>,
     ) -> BehaviorDispatch {
         match event {
-            UiEvent::PointerMove { .. } | UiEvent::Wheel { .. } => {
+            UiEvent::PointerMove { .. } | UiEvent::Wheel { .. } | UiEvent::Tick { .. } => {
                 self.scroll.handle_event(event, bounds)
             }
             UiEvent::PointerDown { x, y, button } => {

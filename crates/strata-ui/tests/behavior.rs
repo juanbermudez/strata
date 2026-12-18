@@ -2,11 +2,12 @@ use std::time::Instant;
 
 use strata_ui::behavior::{
     ABSENT_VALUE_LABEL, ButtonBehavior, DEFAULT_HOLD_DURATION_MS, DeltaBarBehavior, DeltaTrend,
-    DialogBehavior, DrawerBehavior, HoldButtonBehavior, MenuBehavior, PopoverBehavior,
-    ScrollAreaBehavior, SegmentedSwitchBehavior, SelectBehavior, SliderBehavior, SlotTileAction,
-    SlotTileBehavior, SplitPaneBehavior, StateFlags, TabsBehavior, TelemetryGaugeBehavior,
+    DialogBehavior, DrawerBehavior, FloatingPickerBehavior, HoldButtonBehavior, MIN_MODAL_LAYER_ID,
+    MenuBehavior, ModalLayerBehavior, PopoverBehavior, ScrollAreaBehavior, SegmentedSwitchBehavior,
+    SelectBehavior, SliderBehavior, SlotTileAction, SlotTileBehavior, SnapTarget,
+    SplitPaneBehavior, StateFlags, SubpartNodeBehavior, TabsBehavior, TelemetryGaugeBehavior,
     ToastQueueBehavior, ToggleBehavior, TooltipBehavior, UiEvent, UiKey, VirtualListBehavior,
-    build_state_mask, restore_focus_from_popover,
+    build_state_mask, restore_focus_from_floating_picker, restore_focus_from_popover,
 };
 use strata_ui::fate::{UiFate, UiFateKind, UiFateLog};
 use strata_ui::focus::{FocusAction, FocusLayer, FocusManager};
@@ -693,4 +694,450 @@ fn telemetry_and_fate_log_ring_behavior() {
         log.fates(),
         vec![UiFate::new(UiNodeId(2), 5), UiFate::new(UiNodeId(3), 20)]
     );
+}
+
+#[test]
+fn subpart_node_and_slot_tile_snap_target_drag_drop_and_inspect() {
+    let mut fates = UiFateLog::default();
+    let bounds = UiRect::new(0.0, 0.0, 64.0, 64.0);
+    let targets = [
+        SnapTarget {
+            node: UiNodeId(200),
+            rect: bounds,
+            snap_radius_px: 12.0,
+        },
+        SnapTarget {
+            node: UiNodeId(201),
+            rect: UiRect::new(100.0, 0.0, 64.0, 64.0),
+            snap_radius_px: 12.0,
+        },
+        SnapTarget {
+            node: UiNodeId(202),
+            rect: UiRect::new(220.0, 0.0, 64.0, 64.0),
+            snap_radius_px: 12.0,
+        },
+    ];
+
+    let mut subpart = SubpartNodeBehavior::new(UiNodeId(200), 2).with_parent(UiNodeId(50));
+    assert_eq!(subpart.parent, Some(UiNodeId(50)));
+    assert!(!subpart.slot.selected);
+    assert!(!subpart.inspecting);
+
+    let (hover_d, hover_act) = subpart.handle_event(
+        UiEvent::PointerMove { x: 20.0, y: 20.0 },
+        bounds,
+        &targets,
+        Some(&mut fates),
+    );
+    assert!(!hover_d.consumed);
+    assert_eq!(hover_act, SlotTileAction::HoverPreview);
+    assert!(subpart.inspecting);
+    assert!(!subpart.slot.selected);
+
+    subpart.handle_event(
+        UiEvent::PointerMove { x: 400.0, y: 400.0 },
+        bounds,
+        &targets,
+        None,
+    );
+    assert!(!subpart.inspecting);
+    assert!(!subpart.slot.selected);
+
+    subpart.handle_event(
+        UiEvent::PointerDown { x: 20.0, y: 20.0, button: 0 },
+        bounds,
+        &targets,
+        Some(&mut fates),
+    );
+    let (sel_d, sel_act) = subpart.handle_event(
+        UiEvent::PointerUp { x: 20.0, y: 20.0, button: 0 },
+        bounds,
+        &targets,
+        Some(&mut fates),
+    );
+    assert_eq!(sel_d.activated, vec![UiNodeId(200)]);
+    assert_eq!(sel_act, SlotTileAction::Select);
+    assert!(subpart.slot.selected);
+
+    subpart.handle_event(UiEvent::Tick { dt_ms: 80 }, bounds, &targets, None);
+    subpart.handle_event(
+        UiEvent::PointerDown { x: 20.0, y: 20.0, button: 0 },
+        bounds,
+        &targets,
+        None,
+    );
+    let (_, dbl_act) = subpart.handle_event(
+        UiEvent::PointerUp { x: 20.0, y: 20.0, button: 0 },
+        bounds,
+        &targets,
+        None,
+    );
+    assert_eq!(dbl_act, SlotTileAction::DrillIn);
+
+    subpart.set_focused(true, true);
+    let (key_d, key_act) = subpart.handle_event(
+        UiEvent::KeyDown(UiKey::Enter),
+        bounds,
+        &targets,
+        Some(&mut fates),
+    );
+    assert_eq!(key_d.activated, vec![UiNodeId(200)]);
+    assert_eq!(key_act, SlotTileAction::DrillIn);
+    assert!(subpart.state_mask().contains(UiStateMask::FOCUS_VISIBLE));
+
+    subpart.handle_event(
+        UiEvent::PointerDown { x: 20.0, y: 20.0, button: 0 },
+        bounds,
+        &targets,
+        None,
+    );
+    let (_, start_act) = subpart.handle_event(
+        UiEvent::PointerMove { x: 92.0, y: 32.0 },
+        bounds,
+        &targets,
+        None,
+    );
+    assert_eq!(start_act, SlotTileAction::DragStart);
+    assert_eq!(subpart.active_snap_target(), Some(UiNodeId(201)));
+    let (drop_d, drop_act) = subpart.handle_event(
+        UiEvent::PointerUp { x: 92.0, y: 32.0, button: 0 },
+        bounds,
+        &targets,
+        Some(&mut fates),
+    );
+    assert_eq!(drop_d.activated, vec![UiNodeId(200)]);
+    assert_eq!(
+        drop_act,
+        SlotTileAction::DropCommit {
+            source: UiNodeId(200),
+            target: UiNodeId(201),
+        }
+    );
+
+    subpart.handle_event(
+        UiEvent::PointerDown { x: 20.0, y: 20.0, button: 0 },
+        bounds,
+        &targets,
+        None,
+    );
+    subpart.handle_event(
+        UiEvent::PointerMove { x: 500.0, y: 500.0 },
+        bounds,
+        &targets,
+        None,
+    );
+    assert_eq!(subpart.active_snap_target(), None);
+    let (cancel_d, cancel_act) = subpart.handle_event(
+        UiEvent::PointerUp { x: 500.0, y: 500.0, button: 0 },
+        bounds,
+        &targets,
+        Some(&mut fates),
+    );
+    assert!(cancel_d.consumed);
+    assert!(cancel_d.activated.is_empty());
+    assert_eq!(cancel_act, SlotTileAction::DropCanceled);
+
+    subpart.handle_event(
+        UiEvent::PointerDown { x: 20.0, y: 20.0, button: 0 },
+        bounds,
+        &targets,
+        None,
+    );
+    subpart.handle_event(
+        UiEvent::PointerMove { x: 110.0, y: 20.0 },
+        bounds,
+        &targets,
+        None,
+    );
+    let (_, self_drop) = subpart.handle_event(
+        UiEvent::PointerUp { x: 20.0, y: 20.0, button: 0 },
+        bounds,
+        &targets,
+        None,
+    );
+    assert_eq!(self_drop, SlotTileAction::DropCanceled);
+
+    let mut tile = SlotTileBehavior::new(UiNodeId(25), 0);
+    tile.handle_event(
+        UiEvent::PointerDown { x: 20.0, y: 20.0, button: 0 },
+        bounds,
+        None,
+    );
+    tile.handle_event(UiEvent::PointerMove { x: 120.0, y: 20.0 }, bounds, None);
+    let (no_target_d, no_target_act) = tile.handle_event(
+        UiEvent::PointerUp { x: 120.0, y: 20.0, button: 0 },
+        bounds,
+        None,
+    );
+    assert!(no_target_d.consumed);
+    assert!(no_target_d.activated.is_empty());
+    assert_eq!(no_target_act, SlotTileAction::DropCanceled);
+
+    tile.handle_event_with_targets(
+        UiEvent::PointerDown { x: 20.0, y: 20.0, button: 0 },
+        bounds,
+        &targets,
+        None,
+    );
+    tile.handle_event_with_targets(
+        UiEvent::PointerMove { x: 230.0, y: 20.0 },
+        bounds,
+        &targets,
+        None,
+    );
+    let (snap_d, snap_act) = tile.handle_event_with_targets(
+        UiEvent::PointerUp { x: 230.0, y: 20.0, button: 0 },
+        bounds,
+        &targets,
+        Some(&mut fates),
+    );
+    assert_eq!(snap_d.activated, vec![UiNodeId(25)]);
+    assert_eq!(
+        snap_act,
+        SlotTileAction::DropCommit {
+            source: UiNodeId(25),
+            target: UiNodeId(202),
+        }
+    );
+}
+
+#[test]
+fn popover_and_floating_picker_escape_and_outside_click_restore_focus() {
+    let mut fates = UiFateLog::default();
+    let mut focus = FocusManager::new();
+    let origin = UiNodeId(25);
+    let mut nodes = vec![
+        make_node(
+            origin.0,
+            UiRect::new(20.0, 20.0, 64.0, 64.0),
+            0,
+            false,
+            false,
+            UiStateMask::RESTING,
+        ),
+        make_node(
+            34,
+            UiRect::new(20.0, 90.0, 140.0, 80.0),
+            15,
+            false,
+            true,
+            UiStateMask::RESTING,
+        ),
+    ];
+    let viewport = UiRect::new(0.0, 0.0, 800.0, 600.0);
+
+    let mut picker = FloatingPickerBehavior::new(UiNodeId(34), 15, Anchor::BottomLeft);
+    let picker_rect = picker.compute_rect(nodes[0].visual_rect, [140.0, 80.0], viewport, 8.0);
+
+    focus.focus_by_pointer(origin, &nodes, None);
+    picker.open(Some(origin));
+    focus.focus_by_pointer(UiNodeId(34), &nodes, None);
+    assert_eq!(focus.focused(), Some(UiNodeId(34)));
+
+    let esc_d = picker.handle_event_with_focus(
+        UiEvent::KeyDown(UiKey::Escape),
+        picker_rect,
+        &mut focus,
+        &mut fates,
+    );
+    assert!(esc_d.consumed);
+    assert!(!picker.is_open());
+    assert_eq!(focus.focused(), Some(origin));
+    assert!(focus.is_focus_visible(origin));
+    focus.apply_focus_mask(&mut nodes);
+    assert!(nodes[0].state.contains(UiStateMask::FOCUS_VISIBLE));
+    assert_eq!(fates.entries().last().unwrap().kind, UiFateKind::ModalDismissed);
+
+    picker.open(Some(origin));
+    focus.clear_focus();
+    let outside_d = picker.handle_event_with_focus(
+        UiEvent::PointerDown { x: 600.0, y: 500.0, button: 0 },
+        picker_rect,
+        &mut focus,
+        &mut fates,
+    );
+    assert!(outside_d.consumed);
+    assert!(!picker.is_open());
+    assert_eq!(focus.focused(), Some(origin));
+    assert!(focus.is_focus_visible(origin));
+    focus.apply_focus_mask(&mut nodes);
+    assert!(nodes[0].state.contains(UiStateMask::FOCUS_VISIBLE));
+
+    let mut popover = PopoverBehavior::new(UiNodeId(34), 15, Anchor::BottomLeft);
+    popover.open(Some(origin));
+    focus.clear_focus();
+    let esc_plain = popover.handle_event(
+        UiEvent::KeyDown(UiKey::Escape),
+        picker_rect,
+        Some(&mut fates),
+    );
+    assert!(esc_plain.consumed);
+    assert!(!popover.open);
+    assert_eq!(popover.last_return_to, Some(origin));
+    assert_eq!(
+        restore_focus_from_popover(&mut popover, &mut focus, &nodes, Some(&mut fates)),
+        FocusAction::Moved(origin)
+    );
+    assert_eq!(focus.focused(), Some(origin));
+    assert!(focus.is_focus_visible(origin));
+    assert_eq!(popover.last_return_to, None);
+    assert_eq!(
+        restore_focus_from_popover(&mut popover, &mut focus, &nodes, Some(&mut fates)),
+        FocusAction::None
+    );
+
+    picker.open(Some(origin));
+    focus.clear_focus();
+    let out_plain = picker.handle_event(
+        UiEvent::PointerDown { x: 600.0, y: 500.0, button: 0 },
+        picker_rect,
+        Some(&mut fates),
+    );
+    assert!(out_plain.consumed);
+    assert!(!picker.is_open());
+    assert_eq!(picker.last_return_to(), Some(origin));
+    assert_eq!(
+        restore_focus_from_floating_picker(&mut picker, &mut focus, &nodes, Some(&mut fates)),
+        FocusAction::Moved(origin)
+    );
+    assert_eq!(focus.focused(), Some(origin));
+    assert!(focus.is_focus_visible(origin));
+}
+
+#[test]
+fn modal_layer_and_dialog_enforce_min_layer_and_consume_background_hotkeys() {
+    assert_eq!(MIN_MODAL_LAYER_ID, 20);
+    assert_eq!(ModalLayerBehavior::try_new(UiNodeId(50), 19, true), None);
+    assert!(ModalLayerBehavior::try_new(UiNodeId(50), 20, true).is_some());
+
+    let mut clamped_modal = ModalLayerBehavior::new(UiNodeId(50), 5, true);
+    assert_eq!(clamped_modal.layer_id(), MIN_MODAL_LAYER_ID);
+
+    let mut dialog = DialogBehavior::new(UiNodeId(51), 4, true);
+    assert_eq!(dialog.layer_id, MIN_MODAL_LAYER_ID);
+    dialog.layer_id = 3;
+
+    let mut focus = FocusManager::new();
+    let mut fates = UiFateLog::default();
+    let nodes = vec![
+        make_node(1, UiRect::new(0.0, 0.0, 80.0, 30.0), 0, false, false, UiStateMask::RESTING),
+        make_node(50, UiRect::new(100.0, 100.0, 240.0, 160.0), 20, true, true, UiStateMask::RESTING),
+    ];
+    let modal_bounds = UiRect::new(100.0, 100.0, 240.0, 160.0);
+
+    focus.focus_by_keyboard(UiNodeId(1), &nodes[..1], None);
+    dialog.open(&mut focus);
+    assert_eq!(dialog.layer_id, MIN_MODAL_LAYER_ID);
+    assert_eq!(focus.active_modal_layer().unwrap().layer_id, MIN_MODAL_LAYER_ID);
+    dialog.close(&mut focus, None);
+
+    clamped_modal.open(&mut focus);
+    assert!(clamped_modal.is_open());
+
+    let blocked_events = [
+        UiEvent::KeyDown(UiKey::CommandPalette),
+        UiEvent::KeyDown(UiKey::ArrowLeft),
+        UiEvent::KeyDown(UiKey::BumperRight),
+        UiEvent::KeyDown(UiKey::Space),
+        UiEvent::KeyUp(UiKey::Enter),
+    ];
+    for ev in blocked_events {
+        let count_before = fates.len();
+        let d = clamped_modal.handle_event(ev, modal_bounds, &mut focus, &nodes, Some(&mut fates));
+        assert!(d.consumed, "modal must consume background key {ev:?}");
+        assert_eq!(fates.len(), count_before + 1);
+        assert_eq!(
+            fates.entries().last().unwrap().kind,
+            UiFateKind::TrapBlockedLowerLayer
+        );
+    }
+
+    let esc = clamped_modal.handle_event(
+        UiEvent::KeyDown(UiKey::Escape),
+        modal_bounds,
+        &mut focus,
+        &nodes,
+        Some(&mut fates),
+    );
+    assert!(esc.consumed);
+    assert!(!clamped_modal.is_open());
+    assert_eq!(focus.focused(), Some(UiNodeId(1)));
+    assert!(focus.is_focus_visible(UiNodeId(1)));
+
+    let after_close = clamped_modal.handle_event(
+        UiEvent::KeyDown(UiKey::ArrowLeft),
+        modal_bounds,
+        &mut focus,
+        &nodes,
+        Some(&mut fates),
+    );
+    assert!(!after_close.consumed);
+}
+
+#[test]
+fn scroll_area_inertia_edge_fade_and_preserved_offsets() {
+    let bounds = UiRect::new(0.0, 0.0, 300.0, 200.0);
+    let non_scrollable = ScrollAreaBehavior::new(UiNodeId(60), 0, 200.0, 150.0);
+    assert_eq!(non_scrollable.edge_fade(), (0.0, 0.0));
+
+    let mut scroll = ScrollAreaBehavior::new(UiNodeId(61), 0, 200.0, 1000.0);
+    assert_eq!(scroll.edge_fade(), (0.0, 1.0));
+    scroll.set_offset(16.0);
+    let (top_half, bot_full) = scroll.edge_fade();
+    assert!((top_half - 0.5).abs() < 1e-4);
+    assert!((bot_full - 1.0).abs() < 1e-4);
+    scroll.set_offset(400.0);
+    assert_eq!(scroll.edge_fade(), (1.0, 1.0));
+    scroll.set_offset(784.0);
+    let (top_full, bot_half) = scroll.edge_fade();
+    assert!((top_full - 1.0).abs() < 1e-4);
+    assert!((bot_half - 0.5).abs() < 1e-4);
+    scroll.set_offset(800.0);
+    assert_eq!(scroll.edge_fade(), (1.0, 0.0));
+
+    scroll.set_offset(0.0);
+    scroll.handle_event(UiEvent::PointerMove { x: 50.0, y: 50.0 }, bounds);
+    scroll.handle_event(UiEvent::Wheel { dx: 0.0, dy: 40.0 }, bounds);
+    assert!((scroll.offset_y - 40.0).abs() < 1e-4);
+    let v0 = scroll.velocity_y;
+    assert!(v0 > 0.0);
+
+    let tick1 = scroll.handle_event(UiEvent::Tick { dt_ms: 16 }, bounds);
+    assert!(tick1.consumed);
+    assert!(scroll.offset_y > 40.0);
+    let v1 = scroll.velocity_y;
+    assert!(v1 > 0.0 && v1 < v0);
+
+    for _ in 0..80 {
+        scroll.handle_event(UiEvent::Tick { dt_ms: 16 }, bounds);
+    }
+    assert_eq!(scroll.velocity_y, 0.0);
+    assert!(scroll.offset_y > 40.0 && scroll.offset_y <= scroll.max_scroll());
+
+    scroll.set_offset(100.0);
+    scroll.handle_event(UiEvent::PointerDown { x: 50.0, y: 150.0, button: 0 }, bounds);
+    scroll.handle_event(UiEvent::PointerMove { x: 50.0, y: 110.0 }, bounds);
+    assert!((scroll.offset_y - 140.0).abs() < 1e-4);
+    scroll.handle_event(UiEvent::PointerUp { x: 50.0, y: 110.0, button: 0 }, bounds);
+    assert!(scroll.velocity_y > 0.0);
+    let pre_coast = scroll.offset_y;
+    scroll.handle_event(UiEvent::Tick { dt_ms: 16 }, bounds);
+    assert!(scroll.offset_y > pre_coast);
+
+    scroll.set_offset(320.0);
+    scroll.save_scroll_offset(1);
+    scroll.set_offset(0.0);
+    scroll.set_offset(145.0);
+    scroll.save_scroll_offset(2);
+    assert_eq!(scroll.saved_scroll_offset(1), Some(320.0));
+    assert_eq!(scroll.saved_scroll_offset(2), Some(145.0));
+
+    assert!(scroll.restore_scroll_offset(1));
+    assert!((scroll.offset_y - 320.0).abs() < 1e-4);
+    assert_eq!(scroll.velocity_y, 0.0);
+    assert!(scroll.restore_scroll_offset(2));
+    assert!((scroll.offset_y - 145.0).abs() < 1e-4);
+    assert!(!scroll.restore_scroll_offset(99));
+    assert!(scroll.clear_saved_scroll_offset(1));
+    assert!(!scroll.restore_scroll_offset(1));
 }

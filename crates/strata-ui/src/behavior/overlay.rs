@@ -6,6 +6,8 @@ use crate::focus::{FocusAction, FocusLayer, FocusManager};
 use crate::layout::{Anchor, layout_anchored};
 use crate::{ResolvedUiNode, UiNodeId, UiRect, UiStateMask};
 
+pub const MIN_MODAL_LAYER_ID: i32 = 20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DialogBehavior {
     pub id: UiNodeId,
@@ -16,15 +18,31 @@ pub struct DialogBehavior {
 
 impl DialogBehavior {
     pub const fn new(id: UiNodeId, layer_id: i32, close_on_escape: bool) -> Self {
+        let enforced_layer = if layer_id < MIN_MODAL_LAYER_ID {
+            MIN_MODAL_LAYER_ID
+        } else {
+            layer_id
+        };
         Self {
             id,
-            layer_id,
+            layer_id: enforced_layer,
             open: false,
             close_on_escape,
         }
     }
 
+    pub const fn try_new(id: UiNodeId, layer_id: i32, close_on_escape: bool) -> Option<Self> {
+        if layer_id < MIN_MODAL_LAYER_ID {
+            None
+        } else {
+            Some(Self::new(id, layer_id, close_on_escape))
+        }
+    }
+
     pub fn open(&mut self, focus: &mut FocusManager) {
+        if self.layer_id < MIN_MODAL_LAYER_ID {
+            self.layer_id = MIN_MODAL_LAYER_ID;
+        }
         if !self.open {
             self.open = true;
             focus.push_layer(FocusLayer {
@@ -67,6 +85,9 @@ impl DialogBehavior {
             UiEvent::KeyDown(UiKey::Escape) => {
                 if self.close_on_escape {
                     self.close(focus, fates);
+                    if let Some(restored) = focus.focused() {
+                        focus.restore_focus(restored, true);
+                    }
                 } else {
                     emit_fate(fates, self.id, self.layer_id, UiFateKind::TrapBlockedLowerLayer);
                 }
@@ -74,6 +95,10 @@ impl DialogBehavior {
             }
             UiEvent::KeyDown(key @ (UiKey::Tab | UiKey::BackTab)) => {
                 let _ = focus.handle_key(key, nodes, fates);
+                BehaviorDispatch::consumed()
+            }
+            UiEvent::KeyDown(_) | UiEvent::KeyUp(_) => {
+                emit_fate(fates, self.id, self.layer_id, UiFateKind::TrapBlockedLowerLayer);
                 BehaviorDispatch::consumed()
             }
             UiEvent::PointerDown { x, y, .. } => {
@@ -85,6 +110,58 @@ impl DialogBehavior {
             }
             _ => BehaviorDispatch::ignored(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModalLayerBehavior {
+    pub dialog: DialogBehavior,
+}
+
+impl ModalLayerBehavior {
+    pub const fn new(id: UiNodeId, layer_id: i32, close_on_escape: bool) -> Self {
+        Self {
+            dialog: DialogBehavior::new(id, layer_id, close_on_escape),
+        }
+    }
+
+    pub const fn try_new(id: UiNodeId, layer_id: i32, close_on_escape: bool) -> Option<Self> {
+        match DialogBehavior::try_new(id, layer_id, close_on_escape) {
+            Some(dialog) => Some(Self { dialog }),
+            None => None,
+        }
+    }
+
+    pub const fn layer_id(&self) -> i32 {
+        self.dialog.layer_id
+    }
+
+    pub const fn is_open(&self) -> bool {
+        self.dialog.open
+    }
+
+    pub fn open(&mut self, focus: &mut FocusManager) {
+        self.dialog.open(focus);
+    }
+
+    pub fn close(&mut self, focus: &mut FocusManager, fates: Option<&mut UiFateLog>) {
+        self.dialog.close(focus, fates);
+    }
+
+    pub fn state_mask(&self) -> UiStateMask {
+        self.dialog.state_mask()
+    }
+
+    pub fn handle_event(
+        &mut self,
+        event: UiEvent,
+        modal_bounds: UiRect,
+        focus: &mut FocusManager,
+        nodes: &[ResolvedUiNode],
+        fates: Option<&mut UiFateLog>,
+    ) -> BehaviorDispatch {
+        self.dialog
+            .handle_event(event, modal_bounds, focus, nodes, fates)
     }
 }
 
@@ -129,6 +206,7 @@ pub struct PopoverBehavior {
     pub offset: [f32; 2],
     pub open: bool,
     pub return_to: Option<UiNodeId>,
+    pub last_return_to: Option<UiNodeId>,
 }
 
 impl PopoverBehavior {
@@ -140,12 +218,14 @@ impl PopoverBehavior {
             offset: [0.0, 4.0],
             open: false,
             return_to: None,
+            last_return_to: None,
         }
     }
 
     pub fn open(&mut self, origin: Option<UiNodeId>) {
         self.open = true;
         self.return_to = origin;
+        self.last_return_to = None;
     }
 
     pub fn close(&mut self, fates: Option<&mut UiFateLog>) -> Option<UiNodeId> {
@@ -156,7 +236,9 @@ impl PopoverBehavior {
         if let Some(log) = fates {
             log.push(self.id, self.layer_id, UiFateKind::ModalDismissed);
         }
-        self.return_to.take()
+        let target = self.return_to.take();
+        self.last_return_to = target;
+        target
     }
 
     pub fn compute_rect(
@@ -194,18 +276,112 @@ impl PopoverBehavior {
         }
         match event {
             UiEvent::KeyDown(UiKey::Escape) => {
-                self.close(fates);
+                let _ = self.close(fates);
                 BehaviorDispatch::consumed()
             }
             UiEvent::PointerDown { x, y, .. } => {
                 if !popup_rect.contains(x, y) {
-                    self.close(fates);
+                    let _ = self.close(fates);
                     return BehaviorDispatch::consumed();
                 }
                 BehaviorDispatch::consumed()
             }
             _ => BehaviorDispatch::ignored(),
         }
+    }
+
+    pub fn handle_event_with_focus(
+        &mut self,
+        event: UiEvent,
+        bounds: UiRect,
+        focus: &mut FocusManager,
+        fates: &mut UiFateLog,
+    ) -> BehaviorDispatch {
+        if !self.open {
+            return BehaviorDispatch::ignored();
+        }
+        match event {
+            UiEvent::KeyDown(UiKey::Escape) => {
+                if let Some(target) = self.close(Some(fates)) {
+                    focus.restore_focus(target, true);
+                }
+                BehaviorDispatch::consumed()
+            }
+            UiEvent::PointerDown { x, y, .. } => {
+                if !bounds.contains(x, y) {
+                    if let Some(target) = self.close(Some(fates)) {
+                        focus.restore_focus(target, true);
+                    }
+                    return BehaviorDispatch::consumed();
+                }
+                BehaviorDispatch::consumed()
+            }
+            _ => BehaviorDispatch::ignored(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloatingPickerBehavior {
+    pub popover: PopoverBehavior,
+}
+
+impl FloatingPickerBehavior {
+    pub const fn new(id: UiNodeId, layer_id: i32, anchor: Anchor) -> Self {
+        Self {
+            popover: PopoverBehavior::new(id, layer_id, anchor),
+        }
+    }
+
+    pub fn open(&mut self, origin: Option<UiNodeId>) {
+        self.popover.open(origin);
+    }
+
+    pub fn close(&mut self, fates: Option<&mut UiFateLog>) -> Option<UiNodeId> {
+        self.popover.close(fates)
+    }
+
+    pub const fn is_open(&self) -> bool {
+        self.popover.open
+    }
+
+    pub const fn last_return_to(&self) -> Option<UiNodeId> {
+        self.popover.last_return_to
+    }
+
+    pub fn compute_rect(
+        &self,
+        anchor_rect: UiRect,
+        popup_size: [f32; 2],
+        viewport: UiRect,
+        margin: f32,
+    ) -> UiRect {
+        self.popover
+            .compute_rect(anchor_rect, popup_size, viewport, margin)
+    }
+
+    pub fn state_mask(&self) -> UiStateMask {
+        self.popover.state_mask()
+    }
+
+    pub fn handle_event(
+        &mut self,
+        event: UiEvent,
+        popup_rect: UiRect,
+        fates: Option<&mut UiFateLog>,
+    ) -> BehaviorDispatch {
+        self.popover.handle_event(event, popup_rect, fates)
+    }
+
+    pub fn handle_event_with_focus(
+        &mut self,
+        event: UiEvent,
+        bounds: UiRect,
+        focus: &mut FocusManager,
+        fates: &mut UiFateLog,
+    ) -> BehaviorDispatch {
+        self.popover
+            .handle_event_with_focus(event, bounds, focus, fates)
     }
 }
 
@@ -415,9 +591,25 @@ pub fn restore_focus_from_popover(
     nodes: &[ResolvedUiNode],
     fates: Option<&mut UiFateLog>,
 ) -> FocusAction {
-    if let Some(target) = popover.close(fates) {
-        focus.focus_by_keyboard(target, nodes, None)
+    let target = if popover.open {
+        let closed = popover.close(fates);
+        popover.last_return_to = None;
+        closed
+    } else {
+        popover.last_return_to.take()
+    };
+    if let Some(node) = target {
+        focus.focus_by_keyboard(node, nodes, None)
     } else {
         FocusAction::None
     }
+}
+
+pub fn restore_focus_from_floating_picker(
+    picker: &mut FloatingPickerBehavior,
+    focus: &mut FocusManager,
+    nodes: &[ResolvedUiNode],
+    fates: Option<&mut UiFateLog>,
+) -> FocusAction {
+    restore_focus_from_popover(&mut picker.popover, focus, nodes, fates)
 }

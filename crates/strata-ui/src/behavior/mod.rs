@@ -14,13 +14,14 @@ pub mod telemetry;
 pub use button::{ButtonBehavior, DEFAULT_HOLD_DURATION_MS, HoldButtonBehavior, ToggleBehavior};
 pub use input::{SliderBehavior, SplitPaneBehavior, SplitPaneLayout};
 pub use overlay::{
-    DialogBehavior, DrawerBehavior, PopoverBehavior, ToastItem, ToastQueueBehavior,
-    TooltipBehavior, restore_focus_from_popover,
+    DialogBehavior, DrawerBehavior, FloatingPickerBehavior, MIN_MODAL_LAYER_ID,
+    ModalLayerBehavior, PopoverBehavior, ToastItem, ToastQueueBehavior, TooltipBehavior,
+    restore_focus_from_floating_picker, restore_focus_from_popover,
 };
 pub use scroll::{ScrollAreaBehavior, VirtualListBehavior};
 pub use selection::{
     MenuBehavior, SegmentedSwitchBehavior, SelectBehavior, SlotTileAction, SlotTileBehavior,
-    TabsBehavior,
+    SnapTarget, SubpartNodeAction, SubpartNodeBehavior, TabsBehavior, resolve_snap_target,
 };
 pub use telemetry::{ABSENT_VALUE_LABEL, DeltaBarBehavior, DeltaTrend, TelemetryGaugeBehavior};
 

@@ -92,6 +92,11 @@ impl FocusManager {
         self.focus_visible = false;
     }
 
+    pub fn restore_focus(&mut self, target: UiNodeId, visible: bool) {
+        self.focused = Some(target);
+        self.focus_visible = visible;
+    }
+
     fn effective_modal_floor(&self, nodes: &[ResolvedUiNode]) -> Option<i32> {
         let stack_modal = self.active_modal_layer().map(|l| l.layer_id);
         let node_modal = nodes.iter().filter(|n| n.modal).map(|n| n.layer).max();

@@ -518,6 +518,81 @@ impl MenuBehavior {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SnapTarget {
+    pub node: UiNodeId,
+    pub rect: UiRect,
+    pub snap_radius_px: f32,
+}
+
+pub fn resolve_snap_target(
+    source: UiNodeId,
+    x: f32,
+    y: f32,
+    targets: &[SnapTarget],
+) -> Option<UiNodeId> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let mut best: Option<(f32, f32, u32, UiNodeId)> = None;
+    for target in targets {
+        if target.node == source {
+            continue;
+        }
+        let rect = target.rect;
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+        {
+            continue;
+        }
+        let radius = if target.snap_radius_px.is_finite() {
+            target.snap_radius_px.max(0.0)
+        } else {
+            0.0
+        };
+        let dx = if x < rect.x {
+            rect.x - x
+        } else if x > rect.right() {
+            x - rect.right()
+        } else {
+            0.0
+        };
+        let dy = if y < rect.y {
+            rect.y - y
+        } else if y > rect.bottom() {
+            y - rect.bottom()
+        } else {
+            0.0
+        };
+        let edge_dist_sq = dx * dx + dy * dy;
+        if edge_dist_sq > radius * radius {
+            continue;
+        }
+        let center = rect.center();
+        let cdx = x - center[0];
+        let cdy = y - center[1];
+        let center_dist_sq = cdx * cdx + cdy * cdy;
+        match best {
+            None => best = Some((edge_dist_sq, center_dist_sq, target.node.0, target.node)),
+            Some((best_edge, best_center, best_id, _)) => {
+                if edge_dist_sq < best_edge
+                    || (edge_dist_sq == best_edge && center_dist_sq < best_center)
+                    || (edge_dist_sq == best_edge
+                        && center_dist_sq == best_center
+                        && target.node.0 < best_id)
+                {
+                    best = Some((edge_dist_sq, center_dist_sq, target.node.0, target.node));
+                }
+            }
+        }
+    }
+    best.map(|(_, _, _, node)| node)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SlotTileAction {
     #[default]
@@ -526,8 +601,14 @@ pub enum SlotTileAction {
     DrillIn,
     HoverPreview,
     DragStart,
-    DropCommit,
+    DropCommit {
+        source: UiNodeId,
+        target: UiNodeId,
+    },
+    DropCanceled,
 }
+
+pub type SubpartNodeAction = SlotTileAction;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotTileBehavior {
@@ -541,6 +622,7 @@ pub struct SlotTileBehavior {
     pub focused: bool,
     pub focus_visible: bool,
     pub dragging: bool,
+    pub active_snap_target: Option<UiNodeId>,
     pub disabled: bool,
     pub invalid: bool,
 }
@@ -558,9 +640,15 @@ impl SlotTileBehavior {
             focused: false,
             focus_visible: false,
             dragging: false,
+            active_snap_target: None,
             disabled: false,
             invalid: false,
         }
+    }
+
+    pub fn set_focused(&mut self, focused: bool, visible: bool) {
+        self.focused = focused && !self.disabled;
+        self.focus_visible = self.focused && visible;
     }
 
     pub fn state_mask(&self) -> UiStateMask {
@@ -583,6 +671,16 @@ impl SlotTileBehavior {
         bounds: UiRect,
         fates: Option<&mut UiFateLog>,
     ) -> (BehaviorDispatch, SlotTileAction) {
+        self.handle_event_with_targets(event, bounds, &[], fates)
+    }
+
+    pub fn handle_event_with_targets(
+        &mut self,
+        event: UiEvent,
+        bounds: UiRect,
+        snap_targets: &[SnapTarget],
+        fates: Option<&mut UiFateLog>,
+    ) -> (BehaviorDispatch, SlotTileAction) {
         match event {
             UiEvent::Tick { dt_ms } => {
                 self.since_last_click_ms = self.since_last_click_ms.saturating_add(dt_ms);
@@ -592,8 +690,13 @@ impl SlotTileBehavior {
                 let inside = bounds.contains(x, y);
                 let entered = !self.hovered && inside;
                 self.hovered = !self.disabled && inside;
-                if self.pressed && !inside && !self.dragging {
+                if self.dragging {
+                    self.active_snap_target = resolve_snap_target(self.id, x, y, snap_targets);
+                    return (BehaviorDispatch::consumed(), SlotTileAction::None);
+                }
+                if self.pressed && !inside && !self.disabled {
                     self.dragging = true;
+                    self.active_snap_target = resolve_snap_target(self.id, x, y, snap_targets);
                     return (BehaviorDispatch::consumed(), SlotTileAction::DragStart);
                 }
                 if entered && !self.disabled {
@@ -629,8 +732,21 @@ impl SlotTileBehavior {
                 let was_dragging = self.dragging;
                 self.pressed = false;
                 self.dragging = false;
+                self.active_snap_target = None;
                 if was_dragging {
-                    return (BehaviorDispatch::consumed(), SlotTileAction::DropCommit);
+                    if !self.disabled {
+                        if let Some(target) = resolve_snap_target(self.id, x, y, snap_targets) {
+                            emit_fate(fates, self.id, self.layer, UiFateKind::ActionActivated);
+                            return (
+                                BehaviorDispatch::activated(self.id),
+                                SlotTileAction::DropCommit {
+                                    source: self.id,
+                                    target,
+                                },
+                            );
+                        }
+                    }
+                    return (BehaviorDispatch::consumed(), SlotTileAction::DropCanceled);
                 }
                 if bounds.contains(x, y) && !self.disabled {
                     self.selected = true;
@@ -646,6 +762,12 @@ impl SlotTileBehavior {
                 }
                 (BehaviorDispatch::consumed(), SlotTileAction::None)
             }
+            UiEvent::KeyDown(UiKey::Escape) if self.dragging => {
+                self.dragging = false;
+                self.pressed = false;
+                self.active_snap_target = None;
+                (BehaviorDispatch::consumed(), SlotTileAction::DropCanceled)
+            }
             UiEvent::KeyDown(UiKey::Enter) if self.focused && !self.disabled => {
                 self.focus_visible = true;
                 self.selected = true;
@@ -660,5 +782,66 @@ impl SlotTileBehavior {
             }
             _ => (BehaviorDispatch::ignored(), SlotTileAction::None),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubpartNodeBehavior {
+    pub slot: SlotTileBehavior,
+    pub parent: Option<UiNodeId>,
+    pub inspecting: bool,
+}
+
+impl SubpartNodeBehavior {
+    pub const fn new(id: UiNodeId, layer: i32) -> Self {
+        Self {
+            slot: SlotTileBehavior::new(id, layer),
+            parent: None,
+            inspecting: false,
+        }
+    }
+
+    pub const fn with_parent(mut self, parent: UiNodeId) -> Self {
+        self.parent = Some(parent);
+        self
+    }
+
+    pub fn set_focused(&mut self, focused: bool, visible: bool) {
+        self.slot.set_focused(focused, visible);
+    }
+
+    pub fn set_disabled(&mut self, disabled: bool) {
+        self.slot.disabled = disabled;
+        if disabled {
+            self.slot.hovered = false;
+            self.slot.pressed = false;
+            self.slot.dragging = false;
+            self.slot.active_snap_target = None;
+            self.slot.focused = false;
+            self.slot.focus_visible = false;
+            self.inspecting = false;
+        }
+    }
+
+    pub fn active_snap_target(&self) -> Option<UiNodeId> {
+        self.slot.active_snap_target
+    }
+
+    pub fn state_mask(&self) -> UiStateMask {
+        self.slot.state_mask()
+    }
+
+    pub fn handle_event(
+        &mut self,
+        event: UiEvent,
+        bounds: UiRect,
+        snap_targets: &[SnapTarget],
+        fates: Option<&mut UiFateLog>,
+    ) -> (BehaviorDispatch, SubpartNodeAction) {
+        let result = self
+            .slot
+            .handle_event_with_targets(event, bounds, snap_targets, fates);
+        self.inspecting = self.slot.hovered && !self.slot.disabled && !self.slot.dragging;
+        result
     }
 }
