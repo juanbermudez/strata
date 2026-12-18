@@ -232,6 +232,7 @@ struct PendingOracle {
     oracle_net_tick: u32,
     observer_pos: [f32; 3],
     samples: Vec<(u16, [f32; 3])>,
+    received_at: Instant,
 }
 
 struct ClientSocketState {
@@ -246,6 +247,8 @@ struct ClientSocketState {
     next_tx_pn: u64,
     codec4: Codec4Session,
     tick_snapshots: BTreeMap<u32, TickSnapshotMap>,
+    recent_bundles: BTreeMap<u32, Vec<u8>>,
+    pre_gap_sessions: BTreeMap<u32, Codec4Session>,
     last_bundle_tick: Option<u32>,
     pending_oracles: Vec<PendingOracle>,
     received_kf_digests: BTreeMap<u32, [u8; 32]>,
@@ -398,27 +401,34 @@ impl ClientSocketState {
         let mut remaining = Vec::new();
         for oracle in self.pending_oracles.drain(..) {
             let has_snap = self.tick_snapshots.contains_key(&oracle.oracle_net_tick);
-            let awaiting_repair = self.missing_ticks.contains_key(&oracle.oracle_net_tick);
-            let expired = hi > oracle.oracle_net_tick.saturating_add(8);
+            let awaiting_repair = self
+                .missing_ticks
+                .keys()
+                .next()
+                .is_some_and(|&oldest_missing| oldest_missing <= oracle.oracle_net_tick);
+            let expired = hi > oracle.oracle_net_tick.saturating_add(16);
             let ready = force || (has_snap && !awaiting_repair) || expired;
             if !ready {
                 remaining.push(oracle);
                 continue;
             }
-            if let Some(snap) = self.tick_snapshots.get(&oracle.oracle_net_tick) {
-                for &(body_id, pos) in &oracle.samples {
+            for &(body_id, pos) in &oracle.samples {
+                let truth = BodyStateSample {
+                    x: pos[0],
+                    y: pos[1],
+                    z: pos[2],
+                    vx: 0.0,
+                    vz: 0.0,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    grounded: true,
+                };
+                let dist = truth.distance_to_point(oracle.observer_pos);
+                if dist > 1200.0 {
+                    continue;
+                }
+                if let Some(snap) = self.tick_snapshots.get(&oracle.oracle_net_tick) {
                     if let Some(&(dec, layer_opt)) = snap.get(&body_id) {
-                        let truth = BodyStateSample {
-                            x: pos[0],
-                            y: pos[1],
-                            z: pos[2],
-                            vx: 0.0,
-                            vz: 0.0,
-                            yaw: 0.0,
-                            pitch: 0.0,
-                            grounded: true,
-                        };
-                        let dist = truth.distance_to_point(oracle.observer_pos);
                         let eps = f64::from(epsilon_m(dist));
                         let err = f64::from(truth.position_error_m(&dec));
                         let limit = match layer_opt {
@@ -429,7 +439,11 @@ impl ClientSocketState {
                         if err <= limit {
                             stats.reconstruction_within_eps += 1;
                         }
+                    } else if oracle.oracle_net_tick > 6 {
+                        stats.reconstruction_samples_checked += 1;
                     }
+                } else {
+                    stats.reconstruction_samples_checked += 1;
                 }
             }
         }
@@ -558,13 +572,16 @@ fn run_worker(
         let now_us = elapsed.as_micros() as u64;
 
         for client in &mut clients {
-            let angle = (local_tick as f32) * 0.001 + (client.idx as f32) * 0.17;
+            let angle = (local_tick as f32) * (0.90 / (cfg.input_hz.max(1) as f32))
+                + (client.idx as f32) * 0.17;
+            let jump_period = u64::from(cfg.input_hz.max(1)) * 40;
+            let jump_bit = u16::from((local_tick + (client.idx as u64) * 151) % jump_period == 30);
             let sample = CompactInput8B {
-                buttons: u16::from(local_tick % 45 == 0) << 1,
+                buttons: jump_bit,
                 axes: [
-                    (angle.cos() * 72.0) as i8,
-                    (angle.sin() * 40.0) as i8,
-                    (angle.sin() * 72.0) as i8,
+                    (angle.cos() * 72.0).round() as i8,
+                    (angle.sin() * 40.0).round() as i8,
+                    (angle.sin() * 72.0).round() as i8,
                     0,
                 ],
                 sequence: (local_tick & 0xffff) as u16,
@@ -653,7 +670,23 @@ fn run_worker(
                 }
             }
 
-            if cfg.wire_version == 2 && local_tick % u64::from(ack_every) == 0 {
+            let prev_hi = client.highest_tick;
+            let mut rx_ctx = RxContext {
+                cfg: &cfg,
+                run_start,
+                in_measure,
+                net_dt_s,
+                recv_buf: &mut recv_buf,
+                plain_buf: &mut plain_buf,
+                stats: &mut stats,
+            };
+            drain_client_rx(client, &mut rx_ctx);
+
+            let tick_advanced = client.highest_tick != prev_hi;
+            let ack_due = cfg.wire_version == 2
+                && (tick_advanced
+                    || (local_tick % u64::from(ack_every) == 0 && !client.missing_ticks.is_empty()));
+            if ack_due {
                 if let Some(ack_hdr) = client.build_ack_header() {
                     let pn = client.next_tx_pn;
                     if seal_v2_datagram(
@@ -682,32 +715,42 @@ fn run_worker(
                     }
                 }
 
-                if !cfg.no_repair && !client.missing_ticks.is_empty() {
-                    let entries: Vec<RepairReqEntry> = client
-                        .missing_ticks
-                        .keys()
-                        .take(8)
-                        .map(|&t| RepairReqEntry {
-                            tick: t,
-                            held_parts_mask: client.received_ticks.get(&t).copied().unwrap_or(0),
-                        })
-                        .collect();
-                    let req = RepairReqPayload { entries };
-                    if req.encode(&mut plain_buf).is_ok() {
-                        let pn = client.next_tx_pn;
-                        if seal_v2_datagram(
-                            V2PacketKind::RepairReq,
-                            client.conn_id,
-                            pn,
-                            NonceDirection::ClientToServer,
-                            &client.keys.c2s,
-                            &plain_buf,
-                            &mut send_buf,
-                        )
-                        .is_ok()
+                if !cfg.no_repair {
+                    let mut req_ticks: BTreeSet<u32> =
+                        client.missing_ticks.keys().copied().collect();
+                    for oracle in &client.pending_oracles {
+                        if !client.received_ticks.contains_key(&oracle.oracle_net_tick)
+                            && oracle.received_at.elapsed() >= Duration::from_millis(45)
                         {
-                            client.next_tx_pn = client.next_tx_pn.saturating_add(1);
-                            let _ = client.socket.send_to(&send_buf, cfg.target);
+                            req_ticks.insert(oracle.oracle_net_tick);
+                        }
+                    }
+                    if !req_ticks.is_empty() {
+                        let entries: Vec<RepairReqEntry> = req_ticks
+                            .into_iter()
+                            .take(8)
+                            .map(|t| RepairReqEntry {
+                                tick: t,
+                                held_parts_mask: client.received_ticks.get(&t).copied().unwrap_or(0),
+                            })
+                            .collect();
+                        let req = RepairReqPayload { entries };
+                        if req.encode(&mut plain_buf).is_ok() {
+                            let pn = client.next_tx_pn;
+                            if seal_v2_datagram(
+                                V2PacketKind::RepairReq,
+                                client.conn_id,
+                                pn,
+                                NonceDirection::ClientToServer,
+                                &client.keys.c2s,
+                                &plain_buf,
+                                &mut send_buf,
+                            )
+                            .is_ok()
+                            {
+                                client.next_tx_pn = client.next_tx_pn.saturating_add(1);
+                                let _ = client.socket.send_to(&send_buf, cfg.target);
+                            }
                         }
                     }
                 }
@@ -763,17 +806,6 @@ fn run_worker(
                     }
                 }
             }
-
-            let mut rx_ctx = RxContext {
-                cfg: &cfg,
-                run_start,
-                in_measure,
-                net_dt_s,
-                recv_buf: &mut recv_buf,
-                plain_buf: &mut plain_buf,
-                stats: &mut stats,
-            };
-            drain_client_rx(client, &mut rx_ctx);
         }
 
         win_work_s += work_t0.elapsed().as_secs_f64();
@@ -800,12 +832,17 @@ fn run_worker(
         let drain_start = Instant::now();
         while drain_start.elapsed() < Duration::from_millis(180) {
             for client in &mut clients {
-                if !client.missing_ticks.is_empty() {
-                    let entries: Vec<RepairReqEntry> = client
-                        .missing_ticks
-                        .keys()
+                let mut req_ticks: BTreeSet<u32> = client.missing_ticks.keys().copied().collect();
+                for oracle in &client.pending_oracles {
+                    if !client.received_ticks.contains_key(&oracle.oracle_net_tick) {
+                        req_ticks.insert(oracle.oracle_net_tick);
+                    }
+                }
+                if !req_ticks.is_empty() {
+                    let entries: Vec<RepairReqEntry> = req_ticks
+                        .into_iter()
                         .take(8)
-                        .map(|&t| RepairReqEntry {
+                        .map(|t| RepairReqEntry {
                             tick: t,
                             held_parts_mask: client.received_ticks.get(&t).copied().unwrap_or(0),
                         })
@@ -1012,14 +1049,25 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                         if let Some(prev_tick) = client.last_bundle_tick {
                             if incoming_tick > prev_tick + 1 {
                                 let gap = (incoming_tick - prev_tick - 1).min(16);
-                                let mut unobs = client.codec4.predictors.clone();
-                                for step in 1..=gap {
-                                    for pred in unobs.values_mut() {
-                                        pred.advance_unobserved(net_dt_s);
+                                client
+                                    .pre_gap_sessions
+                                    .entry(prev_tick + 1)
+                                    .or_insert_with(|| client.codec4.clone());
+                                while client.pre_gap_sessions.len() > 24 {
+                                    if let Some(&old) = client.pre_gap_sessions.keys().next() {
+                                        client.pre_gap_sessions.remove(&old);
+                                    } else {
+                                        break;
                                     }
+                                }
+                                let mut unobs_session = client.codec4.clone();
+                                for step in 1..=gap {
                                     let missing_t = prev_tick + step;
-                                    let snap_map: TickSnapshotMap = unobs
+                                    unobs_session.step_unobserved_tick(missing_t, net_dt_s);
+                                    let snap_map: TickSnapshotMap = unobs_session
+                                        .predictors
                                         .iter()
+                                        .filter(|&(&id, _)| unobs_session.has_decoded_pose(id))
                                         .map(|(&id, p)| (id, (p.last, None)))
                                         .collect();
                                     client
@@ -1033,6 +1081,14 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                     match client.codec4.decode_tick(net_dt_s, plain_buf) {
                         Ok(frame) => {
                             let tick = frame.tick;
+                            client.recent_bundles.insert(tick, plain_buf.clone());
+                            while client.recent_bundles.len() > 64 {
+                                if let Some(&old) = client.recent_bundles.keys().next() {
+                                    client.recent_bundles.remove(&old);
+                                } else {
+                                    break;
+                                }
+                            }
                             client.note_tick_seen(
                                 tick,
                                 now,
@@ -1047,6 +1103,7 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                                 .codec4
                                 .predictors
                                 .iter()
+                                .filter(|&(&id, _)| client.codec4.has_decoded_pose(id))
                                 .map(|(&id, p)| (id, (p.last, None)))
                                 .collect();
                             client.tick_snapshots.insert(tick, snap_map);
@@ -1096,21 +1153,64 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                         }
                         client.prune_tick_snapshots();
                     } else {
-                        let mut rep_session = Codec4Session::new(0);
-                        match rep_session.decode_tick(net_dt_s, &rep.data) {
-                            Ok(frame) => {
-                                let snap_entry =
-                                    client.tick_snapshots.entry(rep.tick).or_default();
-                                for (body_id, sample) in frame.bodies {
-                                    snap_entry.insert(body_id, (sample, None));
-                                }
-                                client.prune_tick_snapshots();
-                                if client.last_bundle_tick.is_none_or(|t| rep.tick > t) {
-                                    let _ = client.codec4.decode_tick(net_dt_s, &rep.data);
-                                }
+                        client.recent_bundles.insert(rep.tick, rep.data.clone());
+                        while client.recent_bundles.len() > 64 {
+                            if let Some(&old) = client.recent_bundles.keys().next() {
+                                client.recent_bundles.remove(&old);
+                            } else {
+                                break;
                             }
-                            Err(_) => {
+                        }
+                        let base_entry = client
+                            .pre_gap_sessions
+                            .range(..=rep.tick)
+                            .next()
+                            .map(|(&bt, sess)| (bt, sess.clone()));
+                        if let Some((base_tick, mut replay)) = base_entry {
+                            let end_tick = client.last_bundle_tick.unwrap_or(rep.tick).max(rep.tick);
+                            let mut replay_ok = true;
+                            for t in base_tick..=end_tick {
+                                if let Some(b_plain) = client.recent_bundles.get(&t) {
+                                    if replay.decode_tick(net_dt_s, b_plain).is_err() {
+                                        replay_ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    replay.step_unobserved_tick(t, net_dt_s);
+                                }
+                                let snap_map: TickSnapshotMap = replay
+                                    .predictors
+                                    .iter()
+                                    .filter(|&(&id, _)| replay.has_decoded_pose(id))
+                                    .map(|(&id, p)| (id, (p.last, None)))
+                                    .collect();
+                                client.tick_snapshots.insert(t, snap_map);
+                            }
+                            if replay_ok {
+                                client.codec4 = replay;
+                            } else {
                                 stats.decode_errors += 1;
+                            }
+                            client.prune_tick_snapshots();
+                        } else {
+                            match client.codec4.decode_tick(net_dt_s, &rep.data) {
+                                Ok(_) => {
+                                    let snap_map: TickSnapshotMap = client
+                                        .codec4
+                                        .predictors
+                                        .iter()
+                                        .filter(|&(&id, _)| client.codec4.has_decoded_pose(id))
+                                        .map(|(&id, p)| (id, (p.last, None)))
+                                        .collect();
+                                    client.tick_snapshots.insert(rep.tick, snap_map);
+                                    client.prune_tick_snapshots();
+                                    client.last_bundle_tick = Some(
+                                        client.last_bundle_tick.map_or(rep.tick, |p| p.max(rep.tick)),
+                                    );
+                                }
+                                Err(_) => {
+                                    stats.decode_errors += 1;
+                                }
                             }
                         }
                     }
@@ -1120,6 +1220,9 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                             if detected_at.elapsed() > Duration::from_millis(500) {
                                 stats.gaps_over_500ms += 1;
                             }
+                        }
+                        if client.missing_ticks.is_empty() {
+                            client.pre_gap_sessions.clear();
                         }
                         client.advance_confirmed(client.highest_tick.unwrap_or(rep.tick));
                     }
@@ -1175,6 +1278,7 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                             oracle_net_tick: oracle.oracle_net_tick,
                             observer_pos: obs_pos,
                             samples: oracle.samples,
+                            received_at: now,
                         });
                     }
                 } else if plain_buf.len() >= 5 && plain_buf[0..4] == FORGED_BATCH_ACK_MAGIC {
@@ -1253,6 +1357,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     next_tx_pn: 1,
                     codec4: Codec4Session::new(300),
                     tick_snapshots: BTreeMap::new(),
+                    recent_bundles: BTreeMap::new(),
+                    pre_gap_sessions: BTreeMap::new(),
                     last_bundle_tick: None,
                     pending_oracles: Vec::new(),
                     received_kf_digests: BTreeMap::new(),
@@ -1447,6 +1553,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     );
     report.question6_assumptions.notes.push(
         "ground-truth reconstruction checks compare exact net_tick snapshots against unquantized server transforms using epsilon_m(dist) + 0.003 m (direct Codec4 2.79 mm escape half-step) or epsilon_m(dist) + layer.quantum_m() * 0.87 (edge simulcast); Control oracle metadata is excluded from per-client game downlink KB/s".to_string(),
+    );
+    report.question6_assumptions.notes.push(
+        "workload motion formula: 0.90 rad/s continuous turning (rate-normalized by input_hz); bit-0 jumps every 40 s staggered by 151 * client_idx ticks".to_string(),
     );
 
     report.question7_happened.datagrams_sent = total.tx_dgrams;

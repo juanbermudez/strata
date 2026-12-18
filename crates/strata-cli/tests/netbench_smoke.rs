@@ -185,6 +185,7 @@ fn smoke_direct_server_and_swarm_loopback_with_tamper_and_ge_loss() {
     assert_has_all_seven_questions(&srv_json);
     assert_has_all_seven_questions(&swm_json);
 
+    assert_eq!(srv_json["question2_tuning"]["repair_enabled"], true);
     assert_eq!(swm_json["question4_errors"]["bind_attempted"], 16);
     assert_eq!(swm_json["question4_errors"]["bind_succeeded"], 16);
     assert_eq!(swm_json["question4_errors"]["eaddrinuse_count"], 0);
@@ -213,7 +214,7 @@ fn smoke_direct_server_and_swarm_loopback_with_tamper_and_ge_loss() {
         swm_json["question7_happened"]["reconstruction_within_eps_pct"]
             .as_f64()
             .unwrap_or(0.0)
-            >= 95.0
+            >= 99.9
     );
     assert!(
         swm_json["question7_happened"]["state_checksums_matched"]
@@ -236,13 +237,13 @@ fn smoke_codec_replay_strace1_and_forged_batch_rejection() {
     for t in 1u32..=120u32 {
         let mut bodies = Vec::with_capacity(body_count as usize);
         for b in 0..body_count {
-            let phase = (t as f32) * 0.04 + (b as f32) * 0.5;
+            let phase = (t as f32) * 0.015 + (b as f32) * 0.5;
             bodies.push(StraceBodySample {
                 x: (b as f32) * 18.0 + phase.cos() * 4.0,
                 y: 0.9,
                 z: (b as f32) * 12.0 + phase.sin() * 4.0,
-                vx: -phase.sin() * 2.0,
-                vz: phase.cos() * 2.0,
+                vx: -phase.sin() * 3.6,
+                vz: phase.cos() * 3.6,
                 yaw: phase.sin() * 0.8,
                 pitch: 0.02,
                 grounded: 1,
@@ -322,6 +323,18 @@ fn smoke_codec_replay_strace1_and_forged_batch_rejection() {
     assert_eq!(cjson["question6_assumptions"]["synthetic_body_replication"], true);
     assert!(cjson["reduction_vs_raw32"].as_f64().unwrap_or(0.0) > 1.0);
     assert!(cjson["max_err_by_ring_m"].is_object());
+    assert!(
+        cjson["question7_happened"]["reconstruction_within_eps_pct"]
+            .as_f64()
+            .unwrap_or(0.0)
+            >= 99.5
+    );
+    assert!(
+        cjson["mean_bytes_per_active_body_update"]
+            .as_f64()
+            .unwrap_or(99.0)
+            <= 10.0
+    );
 
     let psk = write_psk(&dir);
     let server_port = pick_free_udp_port();

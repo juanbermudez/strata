@@ -296,6 +296,7 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
 
     let mut splitter = EdgeSimulcastSplitter::new(cfg.max_seats);
     let mut history = PublicationHistory128::new();
+    let mut peer_last_repair_sent: BTreeMap<(u32, u32), u32> = BTreeMap::new();
     let mut peers: BTreeMap<u32, SimulcastClientPeer> = BTreeMap::new();
     let mut host_addr: Option<SocketAddr> = None;
     let mut host_rx_window = PacketNumberWindow::new();
@@ -306,6 +307,7 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
     let mut last_sent_oracle_seq = 0u64;
     let mut last_fanned_tick = 0u32;
     let mut slices_tick = 0u32;
+    let mut slices_first_seen_net_tick: u32 = 0;
 
     let mut recv_buf = [0u8; MAX_DATAGRAM_LEN + 64];
     let mut plain_buf = Vec::new();
@@ -439,6 +441,7 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                                         if cur_t != slices_tick {
                                             current_tick_slices.clear();
                                             slices_tick = cur_t;
+                                            slices_first_seen_net_tick = net_tick;
                                         }
                                         current_tick_slices.push(plain_buf.clone());
                                     }
@@ -600,19 +603,28 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                                     if let Some((rtick, outcome)) =
                                         history.request_from_header(&ack_hdr)
                                     {
-                                        let tx_k = peer.keys.h2e;
-                                        let _ = queue_repairs_from_outcome(
-                                            &history,
-                                            rtick,
-                                            ack_hdr.parts_mask,
-                                            outcome,
-                                            RepairTarget {
-                                                conn_id,
-                                                tx_key: &tx_k,
-                                                next_pn: &mut peer.control_pn,
-                                                pending_repairs: &mut peer.pending_repairs,
-                                            },
-                                        );
+                                        let recent = peer_last_repair_sent
+                                            .get(&(conn_id, rtick))
+                                            .is_some_and(|&s| net_tick.saturating_sub(s) < 4);
+                                        if !recent {
+                                            let tx_k = peer.keys.h2e;
+                                            let queued = queue_repairs_from_outcome(
+                                                &history,
+                                                rtick,
+                                                ack_hdr.parts_mask,
+                                                outcome,
+                                                RepairTarget {
+                                                    conn_id,
+                                                    tx_key: &tx_k,
+                                                    next_pn: &mut peer.control_pn,
+                                                    pending_repairs: &mut peer.pending_repairs,
+                                                },
+                                            );
+                                            if queued > 0 {
+                                                peer_last_repair_sent
+                                                    .insert((conn_id, rtick), net_tick);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -622,11 +634,17 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                                 if let Ok(req) = RepairReqPayload::decode(&plain_buf) {
                                     let tx_k = peer.keys.h2e;
                                     for entry in req.entries.into_iter().take(8) {
+                                        let recent = peer_last_repair_sent
+                                            .get(&(conn_id, entry.tick))
+                                            .is_some_and(|&s| net_tick.saturating_sub(s) < 4);
+                                        if recent {
+                                            continue;
+                                        }
                                         let outcome = history.request_from_received(
                                             entry.tick,
                                             entry.held_parts_mask,
                                         );
-                                        let _ = queue_repairs_from_outcome(
+                                        let queued = queue_repairs_from_outcome(
                                             &history,
                                             entry.tick,
                                             entry.held_parts_mask,
@@ -638,6 +656,10 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                                                 pending_repairs: &mut peer.pending_repairs,
                                             },
                                         );
+                                        if queued > 0 {
+                                            peer_last_repair_sent
+                                                .insert((conn_id, entry.tick), net_tick);
+                                        }
                                     }
                                 }
                             }
@@ -762,8 +784,15 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
             }
         }
 
+        if net_tick % 64 == 0 {
+            let keep_since = net_tick.saturating_sub(128);
+            peer_last_repair_sent.retain(|&(_, rt), _| rt >= keep_since);
+        }
+
         let current_host_tick = splitter.current_tick();
-        let should_fanout = current_host_tick != 0 && current_host_tick != last_fanned_tick;
+        let should_fanout = current_host_tick != 0
+            && current_host_tick != last_fanned_tick
+            && net_tick > slices_first_seen_net_tick;
         if should_fanout {
             if !current_tick_slices.is_empty() && !cfg.no_repair {
                 history.record_tick(current_host_tick, current_tick_slices.clone());
@@ -892,6 +921,21 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
         }
     }
 
+    let final_host_tick = splitter.current_tick();
+    if final_host_tick != 0 && final_host_tick != last_fanned_tick {
+        if !current_tick_slices.is_empty() && !cfg.no_repair {
+            history.record_tick(final_host_tick, current_tick_slices.clone());
+        }
+        for peer in peers.values_mut() {
+            if let Ok(fanout) = splitter.fanout_for_seat(&mut peer.observer, &mut scratch_dgram) {
+                if fanout.datagram.len() > max_datagram_bytes {
+                    max_datagram_bytes = fanout.datagram.len();
+                }
+                let _ = client_sock.send_to(&fanout.datagram, peer.addr);
+            }
+        }
+    }
+
     if !cfg.no_repair {
         let drain_start = Instant::now();
         while drain_start.elapsed() < Duration::from_millis(300) {
@@ -913,26 +957,50 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                     &mut peer.rx_window,
                     &mut plain_buf,
                 ) {
-                    if hdr.kind == V2PacketKind::RepairReq {
-                        if let Ok(req) = RepairReqPayload::decode(&plain_buf) {
-                            let tx_k = peer.keys.h2e;
-                            for entry in req.entries.into_iter().take(8) {
-                                let outcome = history
-                                    .request_from_received(entry.tick, entry.held_parts_mask);
-                                let _ = queue_repairs_from_outcome(
-                                    &history,
-                                    entry.tick,
-                                    entry.held_parts_mask,
-                                    outcome,
-                                    RepairTarget {
-                                        conn_id,
-                                        tx_key: &tx_k,
-                                        next_pn: &mut peer.control_pn,
-                                        pending_repairs: &mut peer.pending_repairs,
-                                    },
-                                );
+                    match hdr.kind {
+                        V2PacketKind::Ack => {
+                            if let Ok(ack_hdr) = DownlinkRepairHeader::from_bytes(&plain_buf) {
+                                if let Some((rtick, outcome)) =
+                                    history.request_from_header(&ack_hdr)
+                                {
+                                    let tx_k = peer.keys.h2e;
+                                    let _ = queue_repairs_from_outcome(
+                                        &history,
+                                        rtick,
+                                        ack_hdr.parts_mask,
+                                        outcome,
+                                        RepairTarget {
+                                            conn_id,
+                                            tx_key: &tx_k,
+                                            next_pn: &mut peer.control_pn,
+                                            pending_repairs: &mut peer.pending_repairs,
+                                        },
+                                    );
+                                }
                             }
                         }
+                        V2PacketKind::RepairReq => {
+                            if let Ok(req) = RepairReqPayload::decode(&plain_buf) {
+                                let tx_k = peer.keys.h2e;
+                                for entry in req.entries.into_iter().take(8) {
+                                    let outcome = history
+                                        .request_from_received(entry.tick, entry.held_parts_mask);
+                                    let _ = queue_repairs_from_outcome(
+                                        &history,
+                                        entry.tick,
+                                        entry.held_parts_mask,
+                                        outcome,
+                                        RepairTarget {
+                                            conn_id,
+                                            tx_key: &tx_k,
+                                            next_pn: &mut peer.control_pn,
+                                            pending_repairs: &mut peer.pending_repairs,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }

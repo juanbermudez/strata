@@ -85,6 +85,7 @@ run_direct_pair() {
     if [ "$side" = "B" ]; then
       workers=2
     fi
+    capture_netstat "$sc_dir/netstat-before-${side}-r${k}.txt"
     "$NB" server \
       --authority server --transport direct \
       --walkers "$walkers" --encoder-workers "$workers" \
@@ -108,6 +109,7 @@ run_direct_pair() {
     local swm_pid=$!
     sample_ps_loop "$swm_pid" "${srv_pid},${swm_pid}" "$sc_dir/ps-${side}-r${k}.txt" "$sc_dir/ps-swarm-${side}-r${k}.txt"
     wait "$srv_pid" "$swm_pid"
+    capture_netstat "$sc_dir/netstat-after-${side}-r${k}.txt"
   done
 }
 
@@ -128,6 +130,7 @@ capture_netstat "$OUT_DIR/a256-direct/netstat-after.txt"
 mkdir -p "$OUT_DIR/a128-edge"
 capture_netstat "$OUT_DIR/a128-edge/netstat-before.txt"
 for k in $(seq 1 "$PAIRS"); do
+  capture_netstat "$OUT_DIR/a128-edge/netstat-before-A-r${k}.txt"
   "$NB" server \
     --authority server --transport direct \
     --walkers 128 --encoder-workers 2 \
@@ -151,7 +154,9 @@ for k in $(seq 1 "$PAIRS"); do
   SWM_A=$!
   sample_ps_loop "$SWM_A" "${SRV_A},${SWM_A}" "$OUT_DIR/a128-edge/ps-A-r${k}.txt" "$OUT_DIR/a128-edge/ps-swarm-A-r${k}.txt"
   wait "$SRV_A" "$SWM_A"
+  capture_netstat "$OUT_DIR/a128-edge/netstat-after-A-r${k}.txt"
 
+  capture_netstat "$OUT_DIR/a128-edge/netstat-before-B-r${k}.txt"
   "$NB" edge \
     --client-bind 127.0.0.1:27015 --host-bind 127.0.0.1:27017 \
     --max-seats 5120 --mode simulcast --wire-version 2 \
@@ -184,12 +189,14 @@ for k in $(seq 1 "$PAIRS"); do
   SWM_B=$!
   sample_ps_loop "$SWM_B" "${EDGE_B},${SRV_B},${SWM_B}" "$OUT_DIR/a128-edge/ps-B-r${k}.txt" "$OUT_DIR/a128-edge/ps-swarm-B-r${k}.txt"
   wait "$EDGE_B" "$SRV_B" "$SWM_B"
+  capture_netstat "$OUT_DIR/a128-edge/netstat-after-B-r${k}.txt"
 done
 capture_netstat "$OUT_DIR/a128-edge/netstat-after.txt"
 
 mkdir -p "$OUT_DIR/a5000-relay"
 capture_netstat "$OUT_DIR/a5000-relay/netstat-before.txt"
 for k in $(seq 1 "$PAIRS"); do
+  capture_netstat "$OUT_DIR/a5000-relay/netstat-before-A-r${k}.txt"
   "$NB" edge \
     --client-bind 127.0.0.1:27015 --host-bind 127.0.0.1:27017 \
     --max-seats 5120 --mode relay --wire-version 1 --no-repair \
@@ -212,7 +219,9 @@ for k in $(seq 1 "$PAIRS"); do
   SWM_RA=$!
   sample_ps_loop "$SWM_RA" "${EDGE_RA},${SWM_RA}" "$OUT_DIR/a5000-relay/ps-A-r${k}.txt" "$OUT_DIR/a5000-relay/ps-swarm-A-r${k}.txt"
   wait "$EDGE_RA" "$SWM_RA"
+  capture_netstat "$OUT_DIR/a5000-relay/netstat-after-A-r${k}.txt"
 
+  capture_netstat "$OUT_DIR/a5000-relay/netstat-before-B-r${k}.txt"
   "$NB" edge \
     --client-bind 127.0.0.1:27015 --host-bind 127.0.0.1:27017 \
     --max-seats 5120 --mode relay --wire-version 2 \
@@ -235,6 +244,7 @@ for k in $(seq 1 "$PAIRS"); do
   SWM_RB=$!
   sample_ps_loop "$SWM_RB" "${EDGE_RB},${SWM_RB}" "$OUT_DIR/a5000-relay/ps-B-r${k}.txt" "$OUT_DIR/a5000-relay/ps-swarm-B-r${k}.txt"
   wait "$EDGE_RB" "$SWM_RB"
+  capture_netstat "$OUT_DIR/a5000-relay/netstat-after-B-r${k}.txt"
 done
 capture_netstat "$OUT_DIR/a5000-relay/netstat-after.txt"
 

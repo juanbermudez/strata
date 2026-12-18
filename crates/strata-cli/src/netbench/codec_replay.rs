@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::time::Instant;
 
@@ -25,11 +25,11 @@ const FIELD_HALF_EXTENT_M: f32 = 1000.0;
 const AOI_NEAR_MAX_M: f32 = 120.0;
 const AOI_MID_MAX_M: f32 = 350.0;
 const AOI_FAR_MAX_M: f32 = 1200.0;
-const AOI_NEAR_COUNT: usize = 16;
-const AOI_MID_COUNT: usize = 32;
-const AOI_NEAR_RATE: f32 = 1.0;
-const AOI_MID_RATE: f32 = 0.5;
-const AOI_FAR_RATE: f32 = 5.0 / 30.0;
+const AOI_NEAR_COUNT: usize = 12;
+const AOI_MID_COUNT: usize = 24;
+const AOI_NEAR_RATE: f32 = 10.0 / 30.0;
+const AOI_MID_RATE: f32 = 3.0 / 30.0;
+const AOI_FAR_RATE: f32 = 0.5 / 30.0;
 const MAX_BODIES_PER_TICK: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +237,10 @@ fn generate_observers(count: usize, mode: ObserverMode, seed: u64) -> Vec<[f32; 
     out
 }
 
+fn is_active_strace_body(s: &StraceBodySample) -> bool {
+    !(s.x == 0.0 && s.y == 0.0 && s.z == 0.0 && s.vx == 0.0 && s.vz == 0.0 && s.grounded == 0)
+}
+
 fn replicate_tick_bodies(
     tick: &StraceTick,
     offsets: &[[f32; 2]],
@@ -256,8 +260,11 @@ fn replicate_tick_bodies(
                 vz: 0.0,
                 yaw: 0.0,
                 pitch: 0.0,
-                grounded: 1,
+                grounded: 0,
             });
+        if !is_active_strace_body(&src) {
+            continue;
+        }
         let mut sample: BodyStateSample = src.into();
         sample.x = (sample.x + offset[0]).clamp(-FIELD_HALF_EXTENT_M, FIELD_HALF_EXTENT_M);
         sample.z = (sample.z + offset[1]).clamp(-FIELD_HALF_EXTENT_M, FIELD_HALF_EXTENT_M);
@@ -374,11 +381,23 @@ fn measure_swd1_bytes_per_tick(
     }
 }
 
+struct ReplayTickSlice<'a> {
+    net_tick: u32,
+    dt_s: f32,
+    bodies: &'a [(u16, BodyStateSample)],
+    first_active_tick: &'a BTreeMap<u16, u32>,
+    part_updates: &'a [(u16, u32)],
+    bursts: &'a [strata_net::codec4::StraceBurst],
+    occupancy: &'a [(u16, Bitboard64<Planar8x8>)],
+}
+
 struct ObserverSimState {
     pos: [f32; 3],
     encoder: Codec4Session,
     decoder: Codec4Session,
     priority: BTreeMap<u16, f32>,
+    sent_bodies_by_tick: BTreeMap<u32, Vec<u16>>,
+    nacked_resync_bodies: BTreeSet<u16>,
     received_ticks: BTreeMap<u32, bool>,
     ack_queue: VecDeque<(u32, u32)>,
     highest_rx_tick: u32,
@@ -407,6 +426,8 @@ impl ObserverSimState {
             encoder: Codec4Session::new(300),
             decoder: Codec4Session::new(300),
             priority: BTreeMap::new(),
+            sent_bodies_by_tick: BTreeMap::new(),
+            nacked_resync_bodies: BTreeSet::new(),
             received_ticks: BTreeMap::new(),
             ack_queue: VecDeque::new(),
             highest_rx_tick: 0,
@@ -429,17 +450,48 @@ impl ObserverSimState {
         }
     }
 
-    fn process_tick(
-        &mut self,
-        net_tick: u32,
-        dt_s: f32,
-        bodies: &[(u16, BodyStateSample)],
-        part_updates: &[(u16, u32)],
-        bursts: &[strata_net::codec4::StraceBurst],
-        occupancy: &[(u16, Bitboard64<Planar8x8>)],
-    ) {
+    fn reset_for_new_trace(&mut self) {
+        self.encoder = Codec4Session::new(300);
+        self.decoder = Codec4Session::new(300);
+        self.priority.clear();
+        self.sent_bodies_by_tick.clear();
+        self.nacked_resync_bodies.clear();
+        self.received_ticks.clear();
+        self.ack_queue.clear();
+        self.highest_rx_tick = 0;
+        self.has_rx = false;
+    }
+
+    fn process_tick(&mut self, slice: &ReplayTickSlice<'_>) {
+        let net_tick = slice.net_tick;
+        let dt_s = slice.dt_s;
+        let bodies = slice.bodies;
+        let first_active_tick = slice.first_active_tick;
+        let part_updates = slice.part_updates;
+        let bursts = slice.bursts;
+        let occupancy = slice.occupancy;
         if let Some((ack_tick, ack_mask)) = self.ack_queue.pop_front() {
             self.encoder.on_ack(ack_tick, ack_mask);
+            let ack_hdr = DownlinkRepairHeader {
+                ack_tick,
+                ack_mask,
+                parts_mask: u64::MAX,
+            };
+            let mut done_ticks = Vec::new();
+            for (&sent_t, sent_ids) in &self.sent_bodies_by_tick {
+                if sent_t > ack_tick {
+                    continue;
+                }
+                if !ack_hdr.acks_tick(sent_t) {
+                    for &id in sent_ids {
+                        self.nacked_resync_bodies.insert(id);
+                    }
+                }
+                done_ticks.push(sent_t);
+            }
+            for t in done_ticks {
+                self.sent_bodies_by_tick.remove(&t);
+            }
         }
 
         let mut ranked: Vec<(f32, u16, BodyStateSample)> = bodies
@@ -450,26 +502,43 @@ impl ObserverSimState {
 
         let mut near_used = 0usize;
         let mut mid_used = 0usize;
-        let mut due: Vec<(f32, f32, u16, BodyStateSample)> = Vec::new();
-        for &(dist, body_id, sample) in &ranked {
+        let mut due: Vec<(f32, f32, u16, BodyStateSample, bool)> = Vec::new();
+        for &(dist, body_id, mut sample) in &ranked {
+            if dist > AOI_FAR_MAX_M {
+                continue;
+            }
             let rate = if dist < AOI_NEAR_MAX_M && near_used < AOI_NEAR_COUNT {
                 near_used += 1;
                 AOI_NEAR_RATE
             } else if dist < AOI_MID_MAX_M && mid_used < AOI_MID_COUNT {
                 mid_used += 1;
                 AOI_MID_RATE
-            } else if dist <= AOI_FAR_MAX_M {
-                AOI_FAR_RATE
             } else {
-                0.0
+                AOI_FAR_RATE
             };
-            if rate <= 0.0 {
-                continue;
-            }
             let entry = self.priority.entry(body_id).or_insert(0.0);
             *entry += rate;
-            if *entry >= 1.0 {
-                due.push((*entry, dist, body_id, sample));
+            let scheduled = *entry >= 1.0;
+            let eps = epsilon_m(dist);
+            let (pred_err, grounded_changed) =
+                self.encoder
+                    .predicted_pose_error_m(net_tick, dt_s, body_id, &sample);
+            let nacked_resync = self.nacked_resync_bodies.contains(&body_id);
+            if nacked_resync || grounded_changed || pred_err > 0.85 * eps {
+                if !scheduled {
+                    if let Some((ay, ap)) = self.encoder.acked_or_pending_aim(body_id) {
+                        sample.yaw = ay;
+                        sample.pitch = ap;
+                    }
+                }
+                let urgency = if nacked_resync {
+                    1020.0
+                } else {
+                    10.0 + (pred_err / eps.max(1e-3)).min(1000.0)
+                };
+                due.push((urgency, dist, body_id, sample, scheduled));
+            } else if scheduled {
+                due.push((*entry, dist, body_id, sample, true));
             }
         }
         due.sort_by(|a, b| {
@@ -478,15 +547,19 @@ impl ObserverSimState {
                 .then(a.2.cmp(&b.2))
         });
 
-        let selected: Vec<(u16, BodyStateSample)> = due
+        let selected: Vec<(u16, BodyStateSample, bool)> = due
             .iter()
             .take(MAX_BODIES_PER_TICK)
-            .map(|&(_, _, id, sample)| (id, sample))
+            .map(|&(_, _, id, sample, scheduled)| (id, sample, scheduled))
             .collect();
-        self.potential_body_updates += selected.len() as u64;
+        let selected_samples: Vec<(u16, BodyStateSample)> = selected
+            .iter()
+            .map(|&(id, sample, _)| (id, sample))
+            .collect();
+        self.potential_body_updates += selected_samples.len() as u64;
 
         let max_codec_plain = V2_MAX_PLAINTEXT_LEN - DOWNLINK_REPAIR_HEADER_LEN;
-        let mut encoded_count = selected.len();
+        let mut encoded_count = selected_samples.len();
         let mut plaintext = Vec::new();
         let mut encoded_ok = false;
         let t_enc = Instant::now();
@@ -496,7 +569,7 @@ impl ObserverSimState {
                 tick: net_tick,
                 dt_s,
                 observer_pos: self.pos,
-                bodies: &selected[..encoded_count],
+                bodies: &selected_samples[..encoded_count],
                 heat_updates: &[],
                 part_updates,
                 bursts,
@@ -536,10 +609,18 @@ impl ObserverSimState {
             return;
         }
 
-        for &(body_id, _) in selected.iter().take(encoded_count) {
-            if let Some(p) = self.priority.get_mut(&body_id) {
-                *p = (*p - 1.0).max(0.0);
+        let mut sent_ids = Vec::with_capacity(encoded_count);
+        for &(body_id, _, scheduled) in selected.iter().take(encoded_count) {
+            sent_ids.push(body_id);
+            self.nacked_resync_bodies.remove(&body_id);
+            if scheduled {
+                if let Some(p) = self.priority.get_mut(&body_id) {
+                    *p = (*p - 1.0).max(0.0);
+                }
             }
+        }
+        if !sent_ids.is_empty() {
+            self.sent_bodies_by_tick.insert(net_tick, sent_ids);
         }
 
         let emitted_bodies = if plaintext.len() >= 10 {
@@ -547,18 +628,7 @@ impl ObserverSimState {
         } else {
             0
         };
-        let emitted_bursts = if plaintext.len() >= 10 {
-            usize::from(u16::from_le_bytes([plaintext[6], plaintext[7]]))
-        } else {
-            0
-        };
-        let emitted_occ = if plaintext.len() >= 10 {
-            usize::from(u16::from_le_bytes([plaintext[8], plaintext[9]]))
-        } else {
-            0
-        };
-        let non_body_bytes = 10 + emitted_bursts * 10 + emitted_occ * 10;
-        let body_section_bytes = plaintext.len().saturating_sub(non_body_bytes) as u64;
+        let body_section_bytes = self.encoder.last_encoded_body_bytes as u64;
 
         self.emitted_body_records += emitted_bodies;
         self.wire2_body_bytes += body_section_bytes;
@@ -572,9 +642,7 @@ impl ObserverSimState {
             .is_some_and(|ch| ch.step_drop());
         if dropped {
             self.packets_dropped += 1;
-            for pred in self.decoder.predictors.values_mut() {
-                pred.advance_unobserved(dt_s);
-            }
+            self.decoder.step_unobserved_tick(net_tick, dt_s);
         } else {
             let t_dec = Instant::now();
             match self.decoder.decode_tick(dt_s, &plaintext) {
@@ -598,27 +666,40 @@ impl ObserverSimState {
             self.decode_s += t_dec.elapsed().as_secs_f64();
         }
 
-        if net_tick >= 1 {
+        if net_tick >= 4 {
             for &(body_id, truth) in bodies {
-                if let Some(pred) = self.decoder.predictors.get(&body_id) {
-                    let dist = truth.distance_to_point(self.pos);
-                    let err = f64::from(truth.position_error_m(&pred.last));
-                    let eps = f64::from(epsilon_m(dist));
-                    if dist < AOI_NEAR_MAX_M {
-                        if err > self.max_err_near {
-                            self.max_err_near = err;
+                let first_tick = first_active_tick.get(&body_id).copied().unwrap_or(u32::MAX);
+                if net_tick < first_tick.saturating_add(3) {
+                    continue;
+                }
+                let dist = truth.distance_to_point(self.pos);
+                if dist > AOI_FAR_MAX_M {
+                    continue;
+                }
+                if self.decoder.has_decoded_pose(body_id) {
+                    if let Some(pred) = self.decoder.predictors.get(&body_id) {
+                        let err = f64::from(truth.position_error_m(&pred.last));
+                        let eps = f64::from(epsilon_m(dist));
+                        if dist < AOI_NEAR_MAX_M {
+                            if err > self.max_err_near {
+                                self.max_err_near = err;
+                            }
+                        } else if dist <= AOI_MID_MAX_M {
+                            if err > self.max_err_mid {
+                                self.max_err_mid = err;
+                            }
+                        } else if err > self.max_err_far {
+                            self.max_err_far = err;
                         }
-                    } else if dist <= AOI_MID_MAX_M {
-                        if err > self.max_err_mid {
-                            self.max_err_mid = err;
+                        self.samples_checked += 1;
+                        if err <= eps + 0.003 {
+                            self.samples_within_eps += 1;
                         }
-                    } else if err > self.max_err_far {
-                        self.max_err_far = err;
+                    } else {
+                        self.samples_checked += 1;
                     }
+                } else {
                     self.samples_checked += 1;
-                    if err <= eps + 0.003 {
-                        self.samples_within_eps += 1;
-                    }
                 }
             }
         }
@@ -660,9 +741,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut occ_checks_total = 0u64;
     let mut occ_checks_matched = 0u64;
 
-    let mut global_net_tick = 0u32;
+    let mut truth_occupancy: BTreeMap<u16, Bitboard64<Planar8x8>> = BTreeMap::new();
 
     for (file_idx, trace) in files.iter().enumerate() {
+        if file_idx > 0 {
+            for obs in &mut observers {
+                obs.reset_for_new_trace();
+            }
+            truth_occupancy.clear();
+        }
+        let mut file_net_tick = 0u32;
+        let mut first_active_tick: BTreeMap<u16, u32> = BTreeMap::new();
         let base_bodies = trace.header.body_count as usize;
         let offsets = generate_body_offsets(
             base_bodies,
@@ -675,14 +764,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let dt_s = (1.0 / net_hz) as f32;
 
         let mut sampled_bodies_for_swd1 = Vec::new();
-        let mut truth_occupancy: BTreeMap<u16, Bitboard64<Planar8x8>> = BTreeMap::new();
 
         for (step_idx, tick) in trace.ticks.iter().step_by(stride).enumerate() {
-            global_net_tick = global_net_tick.saturating_add(1);
+            file_net_tick = file_net_tick.saturating_add(1);
             total_net_ticks += 1;
             total_sim_seconds += 1.0 / net_hz;
 
             let rep_bodies = replicate_tick_bodies(tick, &offsets);
+            let active_ids: BTreeSet<u16> = rep_bodies.iter().map(|&(id, _)| id).collect();
+            first_active_tick.retain(|id, _| active_ids.contains(id));
+            for &(id, _) in &rep_bodies {
+                first_active_tick.entry(id).or_insert(file_net_tick);
+            }
             if step_idx < 20 {
                 sampled_bodies_for_swd1.push(rep_bodies.clone());
             }
@@ -705,15 +798,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
             raw32_total_bytes_per_client +=
                 (cfg.recipients as u64) * 32 + (V2_ENVELOPE_OVERHEAD as u64);
 
+            let tick_slice = ReplayTickSlice {
+                net_tick: file_net_tick,
+                dt_s,
+                bodies: &rep_bodies,
+                first_active_tick: &first_active_tick,
+                part_updates: &part_updates,
+                bursts: &tick.bursts,
+                occupancy: &occ_updates,
+            };
             for obs in &mut observers {
-                obs.process_tick(
-                    global_net_tick,
-                    dt_s,
-                    &rep_bodies,
-                    &part_updates,
-                    &tick.bursts,
-                    &occ_updates,
-                );
+                obs.process_tick(&tick_slice);
             }
         }
 
@@ -727,17 +822,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .map(|(&sid, &bb)| (sid, bb))
             .collect();
         for _ in 0..8 {
-            global_net_tick = global_net_tick.saturating_add(1);
+            file_net_tick = file_net_tick.saturating_add(1);
+            let flush_slice = ReplayTickSlice {
+                net_tick: file_net_tick,
+                dt_s,
+                bodies: &flush_bodies,
+                first_active_tick: &first_active_tick,
+                part_updates: &[],
+                bursts: &[],
+                occupancy: &flush_occ,
+            };
             for obs in &mut observers {
                 let saved_ch = obs.channel.take();
-                obs.process_tick(
-                    global_net_tick,
-                    dt_s,
-                    &flush_bodies,
-                    &[],
-                    &[],
-                    &flush_occ,
-                );
+                obs.process_tick(&flush_slice);
                 obs.channel = saved_ch;
             }
         }
@@ -884,7 +981,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     report.question2_tuning.pacing_mode = "offline-trace".to_string();
     report.question2_tuning.worker_count = 1;
     report.question2_tuning.wire_version = 2;
-    report.question2_tuning.repair_enabled = true;
+    report.question2_tuning.repair_enabled = false;
 
     report.question3_limits.tx_bytes_per_s = primary_median * 1000.0;
     report.question3_limits.tx_datagrams_per_s = (total_net_ticks as f64) / sim_s;

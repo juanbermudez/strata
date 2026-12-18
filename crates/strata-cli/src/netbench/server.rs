@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 
 use strata_core::{Pcg32, Vec3};
 use strata_net::codec4::{
-    encode_simulcast_slice, BodyStateSample, Codec4Datagram, Codec4Session, Codec4TickInput,
-    SimulcastLayerKind, SimulcastLayerRecord,
+    encode_simulcast_slice, BodyStateSample, Codec4Datagram, SimulcastLayerKind,
+    SimulcastLayerRecord,
 };
 use strata_net::wire::{CompactInput8B, RedundantInputDatagram, MAX_DATAGRAM_LEN};
 use strata_net::wire_v2::{
     open_v2_datagram, peek_v2_conn_id, seal_v2_datagram, DownlinkRepairHeader, NonceDirection,
-    PacketNumberWindow, SessionKeys, V2PacketKind, WireV2Error, REPAIR_DATA_MAX_BODY_LEN,
+    PacketNumberWindow, PublicationHistory128, RepairDataPayload, RepairOutcome, RepairReqPayload,
+    SessionKeys, V2PacketKind, WireV2Error, REPAIR_DATA_MAX_BODY_LEN,
 };
 use strata_server::edge::{EdgeError, SealedInputBatch};
 use strata_server::encoder_pool::{EncoderPool, EncoderRecipient};
@@ -427,65 +428,44 @@ fn extract_snapshot_bodies(snapshot: &WorldSnapshot) -> Vec<(u16, BodyStateSampl
     bodies
 }
 
-fn build_repair_publication(
-    net_tick: u32,
-    net_dt_s: f32,
-    bodies: &[(u16, BodyStateSample)],
-) -> Vec<Vec<u8>> {
-    let mut parts = Vec::new();
-    let mut offset = 0usize;
-    let max_chunk_init = ((REPAIR_DATA_MAX_BODY_LEN.saturating_sub(10)) / 16).max(1);
-    while offset < bodies.len() && parts.len() < 8 {
-        let mut take = (bodies.len() - offset).min(max_chunk_init);
-        let mut encoded_part: Option<Vec<u8>> = None;
-        while take > 0 {
-            let mut session = Codec4Session::new(0);
-            let mut part = Vec::new();
-            let input = Codec4TickInput {
-                tick: net_tick,
-                dt_s: net_dt_s,
-                observer_pos: [0.0, 0.0, 0.0],
-                bodies: &bodies[offset..offset + take],
-                heat_updates: &[],
-                part_updates: &[],
-                bursts: &[],
-                occupancy: &[],
-                force_resync: true,
-            };
-            if session.encode_tick(&input, &mut part).is_ok()
-                && part.len() <= REPAIR_DATA_MAX_BODY_LEN
-            {
-                encoded_part = Some(part);
-                break;
-            }
-            take /= 2;
-        }
-        if let Some(part) = encoded_part {
-            parts.push(part);
-            offset += take;
-        } else {
-            break;
-        }
+fn queue_peer_bundle_repair(
+    peer_bundle_history: &BTreeMap<u32, PublicationHistory128>,
+    peer_last_repair_sent: &mut BTreeMap<(u32, u32), u32>,
+    current_net_tick: u32,
+    conn_id: u32,
+    tick: u32,
+    held_parts_mask: u64,
+    pending_repairs: &mut Vec<(u32, Vec<u8>)>,
+) {
+    if peer_last_repair_sent
+        .get(&(conn_id, tick))
+        .is_some_and(|&sent_at| current_net_tick.saturating_sub(sent_at) < 4)
+    {
+        return;
     }
-    if parts.is_empty() {
-        let mut session = Codec4Session::new(0);
-        let mut part = Vec::new();
-        let input = Codec4TickInput {
-            tick: net_tick,
-            dt_s: net_dt_s,
-            observer_pos: [0.0, 0.0, 0.0],
-            bodies: &[],
-            heat_updates: &[],
-            part_updates: &[],
-            bursts: &[],
-            occupancy: &[],
-            force_resync: true,
-        };
-        if session.encode_tick(&input, &mut part).is_ok() {
-            parts.push(part);
-        }
+    let Some(hist) = peer_bundle_history.get(&conn_id) else {
+        return;
+    };
+    let RepairOutcome::Parts(parts) = hist.request_from_received(tick, held_parts_mask) else {
+        return;
+    };
+    let Some(data) = parts.into_iter().next() else {
+        return;
+    };
+    if data.len() > REPAIR_DATA_MAX_BODY_LEN {
+        return;
     }
-    parts
+    let msg = RepairDataPayload {
+        tick,
+        part_idx: 0,
+        total_parts: 1,
+        data,
+    };
+    let mut enc = Vec::new();
+    if msg.encode(&mut enc).is_ok() {
+        peer_last_repair_sent.insert((conn_id, tick), current_net_tick);
+        pending_repairs.push((conn_id, enc));
+    }
 }
 
 fn build_keyframe_payload(
@@ -657,8 +637,10 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
     let mut peer_latest_input: BTreeMap<u32, CompactInput8B> = BTreeMap::new();
     let mut peer_last_send_us: BTreeMap<u32, u64> = BTreeMap::new();
     let mut peer_tx_bytes_post: BTreeMap<u32, u64> = BTreeMap::new();
-    let mut peer_dropped_bundles: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-    let mut peer_min_ack_tick: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut peer_s2c_keys: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
+    let mut peer_bundle_history: BTreeMap<u32, PublicationHistory128> = BTreeMap::new();
+    let mut peer_last_repair_sent: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    let mut peer_pending_repairs: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut received = Vec::with_capacity(512);
     let mut peek_buf = [0u8; MAX_DATAGRAM_LEN + 64];
 
@@ -774,6 +756,7 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
                     .column::<Transform3D>()
                     .get(walker_ids[walker_slot].index())
                     .map_or([0.0, 1.0, 0.0], |t| [t.pos.x, t.pos.y, t.pos.z]);
+                peer_s2c_keys.insert(dgram.conn_id, keys.s2c);
                 pool.register_recipient(EncoderRecipient::new(dgram.conn_id, obs_pos, keys.s2c));
             }
             match dgram.header.kind {
@@ -787,38 +770,38 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
                 }
                 V2PacketKind::Ack => {
                     if let Ok(ack_hdr) = DownlinkRepairHeader::from_bytes(&dgram.payload) {
-                        let min_seen = *peer_min_ack_tick
-                            .entry(dgram.conn_id)
-                            .or_insert(ack_hdr.ack_tick);
-                        let dropped = peer_dropped_bundles.entry(dgram.conn_id).or_default();
-                        for delta in 1u32..=32 {
-                            if let Some(t) = ack_hdr.ack_tick.checked_sub(delta) {
-                                if t >= min_seen && ((ack_hdr.ack_mask >> (delta - 1)) & 1) == 0 {
-                                    dropped.insert(t);
+                        pool.ack_recipient(dgram.conn_id, ack_hdr.ack_tick, ack_hdr.ack_mask);
+                        if !cfg.no_repair {
+                            if let Some(hist) = peer_bundle_history.get(&dgram.conn_id) {
+                                if let Some((rtick, _)) = hist.request_from_header(&ack_hdr) {
+                                    queue_peer_bundle_repair(
+                                        &peer_bundle_history,
+                                        &mut peer_last_repair_sent,
+                                        net_tick,
+                                        dgram.conn_id,
+                                        rtick,
+                                        ack_hdr.parts_mask,
+                                        &mut peer_pending_repairs,
+                                    );
                                 }
                             }
                         }
-                        let mut pool_ack_mask = ack_hdr.ack_mask;
-                        for &dtick in dropped.iter() {
-                            if dtick < ack_hdr.ack_tick {
-                                let delta = ack_hdr.ack_tick - dtick;
-                                if (1..=32).contains(&delta) {
-                                    pool_ack_mask &= !(1u32 << (delta - 1));
-                                }
-                            }
-                        }
-                        let cutoff = ack_hdr.ack_tick.saturating_sub(64);
-                        dropped.retain(|&t| t >= cutoff);
-                        pool.ack_recipient(dgram.conn_id, ack_hdr.ack_tick, pool_ack_mask);
                     }
                 }
                 V2PacketKind::RepairReq => {
-                    if let Ok(req) =
-                        strata_net::wire_v2::RepairReqPayload::decode(&dgram.payload)
-                    {
-                        let dropped = peer_dropped_bundles.entry(dgram.conn_id).or_default();
-                        for entry in req.entries {
-                            dropped.insert(entry.tick);
+                    if !cfg.no_repair {
+                        if let Ok(req) = RepairReqPayload::decode(&dgram.payload) {
+                            for entry in req.entries.into_iter().take(8) {
+                                queue_peer_bundle_repair(
+                                    &peer_bundle_history,
+                                    &mut peer_last_repair_sent,
+                                    net_tick,
+                                    dgram.conn_id,
+                                    entry.tick,
+                                    entry.held_parts_mask,
+                                    &mut peer_pending_repairs,
+                                );
+                            }
                         }
                     }
                 }
@@ -854,7 +837,7 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
         let t_sim = Instant::now();
         sim_tick = sim_tick.saturating_add(1);
         let mut inputs = TickInputs::new();
-        let phase_base = (sim_tick as f32) * 0.001;
+        let phase_base = (sim_tick as f32) * 0.015;
         for (idx, &entity) in walker_ids.iter().enumerate() {
             let conn_id = CLIENT_CONN_ID_BASE + idx as u32;
             let phase = phase_base + (idx as f32) * 0.13;
@@ -898,8 +881,26 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
             enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
 
             if !cfg.no_repair {
-                let repair_parts = build_repair_publication(net_tick, net_dt_s, &bodies);
-                transport.record_publication(net_tick, repair_parts);
+                let mut plain_scratch = Vec::new();
+                for item in &encoded {
+                    if let Some(s2c_key) = peer_s2c_keys.get(&item.conn_id) {
+                        let mut scratch_win = PacketNumberWindow::new();
+                        if open_v2_datagram(
+                            &item.datagram,
+                            NonceDirection::ServerToClient,
+                            s2c_key,
+                            &mut scratch_win,
+                            &mut plain_scratch,
+                        )
+                        .is_ok()
+                        {
+                            peer_bundle_history
+                                .entry(item.conn_id)
+                                .or_default()
+                                .record_tick(net_tick, vec![plain_scratch.clone()]);
+                        }
+                    }
+                }
             }
 
             let t_snd = Instant::now();
@@ -923,8 +924,12 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
             }
 
             if !cfg.no_repair {
-                let repair_outcomes = transport.flush_repairs();
-                for out in &repair_outcomes {
+                if net_tick % 64 == 0 {
+                    let keep_since = net_tick.saturating_sub(128);
+                    peer_last_repair_sent.retain(|&(_, rt), _| rt >= keep_since);
+                }
+                for (conn_id, enc) in peer_pending_repairs.drain(..) {
+                    let out = transport.send_to_peer(conn_id, V2PacketKind::RepairData, &enc);
                     if out.err.is_some() {
                         send_errors += 1;
                     } else {
@@ -932,7 +937,7 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
                         if in_measure {
                             tx_bytes_total += out.bytes_sent as u64;
                             tx_dgrams_total += 1;
-                            *peer_tx_bytes_post.entry(out.conn_id).or_insert(0) +=
+                            *peer_tx_bytes_post.entry(conn_id).or_insert(0) +=
                                 out.bytes_sent as u64;
                         }
                     }
@@ -1018,28 +1023,63 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
             tamper_rejected += stats.auth_failed;
         }
         for dgram in &received {
-            if dgram.header.kind == V2PacketKind::Control
-                && dgram.payload.len() >= 4
-                && dgram.payload[0..4] == FORGED_BATCH_REQ_MAGIC
-            {
-                let accepted = match SealedInputBatch::decode(&dgram.payload[4..]) {
-                    Ok(batch) => batch.verify_and_open(&edge_key).is_ok(),
-                    Err(_) => false,
-                };
-                if accepted {
-                    forged_inputs_accepted += 1;
-                } else {
-                    forged_batches_rejected += 1;
+            match dgram.header.kind {
+                V2PacketKind::Control
+                    if dgram.payload.len() >= 4
+                        && dgram.payload[0..4] == FORGED_BATCH_REQ_MAGIC =>
+                {
+                    let accepted = match SealedInputBatch::decode(&dgram.payload[4..]) {
+                        Ok(batch) => batch.verify_and_open(&edge_key).is_ok(),
+                        Err(_) => false,
+                    };
+                    if accepted {
+                        forged_inputs_accepted += 1;
+                    } else {
+                        forged_batches_rejected += 1;
+                    }
+                    let mut ack_msg = Vec::with_capacity(5);
+                    ack_msg.extend_from_slice(&FORGED_BATCH_ACK_MAGIC);
+                    ack_msg.push(u8::from(!accepted));
+                    let _ = transport.send_to_peer(dgram.conn_id, V2PacketKind::Control, &ack_msg);
                 }
-                let mut ack_msg = Vec::with_capacity(5);
-                ack_msg.extend_from_slice(&FORGED_BATCH_ACK_MAGIC);
-                ack_msg.push(u8::from(!accepted));
-                let _ = transport.send_to_peer(dgram.conn_id, V2PacketKind::Control, &ack_msg);
+                V2PacketKind::Ack if !cfg.no_repair => {
+                    if let Ok(ack_hdr) = DownlinkRepairHeader::from_bytes(&dgram.payload) {
+                        if let Some(hist) = peer_bundle_history.get(&dgram.conn_id) {
+                            if let Some((rtick, _)) = hist.request_from_header(&ack_hdr) {
+                                queue_peer_bundle_repair(
+                                    &peer_bundle_history,
+                                    &mut peer_last_repair_sent,
+                                    net_tick.saturating_add(10),
+                                    dgram.conn_id,
+                                    rtick,
+                                    ack_hdr.parts_mask,
+                                    &mut peer_pending_repairs,
+                                );
+                            }
+                        }
+                    }
+                }
+                V2PacketKind::RepairReq if !cfg.no_repair => {
+                    if let Ok(req) = RepairReqPayload::decode(&dgram.payload) {
+                        for entry in req.entries.into_iter().take(8) {
+                            queue_peer_bundle_repair(
+                                &peer_bundle_history,
+                                &mut peer_last_repair_sent,
+                                net_tick.saturating_add(10),
+                                dgram.conn_id,
+                                entry.tick,
+                                entry.held_parts_mask,
+                                &mut peer_pending_repairs,
+                            );
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         if !cfg.no_repair {
-            let repair_outcomes = transport.flush_repairs();
-            for out in &repair_outcomes {
+            for (conn_id, enc) in peer_pending_repairs.drain(..) {
+                let out = transport.send_to_peer(conn_id, V2PacketKind::RepairData, &enc);
                 if out.err.is_none() {
                     repairs_served += 1;
                 }
@@ -1105,7 +1145,7 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
     );
     report.question2_tuning.worker_count = cfg.encoder_workers;
     report.question2_tuning.wire_version = cfg.wire_version;
-    report.question2_tuning.repair_enabled = false;
+    report.question2_tuning.repair_enabled = !cfg.no_repair;
 
     report.question3_limits.tx_bytes_per_s = (tx_bytes_total as f64) / measure_s;
     report.question3_limits.rx_bytes_per_s = (rx_bytes_total as f64) / measure_s;
@@ -1408,7 +1448,7 @@ fn run_edge_host(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Str
         let t_sim = Instant::now();
         sim_tick = sim_tick.saturating_add(1);
         let mut inputs = TickInputs::new();
-        let phase_base = (sim_tick as f32) * 0.001;
+        let phase_base = (sim_tick as f32) * 0.015;
         for (idx, &entity) in walker_ids.iter().enumerate() {
             let phase = phase_base + (idx as f32) * 0.13;
             let intent = if let Some(&sample) = seat_inputs.get(&(idx as u16)) {
@@ -1740,6 +1780,9 @@ fn run_edge_host(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Str
     ));
     report.question6_assumptions.notes.push(
         "ORACLE_MAGIC ground-truth verification packets (~170 B at 3 Hz) are sent unthrottled out-of-band and excluded from game simulcast uplink bandwidth accounting".to_string(),
+    );
+    report.question6_assumptions.notes.push(
+        "edge simulcast oracles sample on 10-tick full-layer publication boundaries (15/6/3 Hz L2/L1/L0); out-of-band Keyframe digests verify wire delivery and Codec4Datagram decode determinism".to_string(),
     );
 
     report.question7_happened.datagrams_sent = tx_dgrams_total;

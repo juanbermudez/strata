@@ -440,6 +440,16 @@ fn summarize_side_metrics(runs: &[MergedRun]) -> BTreeMap<String, MetricRange> {
             .and_then(|c| c.codec_replay.as_ref())
             .map(|m| m.mean_bytes_per_active_body_update)
     });
+    insert_if_complete(&mut map, "reconstruction_within_eps_pct", &|r| {
+        r.swarm
+            .as_ref()
+            .map(|s| s.question7_happened.reconstruction_within_eps_pct)
+            .or_else(|| {
+                r.codec
+                    .as_ref()
+                    .map(|c| c.question7_happened.reconstruction_within_eps_pct)
+            })
+    });
     map
 }
 
@@ -1087,6 +1097,16 @@ fn evaluate_scenario_checks(
             passed: all_progress_ok,
             fallback_action: "FAIL: Fix repair pipeline".into(),
         });
+    } else {
+        checks.push(MatrixCheckResult {
+            metric: "Known scenario matrix".into(),
+            is_correctness: false,
+            missing_evidence: true,
+            threshold: "Known Gate G0 scenario".into(),
+            observed: format!("UNRECOGNIZED scenario '{scenario}'"),
+            passed: false,
+            fallback_action: "INCONCLUSIVE: Use a recognized Gate G0 scenario name".into(),
+        });
     }
 
     let gen_missing = !is_codec && runs_b.iter().any(|r| r.swarm.is_none() || !r.ps_present);
@@ -1199,6 +1219,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let mut netstat_before: BTreeMap<String, u64> = BTreeMap::new();
     let mut netstat_after: BTreeMap<String, u64> = BTreeMap::new();
+    let mut netstat_run_before: BTreeMap<(String, String, u32), u64> = BTreeMap::new();
+    let mut netstat_run_after: BTreeMap<(String, String, u32), u64> = BTreeMap::new();
     let mut ps_logs: BTreeMap<(String, String, u32), Vec<f64>> = BTreeMap::new();
     let mut ps_swarm_logs: BTreeMap<(String, String, u32), Vec<f64>> = BTreeMap::new();
     let mut grouped: BTreeMap<(String, String, u32), MergedRun> = BTreeMap::new();
@@ -1217,7 +1239,23 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if fname.starts_with("netstat-") && fname.ends_with(".txt") {
             if let Ok(content) = fs::read_to_string(path) {
                 let drops = parse_netstat_full_buf_drops(&content);
-                if fname.contains("before") {
+                if let Some(rest) = fname.strip_prefix("netstat-before-") {
+                    let stem = rest.trim_end_matches(".txt");
+                    if let Some((side_part, run_part)) = stem.split_once("-r") {
+                        if let Ok(ridx) = run_part.parse::<u32>() {
+                            netstat_run_before
+                                .insert((parent_name, side_part.to_string(), ridx), drops);
+                        }
+                    }
+                } else if let Some(rest) = fname.strip_prefix("netstat-after-") {
+                    let stem = rest.trim_end_matches(".txt");
+                    if let Some((side_part, run_part)) = stem.split_once("-r") {
+                        if let Ok(ridx) = run_part.parse::<u32>() {
+                            netstat_run_after
+                                .insert((parent_name, side_part.to_string(), ridx), drops);
+                        }
+                    }
+                } else if fname.contains("before") {
                     netstat_before.insert(parent_name, drops);
                 } else if fname.contains("after") {
                     netstat_after.insert(parent_name, drops);
@@ -1328,12 +1366,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         merged.ps_present =
             !merged.ps_swarm_cpu_samples.is_empty() || !merged.ps_cpu_samples.is_empty();
-        let before_opt = netstat_before
-            .get(&sc)
+        let run_key = (sc.clone(), side.clone(), ridx);
+        let before_opt = netstat_run_before
+            .get(&run_key)
+            .or_else(|| netstat_before.get(&sc))
             .or_else(|| netstat_before.get("global"))
             .copied();
-        let after_opt = netstat_after
-            .get(&sc)
+        let after_opt = netstat_run_after
+            .get(&run_key)
+            .or_else(|| netstat_after.get(&sc))
             .or_else(|| netstat_after.get("global"))
             .copied();
         if let (Some(b), Some(a)) = (before_opt, after_opt) {
