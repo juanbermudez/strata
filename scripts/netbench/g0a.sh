@@ -39,9 +39,16 @@ sample_ps_loop() {
   local watch_pid="$1"
   local pid_list="$2"
   local log_file="$3"
+  local swarm_log_file="${4:-}"
   : > "$log_file"
+  if [ -n "$swarm_log_file" ]; then
+    : > "$swarm_log_file"
+  fi
   while kill -0 "$watch_pid" 2>/dev/null; do
     ps -o %cpu= -p "$pid_list" 2>/dev/null | awk '{sum+=$1} END {if (NR>0) printf "%.2f\n", sum}' >> "$log_file" || true
+    if [ -n "$swarm_log_file" ]; then
+      ps -o %cpu= -p "$watch_pid" 2>/dev/null | awk '{sum+=$1} END {if (NR>0) printf "%.2f\n", sum}' >> "$swarm_log_file" || true
+    fi
     sleep 1
   done
 }
@@ -99,7 +106,7 @@ run_direct_pair() {
       --scenario "$scenario" --side "$side" --run-index "$k" \
       --report "$sc_dir/swarm-${side}-r${k}.json" &
     local swm_pid=$!
-    sample_ps_loop "$swm_pid" "${srv_pid},${swm_pid}" "$sc_dir/ps-${side}-r${k}.txt"
+    sample_ps_loop "$swm_pid" "${srv_pid},${swm_pid}" "$sc_dir/ps-${side}-r${k}.txt" "$sc_dir/ps-swarm-${side}-r${k}.txt"
     wait "$srv_pid" "$swm_pid"
   done
 }
@@ -142,7 +149,7 @@ for k in $(seq 1 "$PAIRS"); do
     --scenario a128-edge --side A --run-index "$k" \
     --report "$OUT_DIR/a128-edge/swarm-A-r${k}.json" &
   SWM_A=$!
-  sample_ps_loop "$SWM_A" "${SRV_A},${SWM_A}" "$OUT_DIR/a128-edge/ps-A-r${k}.txt"
+  sample_ps_loop "$SWM_A" "${SRV_A},${SWM_A}" "$OUT_DIR/a128-edge/ps-A-r${k}.txt" "$OUT_DIR/a128-edge/ps-swarm-A-r${k}.txt"
   wait "$SRV_A" "$SWM_A"
 
   "$NB" edge \
@@ -175,7 +182,7 @@ for k in $(seq 1 "$PAIRS"); do
     --scenario a128-edge --side B --run-index "$k" \
     --report "$OUT_DIR/a128-edge/swarm-B-r${k}.json" &
   SWM_B=$!
-  sample_ps_loop "$SWM_B" "${EDGE_B},${SRV_B},${SWM_B}" "$OUT_DIR/a128-edge/ps-B-r${k}.txt"
+  sample_ps_loop "$SWM_B" "${EDGE_B},${SRV_B},${SWM_B}" "$OUT_DIR/a128-edge/ps-B-r${k}.txt" "$OUT_DIR/a128-edge/ps-swarm-B-r${k}.txt"
   wait "$EDGE_B" "$SRV_B" "$SWM_B"
 done
 capture_netstat "$OUT_DIR/a128-edge/netstat-after.txt"
@@ -203,7 +210,7 @@ for k in $(seq 1 "$PAIRS"); do
     --scenario a5000-relay --side A --run-index "$k" \
     --report "$OUT_DIR/a5000-relay/swarm-A-r${k}.json" &
   SWM_RA=$!
-  sample_ps_loop "$SWM_RA" "${EDGE_RA},${SWM_RA}" "$OUT_DIR/a5000-relay/ps-A-r${k}.txt"
+  sample_ps_loop "$SWM_RA" "${EDGE_RA},${SWM_RA}" "$OUT_DIR/a5000-relay/ps-A-r${k}.txt" "$OUT_DIR/a5000-relay/ps-swarm-A-r${k}.txt"
   wait "$EDGE_RA" "$SWM_RA"
 
   "$NB" edge \
@@ -226,7 +233,7 @@ for k in $(seq 1 "$PAIRS"); do
     --scenario a5000-relay --side B --run-index "$k" \
     --report "$OUT_DIR/a5000-relay/swarm-B-r${k}.json" &
   SWM_RB=$!
-  sample_ps_loop "$SWM_RB" "${EDGE_RB},${SWM_RB}" "$OUT_DIR/a5000-relay/ps-B-r${k}.txt"
+  sample_ps_loop "$SWM_RB" "${EDGE_RB},${SWM_RB}" "$OUT_DIR/a5000-relay/ps-B-r${k}.txt" "$OUT_DIR/a5000-relay/ps-swarm-B-r${k}.txt"
   wait "$EDGE_RB" "$SWM_RB"
 done
 capture_netstat "$OUT_DIR/a5000-relay/netstat-after.txt"

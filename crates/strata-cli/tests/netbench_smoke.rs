@@ -2,8 +2,11 @@ use std::fs;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static NEXT_PORT_BASE: AtomicU16 = AtomicU16::new(32000);
 
 use strata_net::codec4::{
     encode_strace1, StraceBodySample, StraceBurst, StraceFile, StraceHeader, StraceOccupancy,
@@ -33,7 +36,13 @@ fn pick_free_udp_port() -> u16 {
 }
 
 fn pick_contiguous_port_range(count: u16) -> u16 {
-    for candidate in (32000u16..46000u16).step_by(64) {
+    let step = count.max(64);
+    for _ in 0..200 {
+        let candidate = NEXT_PORT_BASE.fetch_add(step, Ordering::Relaxed);
+        if candidate > 55000 {
+            NEXT_PORT_BASE.store(32000, Ordering::Relaxed);
+            continue;
+        }
         let mut sockets = Vec::with_capacity(usize::from(count));
         let mut ok = true;
         for offset in 0..count {
@@ -185,9 +194,29 @@ fn smoke_direct_server_and_swarm_loopback_with_tamper_and_ge_loss() {
     assert_eq!(swm_json["question4_errors"]["aead_clean_failures"], 0);
     assert_eq!(swm_json["question4_errors"]["seq_gaps_post_repair"], 0);
     assert_eq!(swm_json["question4_errors"]["decode_errors"], 0);
+    assert_eq!(swm_json["question4_errors"]["keyframe_hash_mismatches"], 0);
+    assert_eq!(srv_json["question4_errors"]["keyframe_hash_mismatches"], 0);
     assert_eq!(srv_json["question7_happened"]["snapshot_clone_count"], 0);
     assert!(
         swm_json["question7_happened"]["ticks_applied"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(
+        swm_json["question7_happened"]["reconstruction_samples_checked"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(
+        swm_json["question7_happened"]["reconstruction_within_eps_pct"]
+            .as_f64()
+            .unwrap_or(0.0)
+            >= 95.0
+    );
+    assert!(
+        swm_json["question7_happened"]["state_checksums_matched"]
             .as_u64()
             .unwrap_or(0)
             > 0
@@ -599,4 +628,373 @@ fn smoke_report_validates_checklist_and_rejects_non_alternating_order() {
 
     let _ = fs::remove_dir_all(&dir_ok);
     let _ = fs::remove_dir_all(&dir_bad);
+}
+
+#[test]
+fn smoke_edge_simulcast_forged_tamper_and_ground_truth() {
+    let dir = temp_test_dir("edge-simulcast");
+    let psk = write_psk(&dir);
+    let edge_client_port = pick_free_udp_port();
+    let edge_host_port = pick_free_udp_port();
+    let srv_bind_port = pick_free_udp_port();
+    let swarm_base_port = pick_contiguous_port_range(16);
+
+    let edge_client_addr = format!("127.0.0.1:{edge_client_port}");
+    let edge_host_addr = format!("127.0.0.1:{edge_host_port}");
+    let srv_bind_addr = format!("127.0.0.1:{srv_bind_port}");
+
+    let edge_report = dir.join("edge-B-r1.json");
+    let srv_report = dir.join("server-B-r1.json");
+    let swm_report = dir.join("swarm-B-r1.json");
+
+    let mut edge = Command::new(bin_path())
+        .args([
+            "edge",
+            "--client-bind",
+            &edge_client_addr,
+            "--host-bind",
+            &edge_host_addr,
+            "--max-seats",
+            "128",
+            "--mode",
+            "simulcast",
+            "--wire-version",
+            "2",
+            "--psk-file",
+            psk.to_str().expect("psk"),
+            "--duration-s",
+            "3",
+            "--warmup-s",
+            "0",
+            "--scenario",
+            "a128-edge",
+            "--side",
+            "B",
+            "--run-index",
+            "1",
+            "--report",
+            edge_report.to_str().expect("edge report"),
+        ])
+        .spawn()
+        .expect("spawn edge");
+
+    thread::sleep(Duration::from_millis(100));
+
+    let mut srv = Command::new(bin_path())
+        .args([
+            "server",
+            "--authority",
+            "server",
+            "--transport",
+            "edge",
+            "--edge",
+            &edge_host_addr,
+            "--bind",
+            &srv_bind_addr,
+            "--walkers",
+            "16",
+            "--encoder-workers",
+            "1",
+            "--sim-hz",
+            "60",
+            "--net-hz",
+            "30",
+            "--uplink-cap-mbps",
+            "5.0",
+            "--psk-file",
+            psk.to_str().expect("psk"),
+            "--seed",
+            "42",
+            "--duration-s",
+            "3",
+            "--warmup-s",
+            "0",
+            "--scenario",
+            "a128-edge",
+            "--side",
+            "B",
+            "--run-index",
+            "1",
+            "--report",
+            srv_report.to_str().expect("srv report"),
+        ])
+        .spawn()
+        .expect("spawn edge host server");
+
+    thread::sleep(Duration::from_millis(120));
+
+    let swm_status = Command::new(bin_path())
+        .args([
+            "swarm",
+            "--target",
+            &edge_client_addr,
+            "--sockets",
+            "16",
+            "--bind-ip",
+            "127.0.0.1",
+            "--base-port",
+            &swarm_base_port.to_string(),
+            "--threads",
+            "2",
+            "--forged-host-inputs",
+            "10",
+            "--tamper",
+            "10",
+            "--loss",
+            "ge:p=0.0068,r=0.333,h=0,k=1",
+            "--loss-dir",
+            "both",
+            "--psk-file",
+            psk.to_str().expect("psk"),
+            "--seed",
+            "9",
+            "--duration-s",
+            "3",
+            "--warmup-s",
+            "0",
+            "--scenario",
+            "a128-edge",
+            "--side",
+            "B",
+            "--run-index",
+            "1",
+            "--report",
+            swm_report.to_str().expect("swm report"),
+        ])
+        .status()
+        .expect("run edge swarm");
+    assert!(swm_status.success(), "edge swarm failed");
+    assert!(srv.wait().expect("wait server").success(), "server failed");
+    assert!(edge.wait().expect("wait edge").success(), "edge failed");
+
+    let edge_json = read_json(&edge_report);
+    let srv_json = read_json(&srv_report);
+    let swm_json = read_json(&swm_report);
+    assert_has_all_seven_questions(&edge_json);
+    assert_has_all_seven_questions(&srv_json);
+    assert_has_all_seven_questions(&swm_json);
+
+    assert_eq!(srv_json["question2_tuning"]["repair_enabled"], false);
+    assert_eq!(swm_json["question4_errors"]["forged_batches_sent"], 10);
+    assert!(
+        srv_json["question4_errors"]["forged_batches_rejected"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 10
+    );
+    assert_eq!(srv_json["question4_errors"]["forged_inputs_accepted"], 0);
+    assert_eq!(swm_json["question4_errors"]["forged_inputs_accepted"], 0);
+    assert_eq!(swm_json["question4_errors"]["forged_batches_rejected"], 10);
+
+    assert_eq!(swm_json["question4_errors"]["tamper_sent"], 10);
+    assert_eq!(edge_json["question4_errors"]["tamper_rejected"], 10);
+    assert_eq!(srv_json["question4_errors"]["aead_clean_failures"], 0);
+    assert_eq!(swm_json["question4_errors"]["aead_clean_failures"], 0);
+    assert_eq!(swm_json["question4_errors"]["seq_gaps_post_repair"], 0);
+    assert_eq!(swm_json["question4_errors"]["keyframe_hash_mismatches"], 0);
+    assert_eq!(srv_json["question4_errors"]["keyframe_hash_mismatches"], 0);
+
+    assert!(
+        swm_json["question7_happened"]["reconstruction_samples_checked"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(
+        swm_json["question7_happened"]["reconstruction_within_eps_pct"]
+            .as_f64()
+            .unwrap_or(0.0)
+            >= 99.9
+    );
+    assert!(
+        swm_json["question7_happened"]["state_checksums_matched"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn write_server_only_direct_run(
+    dir: &Path,
+    scenario: &str,
+    side: &str,
+    run_index: u32,
+    timestamp_ms: u64,
+) {
+    let val = serde_json::json!({
+        "schema": "strata.netbench.report/v1",
+        "run": {
+            "id": format!("{scenario}-server-{side}-r{run_index}"),
+            "role": "server",
+            "scenario": scenario,
+            "side": side,
+            "pair_index": run_index,
+            "run_index": run_index,
+            "timestamp_ms": timestamp_ms,
+            "git_sha": "abc1234",
+            "profile": "release",
+            "host_os": "macos",
+            "host_ncpu": 12,
+            "loadavg_start": "1.0 1.0 1.0",
+            "loadavg_end": "1.0 1.0 1.0",
+            "duration_s": 120,
+            "warmup_s": 10
+        },
+        "question1_limiter": {
+            "sim_busy_pct": 12.0,
+            "encoder_busy_mean_pct": 8.0,
+            "encoder_busy_max_pct": 16.0,
+            "io_busy_pct": 4.0,
+            "worker_busy_pct": [],
+            "generator_busy_max_pct": 0.0,
+            "cpu_thread_busy_pct": 32.0,
+            "ps_cpu_samples": [],
+            "limiter_tag": "sim_core"
+        },
+        "question2_tuning": {
+            "profile": "release",
+            "so_rcvbuf_requested": 4194304,
+            "so_rcvbuf_actual": 4194304,
+            "so_sndbuf_requested": 4194304,
+            "so_sndbuf_actual": 4194304,
+            "ulimit_n": 65536,
+            "pacing_mode": "direct-Server-60hz-sim-30hz-net",
+            "worker_count": 2,
+            "wire_version": 2,
+            "repair_enabled": true,
+            "rustflags": ""
+        },
+        "question3_limits": {
+            "tx_bytes_per_s": 400000.0,
+            "rx_bytes_per_s": 50000.0,
+            "tx_datagrams_per_s": 3840.0,
+            "rx_datagrams_per_s": 7680.0,
+            "uplink_mean_mbps": 0.0,
+            "uplink_1s_p99_mbps": 0.0,
+            "edge_to_host_mbps": 0.0,
+            "host_to_edge_mbps": 0.0,
+            "link_cap_mbps": 0.0,
+            "cap_share_pct": 0.0,
+            "deferred_bytes": 0,
+            "max_datagram_bytes": 800,
+            "ops_per_s": 7680.0,
+            "estimated_core_cost": 0.3
+        },
+        "question4_errors": {
+            "send_errors": 0,
+            "recv_errors": 0,
+            "aead_clean_failures": 0,
+            "tamper_sent": 0,
+            "tamper_rejected": 0,
+            "forged_batches_sent": 0,
+            "forged_batches_rejected": 0,
+            "forged_inputs_accepted": 0,
+            "decode_errors": 0,
+            "netstat_full_buffer_drops_delta": 0,
+            "seq_gaps_pre_repair": 0,
+            "seq_gaps_post_repair": 0,
+            "gaps_over_500ms": 0,
+            "stall_ticks_max": 0,
+            "keyframe_hash_mismatches": 0,
+            "bind_attempted": 0,
+            "bind_succeeded": 0,
+            "eaddrinuse_count": 0,
+            "measured_loss_pct": 0.0,
+            "injected_loss_pct": 0.0,
+            "repairs_served": 0,
+            "repairs_received": 0
+        },
+        "question5_repeatability": {
+            "pair_index": run_index,
+            "of": 2,
+            "order": side,
+            "run_index": run_index,
+            "side": side,
+            "median_summary": {}
+        },
+        "question6_assumptions": {
+            "client_apply_latency_p50_ms": 0.0,
+            "client_apply_latency_p99_ms": 0.0,
+            "client_apply_latency_p999_ms": 0.0,
+            "per_client_downlink_kbps_median": 3.2,
+            "per_client_downlink_kbps_p99": 4.8,
+            "sim_share_of_tick_pct": 50.0,
+            "synthetic_body_replication": false,
+            "notes": ["server-only negative test"]
+        },
+        "question7_happened": {
+            "datagrams_sent": 10000,
+            "datagrams_received": 10000,
+            "ticks_stepped": 6600,
+            "ticks_published": 3300,
+            "ticks_applied": 0,
+            "reconstruction_samples_checked": 0,
+            "reconstruction_within_eps": 0,
+            "reconstruction_within_eps_pct": 0.0,
+            "state_checksums_matched": 0,
+            "encoded_bytes_consumed": 500000,
+            "snapshot_clone_count": 0,
+            "edge_baseline_bytes_per_seat": 0,
+            "occupancy_idempotent_pct": 0.0
+        },
+        "timing": {
+            "sim_core_step_ms": {"p50": 2.0, "p99": 4.0, "p999": 5.0, "max": 6.0, "mean": 2.2, "samples": 100},
+            "encode_ms": {"p50": 1.0, "p99": 2.0, "p999": 3.0, "max": 4.0, "mean": 1.2, "samples": 100},
+            "send_ms": {"p50": 0.5, "p99": 1.0, "p999": 1.5, "max": 2.0, "mean": 0.6, "samples": 100},
+            "server_tick_total_ms": {"p50": 3.5, "p99": 7.0, "p999": 8.0, "max": 9.0, "mean": 4.0, "samples": 100},
+            "edge_tick_ms": {"p50": 0.0, "p99": 0.0, "p999": 0.0, "max": 0.0, "mean": 0.0, "samples": 0}
+        },
+        "validity": {
+            "generator_lag_max_ms": 0.0,
+            "windows_total": 0,
+            "windows_rejected": 0,
+            "invalid_windows_pct": 0.0,
+            "valid": true
+        }
+    });
+    let file = dir.join(format!("server-{side}-r{run_index}.json"));
+    fs::write(file, serde_json::to_string_pretty(&val).expect("ser")).expect("write server run");
+}
+
+#[test]
+fn smoke_report_server_only_missing_evidence_is_inconclusive() {
+    let dir = temp_test_dir("report-missing-evidence");
+    let sc_dir = dir.join("a128-direct");
+    fs::create_dir_all(&sc_dir).expect("mkdir");
+    for k in 1u32..=2 {
+        let base_ts = u64::from(k) * 10_000;
+        write_server_only_direct_run(&sc_dir, "a128-direct", "A", k, base_ts);
+        write_server_only_direct_run(&sc_dir, "a128-direct", "B", k, base_ts + 5_000);
+    }
+
+    let out_md = dir.join("MISSING-EVIDENCE.md");
+    let out = Command::new(bin_path())
+        .args([
+            "report",
+            "--in",
+            dir.to_str().expect("dir"),
+            "--all",
+            "--allow-min-pairs",
+            "2",
+            "--out",
+            out_md.to_str().expect("out_md"),
+        ])
+        .output()
+        .expect("run report missing evidence");
+    assert!(
+        out.status.success(),
+        "report failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out_json = read_json(&dir.join("MISSING-EVIDENCE.json"));
+    assert_has_all_seven_questions(&out_json);
+    assert_ne!(out_json["verdict"], "PASS");
+    assert_eq!(out_json["verdict"], "INCONCLUSIVE");
+    assert_ne!(out_json["scenarios"][0]["verdict"], "PASS");
+    assert_eq!(out_json["scenarios"][0]["verdict"], "INCONCLUSIVE");
+
+    let _ = fs::remove_dir_all(&dir);
 }

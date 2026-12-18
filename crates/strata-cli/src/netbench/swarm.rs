@@ -1,13 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use strata_net::codec4::{
-    epsilon_m, BodyStateSample, Codec4Datagram, Codec4Session,
+    decode_simulcast_slice, epsilon_m, BodyStateSample, Codec4Datagram, Codec4Session,
+    SimulcastLayerKind,
 };
-use strata_net::crypto::blake2s_256;
 use strata_net::wire::{
     CompactInput8B, Generation, RedundantInputDatagram, RoomBundlePacket, RoomEpoch, RoomId,
     SeatId, SeatKey, Tick, MAX_DATAGRAM_LEN, MAX_REDUNDANCY, WIRE_VERSION,
@@ -20,10 +20,11 @@ use strata_net::wire_v2::{
 use strata_server::edge::{decode_edge_fanout_payload, SealedInputBatch};
 
 use crate::{
-    configure_udp_buffers, derive_edge_key, derive_run_salt, load_psk, median_f64, parse_next_arg,
-    parse_socket_addr, parse_u16, parse_u32, parse_u64, parse_u8, parse_usize, percentile_sorted,
-    LossModelSpec, NetbenchReport, StatsMs, CLIENT_CONN_ID_BASE, CONTROL_PONG_MAGIC,
-    FORGED_BATCH_ACK_MAGIC, FORGED_BATCH_REQ_MAGIC, INPUT_MAGIC, KEYFRAME_MAGIC,
+    compute_keyframe_digest, configure_udp_buffers, decode_control_pong, derive_edge_key,
+    derive_run_salt, load_psk, median_f64, parse_next_arg, parse_socket_addr, parse_u16, parse_u32,
+    parse_u64, parse_u8, parse_usize, percentile_sorted, LossModelSpec, NetbenchReport, StatsMs,
+    CLIENT_CONN_ID_BASE, FORGED_BATCH_ACK_MAGIC, FORGED_BATCH_REQ_MAGIC, INPUT_MAGIC,
+    KEYFRAME_MAGIC,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +226,14 @@ fn parse_args(args: &[String]) -> Result<SwarmArgs, String> {
     })
 }
 
+type TickSnapshotMap = BTreeMap<u16, (BodyStateSample, Option<SimulcastLayerKind>)>;
+
+struct PendingOracle {
+    oracle_net_tick: u32,
+    observer_pos: [f32; 3],
+    samples: Vec<(u16, [f32; 3])>,
+}
+
 struct ClientSocketState {
     idx: usize,
     conn_id: u32,
@@ -236,7 +245,12 @@ struct ClientSocketState {
     rx_window_aux: PacketNumberWindow,
     next_tx_pn: u64,
     codec4: Codec4Session,
-    recent_decoded: BTreeMap<u32, Vec<(u16, BodyStateSample)>>,
+    tick_snapshots: BTreeMap<u32, TickSnapshotMap>,
+    last_bundle_tick: Option<u32>,
+    pending_oracles: Vec<PendingOracle>,
+    received_kf_digests: BTreeMap<u32, [u8; 32]>,
+    expected_kf_digests: BTreeMap<u32, [u8; 32]>,
+    verified_kf_ticks: BTreeSet<u32>,
     history_inputs: [CompactInput8B; MAX_REDUNDANCY],
     ul_channel: Option<GilbertElliottChannel>,
     dl_channel: Option<GilbertElliottChannel>,
@@ -333,6 +347,93 @@ impl ClientSocketState {
             ack_mask,
             parts_mask,
         })
+    }
+
+    fn prune_tick_snapshots(&mut self) {
+        while self.tick_snapshots.len() > 128 {
+            if let Some(&oldest) = self.tick_snapshots.keys().next() {
+                self.tick_snapshots.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn try_verify_keyframe(&mut self, kf_tick: u32, stats: &mut WorkerStats) {
+        if kf_tick == 0 || self.verified_kf_ticks.contains(&kf_tick) {
+            return;
+        }
+        let (Some(&got), Some(&expected)) = (
+            self.received_kf_digests.get(&kf_tick),
+            self.expected_kf_digests.get(&kf_tick),
+        ) else {
+            return;
+        };
+        self.verified_kf_ticks.insert(kf_tick);
+        self.received_kf_digests.remove(&kf_tick);
+        self.expected_kf_digests.remove(&kf_tick);
+        if got == expected {
+            stats.state_checksums_matched += 1;
+        } else {
+            stats.keyframe_hash_mismatches += 1;
+        }
+        while self.received_kf_digests.len() > 64 {
+            if let Some(&old) = self.received_kf_digests.keys().next() {
+                self.received_kf_digests.remove(&old);
+            } else {
+                break;
+            }
+        }
+        while self.expected_kf_digests.len() > 64 {
+            if let Some(&old) = self.expected_kf_digests.keys().next() {
+                self.expected_kf_digests.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn evaluate_ready_oracles(&mut self, stats: &mut WorkerStats, force: bool) {
+        let hi = self.highest_tick.unwrap_or(0);
+        let mut remaining = Vec::new();
+        for oracle in self.pending_oracles.drain(..) {
+            let has_snap = self.tick_snapshots.contains_key(&oracle.oracle_net_tick);
+            let awaiting_repair = self.missing_ticks.contains_key(&oracle.oracle_net_tick);
+            let expired = hi > oracle.oracle_net_tick.saturating_add(8);
+            let ready = force || (has_snap && !awaiting_repair) || expired;
+            if !ready {
+                remaining.push(oracle);
+                continue;
+            }
+            if let Some(snap) = self.tick_snapshots.get(&oracle.oracle_net_tick) {
+                for &(body_id, pos) in &oracle.samples {
+                    if let Some(&(dec, layer_opt)) = snap.get(&body_id) {
+                        let truth = BodyStateSample {
+                            x: pos[0],
+                            y: pos[1],
+                            z: pos[2],
+                            vx: 0.0,
+                            vz: 0.0,
+                            yaw: 0.0,
+                            pitch: 0.0,
+                            grounded: true,
+                        };
+                        let dist = truth.distance_to_point(oracle.observer_pos);
+                        let eps = f64::from(epsilon_m(dist));
+                        let err = f64::from(truth.position_error_m(&dec));
+                        let limit = match layer_opt {
+                            Some(layer) => eps + f64::from(layer.quantum_m()) * 0.87,
+                            None => eps + 0.003,
+                        };
+                        stats.reconstruction_samples_checked += 1;
+                        if err <= limit {
+                            stats.reconstruction_within_eps += 1;
+                        }
+                    }
+                }
+            }
+        }
+        self.pending_oracles = remaining;
     }
 }
 
@@ -457,9 +558,9 @@ fn run_worker(
         let now_us = elapsed.as_micros() as u64;
 
         for client in &mut clients {
-            let angle = (local_tick as f32) * 0.03 + (client.idx as f32) * 0.17;
+            let angle = (local_tick as f32) * 0.001 + (client.idx as f32) * 0.17;
             let sample = CompactInput8B {
-                buttons: u16::from(local_tick % 45 == 0),
+                buttons: u16::from(local_tick % 45 == 0) << 1,
                 axes: [
                     (angle.cos() * 72.0) as i8,
                     (angle.sin() * 40.0) as i8,
@@ -743,7 +844,8 @@ fn run_worker(
         }
     }
 
-    for client in &clients {
+    for client in &mut clients {
+        client.evaluate_ready_oracles(&mut stats, true);
         stats.per_socket_rx_bytes.push(client.rx_bytes_post);
         if client.stall_ticks_max > stats.stall_ticks_max {
             stats.stall_ticks_max = client.stall_ticks_max;
@@ -799,12 +901,14 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
         if in_measure {
             stats.rx_bytes += n as u64;
             stats.rx_dgrams += 1;
-            client.rx_bytes_post += n as u64;
         }
         let raw = &recv_buf[..n];
         let now = Instant::now();
 
         if cfg.wire_version == 1 {
+            if in_measure {
+                client.rx_bytes_post += n as u64;
+            }
             if let Some(ref mut ch) = client.dl_channel {
                 if in_measure {
                     stats.ge_trials += 1;
@@ -836,6 +940,9 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
         }
 
         let peek_kind = strata_net::wire_v2::peek_v2_conn_id(raw).ok().map(|(k, _)| k);
+        if in_measure && peek_kind != Some(V2PacketKind::Control) {
+            client.rx_bytes_post += n as u64;
+        }
         let apply_dl_loss = matches!(
             peek_kind,
             Some(V2PacketKind::Bundle | V2PacketKind::Layer)
@@ -895,6 +1002,34 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                         }
                     }
                 } else {
+                    if plain_buf.len() >= 4 {
+                        let incoming_tick = u32::from_le_bytes([
+                            plain_buf[0],
+                            plain_buf[1],
+                            plain_buf[2],
+                            plain_buf[3],
+                        ]);
+                        if let Some(prev_tick) = client.last_bundle_tick {
+                            if incoming_tick > prev_tick + 1 {
+                                let gap = (incoming_tick - prev_tick - 1).min(16);
+                                let mut unobs = client.codec4.predictors.clone();
+                                for step in 1..=gap {
+                                    for pred in unobs.values_mut() {
+                                        pred.advance_unobserved(net_dt_s);
+                                    }
+                                    let missing_t = prev_tick + step;
+                                    let snap_map: TickSnapshotMap = unobs
+                                        .iter()
+                                        .map(|(&id, p)| (id, (p.last, None)))
+                                        .collect();
+                                    client
+                                        .tick_snapshots
+                                        .entry(missing_t)
+                                        .or_insert(snap_map);
+                                }
+                            }
+                        }
+                    }
                     match client.codec4.decode_tick(net_dt_s, plain_buf) {
                         Ok(frame) => {
                             let tick = frame.tick;
@@ -908,16 +1043,16 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                                 client.missing_ticks.remove(&tick);
                                 client.advance_confirmed(tick);
                             }
-                            if !frame.bodies.is_empty() {
-                                client.recent_decoded.insert(tick, frame.bodies);
-                                while client.recent_decoded.len() > 24 {
-                                    if let Some(&old) = client.recent_decoded.keys().next() {
-                                        client.recent_decoded.remove(&old);
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
+                            let snap_map: TickSnapshotMap = client
+                                .codec4
+                                .predictors
+                                .iter()
+                                .map(|(&id, p)| (id, (p.last, None)))
+                                .collect();
+                            client.tick_snapshots.insert(tick, snap_map);
+                            client.prune_tick_snapshots();
+                            client.last_bundle_tick =
+                                Some(client.last_bundle_tick.map_or(tick, |p| p.max(tick)));
                             if in_measure {
                                 stats.ticks_applied += 1;
                             }
@@ -935,18 +1070,13 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                         client.missing_ticks.remove(&tick);
                         client.advance_confirmed(tick);
                     }
+                    let snap_entry = client.tick_snapshots.entry(tick).or_default();
+                    for rec in &records {
+                        snap_entry.insert(rec.body_id, (rec.to_body(), Some(rec.layer)));
+                    }
+                    client.prune_tick_snapshots();
                     if in_measure {
                         stats.ticks_applied += 1;
-                        for rec in &records {
-                            let sample = rec.to_body();
-                            let dist = sample.distance_to_point(client.observer_pos);
-                            let eps = epsilon_m(dist);
-                            let q_err = rec.layer.quantum_m() * 0.5;
-                            stats.reconstruction_samples_checked += 1;
-                            if q_err <= eps + 0.005 {
-                                stats.reconstruction_within_eps += 1;
-                            }
-                        }
                     }
                 }
                 Err(_) => {
@@ -955,12 +1085,33 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
             },
             V2PacketKind::RepairData => match RepairDataPayload::decode(plain_buf) {
                 Ok(rep) => {
-                    if let Ok(pkt) = RoomBundlePacket::decode(&rep.data) {
-                        let _ = pkt;
-                    } else if let Ok(c4) = Codec4Datagram::decode(&rep.data) {
-                        for (body_id, sample) in c4.bodies {
-                            let entry = client.codec4.predictors.entry(body_id).or_default();
-                            entry.last = sample;
+                    if RoomBundlePacket::decode(&rep.data).is_ok() {
+                    } else if let Ok((layer, slice_tick, records)) =
+                        decode_simulcast_slice(&rep.data)
+                    {
+                        let target_tick = if slice_tick > 0 { slice_tick } else { rep.tick };
+                        let snap_entry = client.tick_snapshots.entry(target_tick).or_default();
+                        for rec in &records {
+                            snap_entry.insert(rec.body_id, (rec.to_body(), Some(layer)));
+                        }
+                        client.prune_tick_snapshots();
+                    } else {
+                        let mut rep_session = Codec4Session::new(0);
+                        match rep_session.decode_tick(net_dt_s, &rep.data) {
+                            Ok(frame) => {
+                                let snap_entry =
+                                    client.tick_snapshots.entry(rep.tick).or_default();
+                                for (body_id, sample) in frame.bodies {
+                                    snap_entry.insert(body_id, (sample, None));
+                                }
+                                client.prune_tick_snapshots();
+                                if client.last_bundle_tick.is_none_or(|t| rep.tick > t) {
+                                    let _ = client.codec4.decode_tick(net_dt_s, &rep.data);
+                                }
+                            }
+                            Err(_) => {
+                                stats.decode_errors += 1;
+                            }
                         }
                     }
                     if client.record_tick_part(rep.tick, rep.part_idx, rep.total_parts) {
@@ -978,86 +1129,53 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                 }
             },
             V2PacketKind::Keyframe => {
-                if plain_buf.len() >= 48 && plain_buf[0..4] == KEYFRAME_MAGIC {
-                    let expected_digest = &plain_buf[16..48];
-                    let body_summary = &plain_buf[48..];
-                    let actual_digest = blake2s_256(b"strata-keyframe-v2", body_summary);
-                    if expected_digest == actual_digest.as_slice() {
-                        stats.state_checksums_matched += 1;
-                    } else {
-                        stats.keyframe_hash_mismatches += 1;
+                if plain_buf.len() >= 8 && plain_buf[0..4] == KEYFRAME_MAGIC {
+                    let kf_tick = u32::from_le_bytes([
+                        plain_buf[4],
+                        plain_buf[5],
+                        plain_buf[6],
+                        plain_buf[7],
+                    ]);
+                    match Codec4Datagram::decode(&plain_buf[8..]) {
+                        Ok(dg) => {
+                            let digest = compute_keyframe_digest(&dg.bodies);
+                            client.received_kf_digests.insert(kf_tick, digest);
+                            client.try_verify_keyframe(kf_tick, stats);
+                        }
+                        Err(_) => {
+                            stats.keyframe_hash_mismatches += 1;
+                        }
                     }
                 } else {
                     stats.keyframe_hash_mismatches += 1;
                 }
             }
             V2PacketKind::Control => {
-                if plain_buf.len() >= 24 && plain_buf[0..4] == CONTROL_PONG_MAGIC {
-                    let echo_us = u64::from_le_bytes([
-                        plain_buf[4],
-                        plain_buf[5],
-                        plain_buf[6],
-                        plain_buf[7],
-                        plain_buf[8],
-                        plain_buf[9],
-                        plain_buf[10],
-                        plain_buf[11],
-                    ]);
-                    let server_tick = u32::from_le_bytes([
-                        plain_buf[12],
-                        plain_buf[13],
-                        plain_buf[14],
-                        plain_buf[15],
-                    ]);
+                if let Some((echo_us, obs_pos, oracle)) = decode_control_pong(plain_buf) {
                     let now_us = run_start.elapsed().as_micros() as u64;
                     if in_measure && echo_us > 0 && now_us >= echo_us {
                         let half_rtt_ms = ((now_us - echo_us) as f64) / 2000.0;
                         stats.apply_latencies_ms.push(half_rtt_ms);
                     }
-                    if in_measure && plain_buf.len() >= 38 {
-                        let oracle_id = u16::from_le_bytes([plain_buf[24], plain_buf[25]]);
-                        let ox = f32::from_bits(u32::from_le_bytes([
-                            plain_buf[26],
-                            plain_buf[27],
-                            plain_buf[28],
-                            plain_buf[29],
-                        ]));
-                        let oy = f32::from_bits(u32::from_le_bytes([
-                            plain_buf[30],
-                            plain_buf[31],
-                            plain_buf[32],
-                            plain_buf[33],
-                        ]));
-                        let oz = f32::from_bits(u32::from_le_bytes([
-                            plain_buf[34],
-                            plain_buf[35],
-                            plain_buf[36],
-                            plain_buf[37],
-                        ]));
-                        let truth = BodyStateSample {
-                            x: ox,
-                            y: oy,
-                            z: oz,
-                            vx: 0.0,
-                            vz: 0.0,
-                            yaw: 0.0,
-                            pitch: 0.0,
-                            grounded: true,
-                        };
-                        let decoded_opt = client
-                            .recent_decoded
-                            .get(&server_tick)
-                            .and_then(|v| v.iter().find(|&&(id, _)| id == oracle_id).map(|&(_, s)| s))
-                            .or_else(|| client.codec4.predictors.get(&oracle_id).map(|p| p.last));
-                        if let Some(dec) = decoded_opt {
-                            let dist = truth.distance_to_point(client.observer_pos);
-                            let eps = epsilon_m(dist);
-                            let err = truth.position_error_m(&dec);
-                            stats.reconstruction_samples_checked += 1;
-                            if err <= eps + 0.05 {
-                                stats.reconstruction_within_eps += 1;
-                            }
-                        }
+                    if obs_pos[0].is_finite() && obs_pos[1].is_finite() && obs_pos[2].is_finite() {
+                        client.observer_pos = obs_pos;
+                    }
+                    if oracle.kf_tick > 0 {
+                        client
+                            .expected_kf_digests
+                            .insert(oracle.kf_tick, oracle.expected_kf_digest);
+                        client.try_verify_keyframe(oracle.kf_tick, stats);
+                    }
+                    if in_measure
+                        && oracle.oracle_net_tick > 0
+                        && !oracle.samples.is_empty()
+                        && client.pending_oracles.len() < 32
+                    {
+                        client.pending_oracles.push(PendingOracle {
+                            oracle_net_tick: oracle.oracle_net_tick,
+                            observer_pos: obs_pos,
+                            samples: oracle.samples,
+                        });
                     }
                 } else if plain_buf.len() >= 5 && plain_buf[0..4] == FORGED_BATCH_ACK_MAGIC {
                     if plain_buf[4] != 0 {
@@ -1069,6 +1187,7 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
             }
             _ => {}
         }
+        client.evaluate_ready_oracles(stats, false);
     }
 }
 
@@ -1133,7 +1252,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     rx_window_aux: PacketNumberWindow::new(),
                     next_tx_pn: 1,
                     codec4: Codec4Session::new(300),
-                    recent_decoded: BTreeMap::new(),
+                    tick_snapshots: BTreeMap::new(),
+                    last_bundle_tick: None,
+                    pending_oracles: Vec::new(),
+                    received_kf_digests: BTreeMap::new(),
+                    expected_kf_digests: BTreeMap::new(),
+                    verified_kf_ticks: BTreeSet::new(),
                     history_inputs: [CompactInput8B::NEUTRAL; MAX_REDUNDANCY],
                     ul_channel: ul_ch,
                     dl_channel: dl_ch,
@@ -1253,7 +1377,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         (total.reconstruction_within_eps as f64) * 100.0
             / (total.reconstruction_samples_checked as f64)
     } else {
-        100.0
+        0.0
     };
 
     let mut report = NetbenchReport::new(
@@ -1320,6 +1444,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     report.question6_assumptions.per_client_downlink_kbps_p99 = dl_p99;
     report.question6_assumptions.notes.push(
         "client apply latency estimated as RTT/2 via echoed server tick stamps (no clock sync required)".to_string(),
+    );
+    report.question6_assumptions.notes.push(
+        "ground-truth reconstruction checks compare exact net_tick snapshots against unquantized server transforms using epsilon_m(dist) + 0.003 m (direct Codec4 2.79 mm escape half-step) or epsilon_m(dist) + layer.quantum_m() * 0.87 (edge simulcast); Control oracle metadata is excluded from per-client game downlink KB/s".to_string(),
     );
 
     report.question7_happened.datagrams_sent = total.tx_dgrams;

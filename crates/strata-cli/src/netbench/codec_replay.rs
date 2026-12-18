@@ -396,6 +396,8 @@ struct ObserverSimState {
     channel: Option<strata_net::wire_v2::GilbertElliottChannel>,
     packets_sent: u64,
     packets_dropped: u64,
+    encode_s: f64,
+    decode_s: f64,
 }
 
 impl ObserverSimState {
@@ -422,6 +424,8 @@ impl ObserverSimState {
             channel: loss.build_channel(seed),
             packets_sent: 0,
             packets_dropped: 0,
+            encode_s: 0.0,
+            decode_s: 0.0,
         }
     }
 
@@ -485,6 +489,7 @@ impl ObserverSimState {
         let mut encoded_count = selected.len();
         let mut plaintext = Vec::new();
         let mut encoded_ok = false;
+        let t_enc = Instant::now();
         loop {
             let mut try_enc = self.encoder.clone();
             let tick_input = Codec4TickInput {
@@ -524,6 +529,7 @@ impl ObserverSimState {
             }
             encoded_count /= 2;
         }
+        self.encode_s += t_enc.elapsed().as_secs_f64();
 
         if !encoded_ok {
             self.decode_errors += 1;
@@ -566,48 +572,54 @@ impl ObserverSimState {
             .is_some_and(|ch| ch.step_drop());
         if dropped {
             self.packets_dropped += 1;
-            return;
-        }
-
-        match self.decoder.decode_tick(dt_s, &plaintext) {
-            Ok(_frame) => {
-                self.received_ticks.insert(net_tick, true);
-                if !self.has_rx || net_tick > self.highest_rx_tick {
-                    self.highest_rx_tick = net_tick;
-                    self.has_rx = true;
-                }
-                let ack_mask = DownlinkRepairHeader::ack_mask_from_predicate(
-                    self.highest_rx_tick,
-                    1,
-                    |t| self.received_ticks.contains_key(&t),
-                );
-                self.ack_queue.push_back((self.highest_rx_tick, ack_mask));
-
-                for &(body_id, truth) in selected.iter().take(encoded_count) {
-                    if let Some(pred) = self.decoder.predictors.get(&body_id) {
-                        let dist = truth.distance_to_point(self.pos);
-                        let err = f64::from(truth.position_error_m(&pred.last));
-                        let eps = f64::from(epsilon_m(dist));
-                        if dist < AOI_NEAR_MAX_M {
-                            if err > self.max_err_near {
-                                self.max_err_near = err;
-                            }
-                        } else if dist <= AOI_MID_MAX_M {
-                            if err > self.max_err_mid {
-                                self.max_err_mid = err;
-                            }
-                        } else if err > self.max_err_far {
-                            self.max_err_far = err;
-                        }
-                        self.samples_checked += 1;
-                        if err <= eps + 0.006 {
-                            self.samples_within_eps += 1;
-                        }
+            for pred in self.decoder.predictors.values_mut() {
+                pred.advance_unobserved(dt_s);
+            }
+        } else {
+            let t_dec = Instant::now();
+            match self.decoder.decode_tick(dt_s, &plaintext) {
+                Ok(_frame) => {
+                    self.received_ticks.insert(net_tick, true);
+                    if !self.has_rx || net_tick > self.highest_rx_tick {
+                        self.highest_rx_tick = net_tick;
+                        self.has_rx = true;
                     }
+                    let ack_mask = DownlinkRepairHeader::ack_mask_from_predicate(
+                        self.highest_rx_tick,
+                        1,
+                        |t| self.received_ticks.contains_key(&t),
+                    );
+                    self.ack_queue.push_back((self.highest_rx_tick, ack_mask));
+                }
+                Err(_) => {
+                    self.decode_errors += 1;
                 }
             }
-            Err(_) => {
-                self.decode_errors += 1;
+            self.decode_s += t_dec.elapsed().as_secs_f64();
+        }
+
+        if net_tick >= 1 {
+            for &(body_id, truth) in bodies {
+                if let Some(pred) = self.decoder.predictors.get(&body_id) {
+                    let dist = truth.distance_to_point(self.pos);
+                    let err = f64::from(truth.position_error_m(&pred.last));
+                    let eps = f64::from(epsilon_m(dist));
+                    if dist < AOI_NEAR_MAX_M {
+                        if err > self.max_err_near {
+                            self.max_err_near = err;
+                        }
+                    } else if dist <= AOI_MID_MAX_M {
+                        if err > self.max_err_mid {
+                            self.max_err_mid = err;
+                        }
+                    } else if err > self.max_err_far {
+                        self.max_err_far = err;
+                    }
+                    self.samples_checked += 1;
+                    if err <= eps + 0.003 {
+                        self.samples_within_eps += 1;
+                    }
+                }
             }
         }
     }
@@ -841,6 +853,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
         });
     }
 
+    let total_encode_s: f64 = observers.iter().map(|o| o.encode_s).sum();
+    let total_decode_s: f64 = observers.iter().map(|o| o.decode_s).sum();
+    let total_wall_s = (elapsed_ms / 1000.0).max(1e-9);
+    let sim_core_s = (total_wall_s - total_encode_s - total_decode_s).max(0.0);
+    let limiter_tag = if total_encode_s >= total_decode_s && total_encode_s >= sim_core_s {
+        "encoder"
+    } else if total_decode_s >= sim_core_s {
+        "decoder"
+    } else {
+        "sim_core"
+    };
+    let enc_share_pct = (total_encode_s / total_wall_s) * 100.0;
+    let sim_share_pct = (sim_core_s / total_wall_s) * 100.0;
+
     let mut report = NetbenchReport::new(
         "codec-replay",
         &cfg.scenario,
@@ -849,9 +875,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         sim_s.round() as u64,
         0,
     );
-    report.question1_limiter.limiter_tag = "encoder".to_string();
-    report.question1_limiter.encoder_busy_mean_pct = 100.0;
-    report.question1_limiter.encoder_busy_max_pct = 100.0;
+    report.question1_limiter.limiter_tag = limiter_tag.to_string();
+    report.question1_limiter.sim_busy_pct = sim_share_pct;
+    report.question1_limiter.encoder_busy_mean_pct = enc_share_pct;
+    report.question1_limiter.encoder_busy_max_pct = enc_share_pct;
     report.question1_limiter.cpu_thread_busy_pct = 100.0;
 
     report.question2_tuning.pacing_mode = "offline-trace".to_string();
@@ -885,7 +912,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ));
     }
     report.question6_assumptions.notes.push(format!(
-        "evaluated {} observers (mode={:?}) across {} trace file(s) and {} net ticks",
+        "evaluated {} observers (mode={:?}) across {} trace file(s) and {} net ticks; accuracy checked against epsilon_m(dist) + 0.003 m (2.79 mm 3D half-step of 20-bit XZ / 16-bit Y Codec4 escape pose)",
         observers.len(),
         cfg.observer_mode,
         files.len(),
@@ -902,7 +929,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     report.question7_happened.reconstruction_within_eps_pct = if total_samples_checked > 0 {
         (total_samples_within_eps as f64) * 100.0 / (total_samples_checked as f64)
     } else {
-        100.0
+        0.0
     };
     report.question7_happened.encoded_bytes_consumed = total_wire2_bytes;
     report.question7_happened.occupancy_idempotent_pct = occupancy_idempotent_pct;

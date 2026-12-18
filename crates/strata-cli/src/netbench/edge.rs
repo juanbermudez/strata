@@ -17,10 +17,11 @@ use strata_server::relay::{InputRelay, RelayLimits};
 use strata_server::{ServerConfig, ShardDrainState};
 
 use crate::{
-    configure_udp_buffers, derive_edge_key, derive_run_salt, load_psk, parse_next_arg,
-    parse_socket_addr, parse_u32, parse_u64, parse_u8, parse_usize, NetbenchReport, StatsMs,
-    CLIENT_CONN_ID_BASE, CONTROL_PONG_MAGIC, FORGED_BATCH_ACK_MAGIC, FORGED_BATCH_REQ_MAGIC,
-    HOST_BATCH_MAGIC, HOST_EDGE_CONN_ID, INPUT_MAGIC,
+    configure_udp_buffers, decode_oracle_packet, derive_edge_key, derive_run_salt,
+    encode_control_pong, load_psk, parse_next_arg, parse_socket_addr, parse_u32, parse_u64,
+    parse_u8, parse_usize, NetbenchReport, OraclePayload, StatsMs, CLIENT_CONN_ID_BASE,
+    FORGED_BATCH_ACK_MAGIC, FORGED_BATCH_REQ_MAGIC, HOST_BATCH_MAGIC, HOST_EDGE_CONN_ID,
+    INPUT_MAGIC, ORACLE_MAGIC,
 };
 
 const RELAY_ROOMS: usize = 250;
@@ -300,11 +301,16 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
     let mut host_rx_window = PacketNumberWindow::new();
     let mut host_tx_pn = 1u64;
     let mut latest_keyframe: Option<Vec<u8>> = None;
+    let mut latest_oracle: Option<OraclePayload> = None;
+    let mut oracle_seq = 0u64;
+    let mut last_sent_oracle_seq = 0u64;
+    let mut last_fanned_tick = 0u32;
+    let mut slices_tick = 0u32;
 
     let mut recv_buf = [0u8; MAX_DATAGRAM_LEN + 64];
     let mut plain_buf = Vec::new();
     let mut scratch_dgram = Vec::with_capacity(MAX_DATAGRAM_LEN);
-    let mut latest_layer_slices: Vec<Vec<u8>> = Vec::new();
+    let mut current_tick_slices: Vec<Vec<u8>> = Vec::new();
 
     let tick_dt = Duration::from_secs_f64(1.0 / 30.0);
     let run_start = Instant::now();
@@ -315,6 +321,10 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
 
     let mut tick_samples_ms: Vec<f64> = Vec::new();
     let mut busy_s = 0.0f64;
+    let mut decode_s = 0.0f64;
+    let mut encode_s = 0.0f64;
+    let mut seal_s = 0.0f64;
+    let mut send_s = 0.0f64;
     let mut client_tx_bytes = 0u64;
     let mut client_rx_bytes = 0u64;
     let mut client_tx_dgrams = 0u64;
@@ -347,13 +357,10 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
         let t_tick = Instant::now();
         net_tick = net_tick.saturating_add(1);
 
-        latest_layer_slices.clear();
+        let t_ingest = Instant::now();
         for _ in 0..512 {
             match host_sock.recv_from(&mut recv_buf) {
                 Ok((n, from)) => {
-                    if in_measure {
-                        host_to_edge_bytes += n as u64;
-                    }
                     match open_v2_datagram(
                         &recv_buf[..n],
                         NonceDirection::HostToEdge,
@@ -363,17 +370,89 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                     ) {
                         Ok(hdr) => {
                             host_addr = Some(from);
+                            let is_oracle = hdr.kind == V2PacketKind::Control
+                                && plain_buf.len() >= 4
+                                && plain_buf[0..4] == ORACLE_MAGIC;
+                            if in_measure && !is_oracle {
+                                host_to_edge_bytes += n as u64;
+                            }
                             match hdr.kind {
                                 V2PacketKind::Layer => {
+                                    if plain_buf.len() >= 6 {
+                                        let incoming_tick = u32::from_le_bytes([
+                                            plain_buf[2],
+                                            plain_buf[3],
+                                            plain_buf[4],
+                                            plain_buf[5],
+                                        ]);
+                                        let prev_tick = splitter.current_tick();
+                                        if prev_tick != 0
+                                            && incoming_tick != prev_tick
+                                            && prev_tick != last_fanned_tick
+                                        {
+                                            if !current_tick_slices.is_empty() && !cfg.no_repair {
+                                                history.record_tick(
+                                                    prev_tick,
+                                                    current_tick_slices.clone(),
+                                                );
+                                            }
+                                            for peer in peers.values_mut() {
+                                                let t_enc = Instant::now();
+                                                let fanout_res = splitter.fanout_for_seat(
+                                                    &mut peer.observer,
+                                                    &mut scratch_dgram,
+                                                );
+                                                if in_measure {
+                                                    encode_s += t_enc.elapsed().as_secs_f64();
+                                                }
+                                                if let Ok(fanout) = fanout_res {
+                                                    if fanout.datagram.len() > max_datagram_bytes {
+                                                        max_datagram_bytes = fanout.datagram.len();
+                                                    }
+                                                    let t_snd = Instant::now();
+                                                    match client_sock
+                                                        .send_to(&fanout.datagram, peer.addr)
+                                                    {
+                                                        Ok(sent_n) => {
+                                                            if in_measure {
+                                                                client_tx_bytes += sent_n as u64;
+                                                                client_tx_dgrams += 1;
+                                                            }
+                                                        }
+                                                        Err(_) => {
+                                                            send_errors += 1;
+                                                        }
+                                                    }
+                                                    if in_measure {
+                                                        send_s += t_snd.elapsed().as_secs_f64();
+                                                    }
+                                                }
+                                            }
+                                            last_fanned_tick = prev_tick;
+                                            if in_measure {
+                                                ticks_published_post += 1;
+                                            }
+                                        }
+                                    }
                                     if splitter.ingest_layer_slice(&plain_buf).is_ok() {
-                                        latest_layer_slices.push(plain_buf.clone());
+                                        let cur_t = splitter.current_tick();
+                                        if cur_t != slices_tick {
+                                            current_tick_slices.clear();
+                                            slices_tick = cur_t;
+                                        }
+                                        current_tick_slices.push(plain_buf.clone());
                                     }
                                 }
                                 V2PacketKind::Keyframe => {
                                     latest_keyframe = Some(plain_buf.clone());
                                 }
                                 V2PacketKind::Control => {
-                                    if plain_buf.len() >= 9
+                                    if is_oracle {
+                                        if let Some(parsed) = decode_oracle_packet(&plain_buf) {
+                                            latest_oracle = Some(parsed);
+                                            oracle_seq = oracle_seq.saturating_add(1);
+                                        }
+                                    } else if plain_buf.len() >= 9
                                         && plain_buf[0..4] == FORGED_BATCH_ACK_MAGIC
                                     {
                                         let origin_conn = u32::from_le_bytes([
@@ -426,10 +505,6 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
             }
         }
 
-        if !latest_layer_slices.is_empty() && !cfg.no_repair {
-            history.record_tick(splitter.current_tick(), latest_layer_slices.clone());
-        }
-
         for _ in 0..4096 {
             match client_sock.recv_from(&mut recv_buf) {
                 Ok((n, from)) => {
@@ -440,168 +515,185 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                     let Ok((_, conn_id)) = peek_v2_conn_id(&recv_buf[..n]) else {
                         continue;
                     };
-                    if !peers.contains_key(&conn_id) && peers.len() < cfg.max_seats {
-                        let seat_id = (conn_id.saturating_sub(CLIENT_CONN_ID_BASE) as usize
-                            % cfg.max_seats.max(1)) as u16;
+                    let hdr = if let Some(peer) = peers.get_mut(&conn_id) {
+                        let rx_key = peer.keys.c2s;
+                        match open_v2_datagram(
+                            &recv_buf[..n],
+                            NonceDirection::ClientToServer,
+                            &rx_key,
+                            &mut peer.rx_window,
+                            &mut plain_buf,
+                        ) {
+                            Ok(h) => {
+                                peer.addr = from;
+                                h
+                            }
+                            Err(WireV2Error::AuthFailed) => {
+                                tamper_rejected += 1;
+                                continue;
+                            }
+                            Err(_) => continue,
+                        }
+                    } else if peers.len() < cfg.max_seats {
                         let keys = SessionKeys::from_psk(psk, &salt, conn_id);
-                        let angle = (seat_id as f32) * 0.618_033_9 * std::f32::consts::TAU;
-                        let radius = 40.0 + (seat_id % 3) as f32 * 140.0;
-                        let obs_pos = [radius * angle.cos(), 1.0, radius * angle.sin()];
-                        let observer = EdgeSeatObserver::new(
-                            seat_id,
-                            conn_id,
-                            obs_pos,
-                            1u32 << (seat_id % 32),
-                            keys.s2c,
-                            1,
-                        );
-                        peers.insert(
-                            conn_id,
-                            SimulcastClientPeer {
-                                addr: from,
-                                keys,
-                                rx_window: PacketNumberWindow::new(),
-                                observer,
-                                last_send_us: 0,
-                                latest_input: None,
-                                pending_repairs: Vec::new(),
-                                control_pn: 1,
-                            },
-                        );
-                    }
+                        let mut rx_window = PacketNumberWindow::new();
+                        match open_v2_datagram(
+                            &recv_buf[..n],
+                            NonceDirection::ClientToServer,
+                            &keys.c2s,
+                            &mut rx_window,
+                            &mut plain_buf,
+                        ) {
+                            Ok(h) => {
+                                let seat_id = (conn_id.saturating_sub(CLIENT_CONN_ID_BASE) as usize
+                                    % cfg.max_seats.max(1))
+                                    as u16;
+                                let angle = (seat_id as f32) * 0.618_033_9 * std::f32::consts::TAU;
+                                let radius = 40.0 + (seat_id % 3) as f32 * 140.0;
+                                let obs_pos = [radius * angle.cos(), 1.0, radius * angle.sin()];
+                                let observer = EdgeSeatObserver::new(
+                                    seat_id,
+                                    conn_id,
+                                    obs_pos,
+                                    1u32 << (seat_id % 32),
+                                    keys.s2c,
+                                    1,
+                                );
+                                peers.insert(
+                                    conn_id,
+                                    SimulcastClientPeer {
+                                        addr: from,
+                                        keys,
+                                        rx_window,
+                                        observer,
+                                        last_send_us: 0,
+                                        latest_input: None,
+                                        pending_repairs: Vec::new(),
+                                        control_pn: 1,
+                                    },
+                                );
+                                h
+                            }
+                            Err(WireV2Error::AuthFailed) => {
+                                tamper_rejected += 1;
+                                continue;
+                            }
+                            Err(_) => continue,
+                        }
+                    } else {
+                        continue;
+                    };
+
                     let Some(peer) = peers.get_mut(&conn_id) else {
                         continue;
                     };
-                    let rx_key = peer.keys.c2s;
-                    match open_v2_datagram(
-                        &recv_buf[..n],
-                        NonceDirection::ClientToServer,
-                        &rx_key,
-                        &mut peer.rx_window,
-                        &mut plain_buf,
-                    ) {
-                        Ok(hdr) => {
-                            peer.addr = from;
-                            match hdr.kind {
-                                V2PacketKind::Input => {
-                                    if let Some((send_us, sample)) = parse_client_input(&plain_buf) {
-                                        peer.last_send_us = send_us;
-                                        peer.latest_input = Some(sample);
-                                    }
-                                }
-                                V2PacketKind::Ack => {
-                                    if !cfg.no_repair {
-                                        if let Ok(ack_hdr) =
-                                            DownlinkRepairHeader::from_bytes(&plain_buf)
-                                        {
-                                            if let Some((rtick, outcome)) =
-                                                history.request_from_header(&ack_hdr)
-                                            {
-                                                let tx_k = peer.keys.h2e;
-                                                let _ = queue_repairs_from_outcome(
-                                                    &history,
-                                                    rtick,
-                                                    ack_hdr.parts_mask,
-                                                    outcome,
-                                                    RepairTarget {
-                                                        conn_id,
-                                                        tx_key: &tx_k,
-                                                        next_pn: &mut peer.control_pn,
-                                                        pending_repairs: &mut peer.pending_repairs,
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                V2PacketKind::RepairReq => {
-                                    if !cfg.no_repair {
-                                        if let Ok(req) = RepairReqPayload::decode(&plain_buf) {
-                                            let tx_k = peer.keys.h2e;
-                                            for entry in req.entries.into_iter().take(8) {
-                                                let outcome = history.request_from_received(
-                                                    entry.tick,
-                                                    entry.held_parts_mask,
-                                                );
-                                                let _ = queue_repairs_from_outcome(
-                                                    &history,
-                                                    entry.tick,
-                                                    entry.held_parts_mask,
-                                                    outcome,
-                                                    RepairTarget {
-                                                        conn_id,
-                                                        tx_key: &tx_k,
-                                                        next_pn: &mut peer.control_pn,
-                                                        pending_repairs: &mut peer.pending_repairs,
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                V2PacketKind::Control => {
-                                    if plain_buf.len() >= 4
-                                        && plain_buf[0..4] == FORGED_BATCH_REQ_MAGIC
-                                    {
-                                        if let Some(h_addr) = host_addr {
-                                            let mut fwd = Vec::with_capacity(4 + plain_buf.len());
-                                            fwd.extend_from_slice(&FORGED_BATCH_REQ_MAGIC);
-                                            fwd.extend_from_slice(&conn_id.to_le_bytes());
-                                            fwd.extend_from_slice(&plain_buf[4..]);
-                                            let mut sealed = Vec::new();
-                                            if seal_v2_datagram(
-                                                V2PacketKind::Control,
-                                                HOST_EDGE_CONN_ID,
-                                                host_tx_pn,
-                                                NonceDirection::EdgeToHost,
-                                                &host_link_keys.e2h,
-                                                &fwd,
-                                                &mut sealed,
-                                            )
-                                            .is_ok()
-                                            {
-                                                host_tx_pn = host_tx_pn.saturating_add(1);
-                                                let _ = host_sock.send_to(&sealed, h_addr);
-                                            }
-                                        } else {
-                                            let accepted =
-                                                SealedInputBatch::decode(&plain_buf[4..])
-                                                    .and_then(|b| {
-                                                        b.verify_and_open(&edge_key).map(|_| ())
-                                                    })
-                                                    .is_ok();
-                                            if !accepted {
-                                                forged_batches_rejected += 1;
-                                            }
-                                            let mut ack_msg = Vec::with_capacity(5);
-                                            ack_msg.extend_from_slice(&FORGED_BATCH_ACK_MAGIC);
-                                            ack_msg.push(u8::from(!accepted));
-                                            let mut out_d = Vec::new();
-                                            let pn = peer.control_pn;
-                                            if seal_v2_datagram(
-                                                V2PacketKind::Control,
-                                                conn_id,
-                                                pn,
-                                                NonceDirection::HostToEdge,
-                                                &peer.keys.h2e,
-                                                &ack_msg,
-                                                &mut out_d,
-                                            )
-                                            .is_ok()
-                                            {
-                                                peer.control_pn = peer.control_pn.saturating_add(1);
-                                                let _ = client_sock.send_to(&out_d, peer.addr);
-                                            }
-                                        }
-                                    }
-                                }
-                                _ => {}
+                    match hdr.kind {
+                        V2PacketKind::Input => {
+                            if let Some((send_us, sample)) = parse_client_input(&plain_buf) {
+                                peer.last_send_us = send_us;
+                                peer.latest_input = Some(sample);
                             }
                         }
-                        Err(WireV2Error::AuthFailed) => {
-                            tamper_rejected += 1;
+                        V2PacketKind::Ack => {
+                            if !cfg.no_repair {
+                                if let Ok(ack_hdr) = DownlinkRepairHeader::from_bytes(&plain_buf) {
+                                    if let Some((rtick, outcome)) =
+                                        history.request_from_header(&ack_hdr)
+                                    {
+                                        let tx_k = peer.keys.h2e;
+                                        let _ = queue_repairs_from_outcome(
+                                            &history,
+                                            rtick,
+                                            ack_hdr.parts_mask,
+                                            outcome,
+                                            RepairTarget {
+                                                conn_id,
+                                                tx_key: &tx_k,
+                                                next_pn: &mut peer.control_pn,
+                                                pending_repairs: &mut peer.pending_repairs,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                         }
-                        Err(_) => {}
+                        V2PacketKind::RepairReq => {
+                            if !cfg.no_repair {
+                                if let Ok(req) = RepairReqPayload::decode(&plain_buf) {
+                                    let tx_k = peer.keys.h2e;
+                                    for entry in req.entries.into_iter().take(8) {
+                                        let outcome = history.request_from_received(
+                                            entry.tick,
+                                            entry.held_parts_mask,
+                                        );
+                                        let _ = queue_repairs_from_outcome(
+                                            &history,
+                                            entry.tick,
+                                            entry.held_parts_mask,
+                                            outcome,
+                                            RepairTarget {
+                                                conn_id,
+                                                tx_key: &tx_k,
+                                                next_pn: &mut peer.control_pn,
+                                                pending_repairs: &mut peer.pending_repairs,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        V2PacketKind::Control => {
+                            if plain_buf.len() >= 4 && plain_buf[0..4] == FORGED_BATCH_REQ_MAGIC {
+                                if let Some(h_addr) = host_addr {
+                                    let mut fwd = Vec::with_capacity(4 + plain_buf.len());
+                                    fwd.extend_from_slice(&FORGED_BATCH_REQ_MAGIC);
+                                    fwd.extend_from_slice(&conn_id.to_le_bytes());
+                                    fwd.extend_from_slice(&plain_buf[4..]);
+                                    let mut sealed = Vec::new();
+                                    if seal_v2_datagram(
+                                        V2PacketKind::Control,
+                                        HOST_EDGE_CONN_ID,
+                                        host_tx_pn,
+                                        NonceDirection::EdgeToHost,
+                                        &host_link_keys.e2h,
+                                        &fwd,
+                                        &mut sealed,
+                                    )
+                                    .is_ok()
+                                    {
+                                        host_tx_pn = host_tx_pn.saturating_add(1);
+                                        let _ = host_sock.send_to(&sealed, h_addr);
+                                    }
+                                } else {
+                                    let accepted = SealedInputBatch::decode(&plain_buf[4..])
+                                        .and_then(|b| b.verify_and_open(&edge_key).map(|_| ()))
+                                        .is_ok();
+                                    if !accepted {
+                                        forged_batches_rejected += 1;
+                                    }
+                                    let mut ack_msg = Vec::with_capacity(5);
+                                    ack_msg.extend_from_slice(&FORGED_BATCH_ACK_MAGIC);
+                                    ack_msg.push(u8::from(!accepted));
+                                    let mut out_d = Vec::new();
+                                    let pn = peer.control_pn;
+                                    if seal_v2_datagram(
+                                        V2PacketKind::Control,
+                                        conn_id,
+                                        pn,
+                                        NonceDirection::HostToEdge,
+                                        &peer.keys.h2e,
+                                        &ack_msg,
+                                        &mut out_d,
+                                    )
+                                    .is_ok()
+                                    {
+                                        peer.control_pn = peer.control_pn.saturating_add(1);
+                                        let _ = client_sock.send_to(&out_d, peer.addr);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -610,6 +702,9 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                     break;
                 }
             }
+        }
+        if in_measure {
+            decode_s += t_ingest.elapsed().as_secs_f64();
         }
 
         if let Some(h_addr) = host_addr {
@@ -620,6 +715,8 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                 }
             }
             for chunk in batch_inputs.chunks(110) {
+                let t_seal = Instant::now();
+                let mut sealed_dgram: Option<Vec<u8>> = None;
                 if let Ok(sealed_batch) = SealedInputBatch::seal(net_tick, chunk, &edge_key) {
                     let mut encoded = Vec::new();
                     if sealed_batch.encode(&mut encoded).is_ok() {
@@ -639,41 +736,77 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                         .is_ok()
                         {
                             host_tx_pn = host_tx_pn.saturating_add(1);
-                            match host_sock.send_to(&dgram, h_addr) {
-                                Ok(n) => {
-                                    if in_measure {
-                                        edge_to_host_bytes += n as u64;
-                                    }
-                                }
-                                Err(_) => {
-                                    send_errors += 1;
-                                }
+                            sealed_dgram = Some(dgram);
+                        }
+                    }
+                }
+                if in_measure {
+                    seal_s += t_seal.elapsed().as_secs_f64();
+                }
+                if let Some(dgram) = sealed_dgram {
+                    let t_snd = Instant::now();
+                    match host_sock.send_to(&dgram, h_addr) {
+                        Ok(n) => {
+                            if in_measure {
+                                edge_to_host_bytes += n as u64;
                             }
                         }
+                        Err(_) => {
+                            send_errors += 1;
+                        }
+                    }
+                    if in_measure {
+                        send_s += t_snd.elapsed().as_secs_f64();
                     }
                 }
             }
         }
 
+        let current_host_tick = splitter.current_tick();
+        let should_fanout = current_host_tick != 0 && current_host_tick != last_fanned_tick;
+        if should_fanout {
+            if !current_tick_slices.is_empty() && !cfg.no_repair {
+                history.record_tick(current_host_tick, current_tick_slices.clone());
+            }
+            last_fanned_tick = current_host_tick;
+        }
+
         let send_kf = latest_keyframe.take();
+        let send_pong = oracle_seq != last_sent_oracle_seq || net_tick % 15 == 0;
+        if oracle_seq != last_sent_oracle_seq {
+            last_sent_oracle_seq = oracle_seq;
+        }
+
         for peer in peers.values_mut() {
-            if let Ok(fanout) = splitter.fanout_for_seat(&mut peer.observer, &mut scratch_dgram) {
-                if fanout.datagram.len() > max_datagram_bytes {
-                    max_datagram_bytes = fanout.datagram.len();
+            if should_fanout {
+                let t_enc = Instant::now();
+                let fanout_res = splitter.fanout_for_seat(&mut peer.observer, &mut scratch_dgram);
+                if in_measure {
+                    encode_s += t_enc.elapsed().as_secs_f64();
                 }
-                match client_sock.send_to(&fanout.datagram, peer.addr) {
-                    Ok(n) => {
-                        if in_measure {
-                            client_tx_bytes += n as u64;
-                            client_tx_dgrams += 1;
+                if let Ok(fanout) = fanout_res {
+                    if fanout.datagram.len() > max_datagram_bytes {
+                        max_datagram_bytes = fanout.datagram.len();
+                    }
+                    let t_snd = Instant::now();
+                    match client_sock.send_to(&fanout.datagram, peer.addr) {
+                        Ok(n) => {
+                            if in_measure {
+                                client_tx_bytes += n as u64;
+                                client_tx_dgrams += 1;
+                            }
+                        }
+                        Err(_) => {
+                            send_errors += 1;
                         }
                     }
-                    Err(_) => {
-                        send_errors += 1;
+                    if in_measure {
+                        send_s += t_snd.elapsed().as_secs_f64();
                     }
                 }
             }
             for rep in peer.pending_repairs.drain(..) {
+                let t_snd = Instant::now();
                 match client_sock.send_to(&rep, peer.addr) {
                     Ok(n) => {
                         repairs_served += 1;
@@ -686,16 +819,20 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                         send_errors += 1;
                     }
                 }
+                if in_measure {
+                    send_s += t_snd.elapsed().as_secs_f64();
+                }
             }
-            if net_tick % 15 == 0 {
-                let mut pong = Vec::with_capacity(24);
-                pong.extend_from_slice(&CONTROL_PONG_MAGIC);
-                pong.extend_from_slice(&peer.last_send_us.to_le_bytes());
-                pong.extend_from_slice(&net_tick.to_le_bytes());
-                pong.extend_from_slice(&0u64.to_le_bytes());
+            if send_pong {
+                let t_seal = Instant::now();
+                let pong = encode_control_pong(
+                    peer.last_send_us,
+                    peer.observer.observer_pos,
+                    latest_oracle.as_ref(),
+                );
                 let mut out_d = Vec::new();
                 let pn = peer.control_pn;
-                if seal_v2_datagram(
+                let sealed_ok = seal_v2_datagram(
                     V2PacketKind::Control,
                     peer.observer.conn_id,
                     pn,
@@ -704,16 +841,24 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                     &pong,
                     &mut out_d,
                 )
-                .is_ok()
-                {
+                .is_ok();
+                if in_measure {
+                    seal_s += t_seal.elapsed().as_secs_f64();
+                }
+                if sealed_ok {
                     peer.control_pn = peer.control_pn.saturating_add(1);
+                    let t_snd = Instant::now();
                     let _ = client_sock.send_to(&out_d, peer.addr);
+                    if in_measure {
+                        send_s += t_snd.elapsed().as_secs_f64();
+                    }
                 }
             }
             if let Some(ref kf) = send_kf {
+                let t_seal = Instant::now();
                 let mut out_d = Vec::new();
                 let pn = peer.control_pn;
-                if seal_v2_datagram(
+                let sealed_ok = seal_v2_datagram(
                     V2PacketKind::Keyframe,
                     peer.observer.conn_id,
                     pn,
@@ -722,17 +867,26 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                     kf,
                     &mut out_d,
                 )
-                .is_ok()
-                {
+                .is_ok();
+                if in_measure {
+                    seal_s += t_seal.elapsed().as_secs_f64();
+                }
+                if sealed_ok {
                     peer.control_pn = peer.control_pn.saturating_add(1);
+                    let t_snd = Instant::now();
                     let _ = client_sock.send_to(&out_d, peer.addr);
+                    if in_measure {
+                        send_s += t_snd.elapsed().as_secs_f64();
+                    }
                 }
             }
         }
 
         let elapsed_s = t_tick.elapsed().as_secs_f64();
         if in_measure {
-            ticks_published_post += 1;
+            if should_fanout {
+                ticks_published_post += 1;
+            }
             tick_samples_ms.push(elapsed_s * 1000.0);
             busy_s += elapsed_s;
         }
@@ -799,6 +953,16 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
     let host_to_edge_mbps = (host_to_edge_bytes as f64) * 8.0 / 1_000_000.0 / measure_s;
     let tick_stats = StatsMs::from_samples(&tick_samples_ms);
 
+    let simulcast_limiter = if encode_s >= decode_s && encode_s >= seal_s && encode_s >= send_s {
+        "encoder"
+    } else if decode_s >= seal_s && decode_s >= send_s {
+        "decoder"
+    } else if seal_s >= send_s {
+        "seal"
+    } else {
+        "socket_send"
+    };
+
     let mut report = NetbenchReport::new(
         "edge",
         &cfg.scenario,
@@ -807,13 +971,11 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
         cfg.duration_s,
         cfg.warmup_s,
     );
-    report.question1_limiter.io_busy_pct = cpu_busy_pct;
+    report.question1_limiter.encoder_busy_mean_pct = (encode_s / measure_s) * 100.0;
+    report.question1_limiter.encoder_busy_max_pct = (encode_s / measure_s) * 100.0;
+    report.question1_limiter.io_busy_pct = ((decode_s + send_s) / measure_s) * 100.0;
     report.question1_limiter.cpu_thread_busy_pct = cpu_busy_pct;
-    report.question1_limiter.limiter_tag = if cpu_busy_pct > 50.0 {
-        "encoder".to_string()
-    } else {
-        "socket_send".to_string()
-    };
+    report.question1_limiter.limiter_tag = simulcast_limiter.to_string();
 
     report.question2_tuning.so_rcvbuf_requested = cfg.so_rcvbuf;
     report.question2_tuning.so_rcvbuf_actual = act_rcv;
@@ -843,6 +1005,9 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
         peers.len(),
         splitter.baseline_bytes_per_seat()
     ));
+    report.question6_assumptions.notes.push(
+        "out-of-band ORACLE_MAGIC verification packets (~170 B) are cached and forwarded in Control pongs and excluded from game simulcast bandwidth accounting".to_string(),
+    );
 
     report.question7_happened.datagrams_sent = client_tx_dgrams;
     report.question7_happened.datagrams_received = client_rx_dgrams;
@@ -936,6 +1101,9 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
 
     let mut tick_samples_ms: Vec<f64> = Vec::new();
     let mut total_busy_s = 0.0f64;
+    let mut relay_decode_s = 0.0f64;
+    let mut relay_seal_s = 0.0f64;
+    let mut relay_send_s = 0.0f64;
     let mut tx_bytes = 0u64;
     let mut rx_bytes = 0u64;
     let mut tx_dgrams = 0u64;
@@ -964,6 +1132,7 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
         let in_measure = run_start.elapsed() >= warmup_dur;
         let t_slice = Instant::now();
 
+        let t_rx = Instant::now();
         for _ in 0..4096 {
             match socket.recv_from(&mut recv_buf) {
                 Ok((n, from)) => {
@@ -1094,6 +1263,9 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
                 }
             }
         }
+        if in_measure {
+            relay_decode_s += t_rx.elapsed().as_secs_f64();
+        }
 
         let room_start = slice_idx * rooms_per_slice;
         let room_end = (room_start + rooms_per_slice).min(active_rooms);
@@ -1104,12 +1276,16 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
             .skip(room_start)
         {
             let room_id = RoomId(r as u16);
+            let t_room_seal = Instant::now();
             let Ok(pub_slice) = relay.seal_tick(room_id, Tick(relay_tick)) else {
                 continue;
             };
             let parts: Vec<Vec<u8>> = split_datagrams(pub_slice)
                 .filter_map(|p| p.ok().map(|b| b.to_vec()))
                 .collect();
+            if in_measure {
+                relay_seal_s += t_room_seal.elapsed().as_secs_f64();
+            }
             if cfg.wire_version == 2 && !cfg.no_repair && !parts.is_empty() {
                 room_hist.record_tick(relay_tick as u32, parts.clone());
             }
@@ -1124,6 +1300,7 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
                         if part.len() > max_datagram_bytes {
                             max_datagram_bytes = part.len();
                         }
+                        let t_snd = Instant::now();
                         match socket.send_to(part, endpoint) {
                             Ok(n) => {
                                 if in_measure {
@@ -1135,9 +1312,13 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
                                 send_errors += 1;
                             }
                         }
+                        if in_measure {
+                            relay_send_s += t_snd.elapsed().as_secs_f64();
+                        }
                     } else {
                         let pn = st.next_tx_pn;
-                        if seal_v2_datagram(
+                        let t_s = Instant::now();
+                        let sealed_ok = seal_v2_datagram(
                             V2PacketKind::Bundle,
                             st.conn_id,
                             pn,
@@ -1146,12 +1327,16 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
                             part,
                             &mut seal_buf,
                         )
-                        .is_ok()
-                        {
+                        .is_ok();
+                        if in_measure {
+                            relay_seal_s += t_s.elapsed().as_secs_f64();
+                        }
+                        if sealed_ok {
                             st.next_tx_pn = st.next_tx_pn.saturating_add(1);
                             if seal_buf.len() > max_datagram_bytes {
                                 max_datagram_bytes = seal_buf.len();
                             }
+                            let t_snd = Instant::now();
                             match socket.send_to(&seal_buf, endpoint) {
                                 Ok(n) => {
                                     if in_measure {
@@ -1163,10 +1348,14 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
                                     send_errors += 1;
                                 }
                             }
+                            if in_measure {
+                                relay_send_s += t_snd.elapsed().as_secs_f64();
+                            }
                         }
                     }
                 }
                 for rep in st.pending_repairs.drain(..) {
+                    let t_snd = Instant::now();
                     match socket.send_to(&rep, endpoint) {
                         Ok(n) => {
                             repairs_served += 1;
@@ -1179,15 +1368,15 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
                             send_errors += 1;
                         }
                     }
+                    if in_measure {
+                        relay_send_s += t_snd.elapsed().as_secs_f64();
+                    }
                 }
                 if cfg.wire_version == 2 && relay_tick % 15 == 0 {
-                    let mut pong = Vec::with_capacity(24);
-                    pong.extend_from_slice(&CONTROL_PONG_MAGIC);
-                    pong.extend_from_slice(&st.last_send_us.to_le_bytes());
-                    pong.extend_from_slice(&(relay_tick as u32).to_le_bytes());
-                    pong.extend_from_slice(&0u64.to_le_bytes());
+                    let t_s = Instant::now();
+                    let pong = encode_control_pong(st.last_send_us, [0.0, 0.0, 0.0], None);
                     let pn = st.aux_tx_pn;
-                    if seal_v2_datagram(
+                    let sealed_ok = seal_v2_datagram(
                         V2PacketKind::Control,
                         st.conn_id,
                         pn,
@@ -1196,10 +1385,17 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
                         &pong,
                         &mut seal_buf,
                     )
-                    .is_ok()
-                    {
+                    .is_ok();
+                    if in_measure {
+                        relay_seal_s += t_s.elapsed().as_secs_f64();
+                    }
+                    if sealed_ok {
                         st.aux_tx_pn = st.aux_tx_pn.saturating_add(1);
+                        let t_snd = Instant::now();
                         let _ = socket.send_to(&seal_buf, endpoint);
+                        if in_measure {
+                            relay_send_s += t_snd.elapsed().as_secs_f64();
+                        }
                     }
                 }
             }
@@ -1287,6 +1483,14 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
     let active_endpoints = seats.iter().filter(|s| s.addr.is_some()).count();
     let tick_stats = StatsMs::from_samples(&tick_samples_ms);
 
+    let relay_limiter = if relay_seal_s >= relay_decode_s && relay_seal_s >= relay_send_s {
+        "seal"
+    } else if relay_decode_s >= relay_send_s {
+        "decoder"
+    } else {
+        "socket_send"
+    };
+
     let mut report = NetbenchReport::new(
         "edge",
         &cfg.scenario,
@@ -1295,9 +1499,9 @@ fn run_relay(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
         cfg.duration_s,
         cfg.warmup_s,
     );
-    report.question1_limiter.io_busy_pct = cpu_busy_pct;
+    report.question1_limiter.io_busy_pct = ((relay_decode_s + relay_send_s) / measure_s) * 100.0;
     report.question1_limiter.cpu_thread_busy_pct = cpu_busy_pct;
-    report.question1_limiter.limiter_tag = "socket_send".to_string();
+    report.question1_limiter.limiter_tag = relay_limiter.to_string();
 
     report.question2_tuning.so_rcvbuf_requested = cfg.so_rcvbuf;
     report.question2_tuning.so_rcvbuf_actual = act_rcv;

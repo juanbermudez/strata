@@ -27,6 +27,184 @@ pub const FORGED_BATCH_ACK_MAGIC: [u8; 4] = *b"FBR1";
 pub const KEYFRAME_MAGIC: [u8; 4] = *b"NBK2";
 pub const HOST_HELLO_MAGIC: [u8; 4] = *b"NBH2";
 pub const HOST_BATCH_MAGIC: [u8; 4] = *b"NBB2";
+pub const ORACLE_MAGIC: [u8; 4] = *b"NBO2";
+pub const MAX_ORACLE_SAMPLES: usize = 8;
+
+#[derive(Clone, Debug, Default)]
+pub struct OraclePayload {
+    pub oracle_net_tick: u32,
+    pub kf_tick: u32,
+    pub expected_kf_digest: [u8; 32],
+    pub samples: Vec<(u16, [f32; 3])>,
+}
+
+pub fn compute_keyframe_digest(bodies: &[(u16, strata_net::codec4::BodyStateSample)]) -> [u8; 32] {
+    let mut sorted: Vec<(u16, strata_net::codec4::BodyStateSample)> = bodies.to_vec();
+    sorted.sort_by_key(|&(id, _)| id);
+    let mut buf = Vec::with_capacity(sorted.len() * 14);
+    for (body_id, sample) in sorted {
+        buf.extend_from_slice(&body_id.to_le_bytes());
+        buf.extend_from_slice(&sample.x.to_bits().to_le_bytes());
+        buf.extend_from_slice(&sample.y.to_bits().to_le_bytes());
+        buf.extend_from_slice(&sample.z.to_bits().to_le_bytes());
+    }
+    blake2s_256(b"strata-kf-outofband-v2", &buf)
+}
+
+pub fn encode_oracle_packet(oracle: &OraclePayload) -> Vec<u8> {
+    let count = oracle.samples.len().min(MAX_ORACLE_SAMPLES);
+    let mut out = Vec::with_capacity(4 + 4 + 4 + 32 + 1 + count * 14);
+    out.extend_from_slice(&ORACLE_MAGIC);
+    out.extend_from_slice(&oracle.oracle_net_tick.to_le_bytes());
+    out.extend_from_slice(&oracle.kf_tick.to_le_bytes());
+    out.extend_from_slice(&oracle.expected_kf_digest);
+    out.push(count as u8);
+    for &(body_id, pos) in oracle.samples.iter().take(count) {
+        out.extend_from_slice(&body_id.to_le_bytes());
+        out.extend_from_slice(&pos[0].to_bits().to_le_bytes());
+        out.extend_from_slice(&pos[1].to_bits().to_le_bytes());
+        out.extend_from_slice(&pos[2].to_bits().to_le_bytes());
+    }
+    out
+}
+
+pub fn decode_oracle_packet(bytes: &[u8]) -> Option<OraclePayload> {
+    if bytes.len() < 45 || bytes[0..4] != ORACLE_MAGIC {
+        return None;
+    }
+    let oracle_net_tick = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let kf_tick = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let mut expected_kf_digest = [0u8; 32];
+    expected_kf_digest.copy_from_slice(&bytes[12..44]);
+    let count = usize::from(bytes[44]).min(MAX_ORACLE_SAMPLES);
+    if bytes.len() < 45 + count * 14 {
+        return None;
+    }
+    let mut samples = Vec::with_capacity(count);
+    let mut pos = 45usize;
+    for _ in 0..count {
+        let body_id = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+        let x = f32::from_bits(u32::from_le_bytes([
+            bytes[pos + 2],
+            bytes[pos + 3],
+            bytes[pos + 4],
+            bytes[pos + 5],
+        ]));
+        let y = f32::from_bits(u32::from_le_bytes([
+            bytes[pos + 6],
+            bytes[pos + 7],
+            bytes[pos + 8],
+            bytes[pos + 9],
+        ]));
+        let z = f32::from_bits(u32::from_le_bytes([
+            bytes[pos + 10],
+            bytes[pos + 11],
+            bytes[pos + 12],
+            bytes[pos + 13],
+        ]));
+        samples.push((body_id, [x, y, z]));
+        pos += 14;
+    }
+    Some(OraclePayload {
+        oracle_net_tick,
+        kf_tick,
+        expected_kf_digest,
+        samples,
+    })
+}
+
+pub fn encode_control_pong(
+    echo_send_us: u64,
+    observer_pos: [f32; 3],
+    oracle: Option<&OraclePayload>,
+) -> Vec<u8> {
+    let count = oracle.map_or(0, |o| o.samples.len().min(MAX_ORACLE_SAMPLES));
+    let mut out = Vec::with_capacity(4 + 8 + 12 + 4 + 4 + 32 + 1 + count * 14);
+    out.extend_from_slice(&CONTROL_PONG_MAGIC);
+    out.extend_from_slice(&echo_send_us.to_le_bytes());
+    out.extend_from_slice(&observer_pos[0].to_bits().to_le_bytes());
+    out.extend_from_slice(&observer_pos[1].to_bits().to_le_bytes());
+    out.extend_from_slice(&observer_pos[2].to_bits().to_le_bytes());
+    if let Some(o) = oracle {
+        out.extend_from_slice(&o.oracle_net_tick.to_le_bytes());
+        out.extend_from_slice(&o.kf_tick.to_le_bytes());
+        out.extend_from_slice(&o.expected_kf_digest);
+        out.push(count as u8);
+        for &(body_id, pos) in o.samples.iter().take(count) {
+            out.extend_from_slice(&body_id.to_le_bytes());
+            out.extend_from_slice(&pos[0].to_bits().to_le_bytes());
+            out.extend_from_slice(&pos[1].to_bits().to_le_bytes());
+            out.extend_from_slice(&pos[2].to_bits().to_le_bytes());
+        }
+    } else {
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&[0u8; 32]);
+        out.push(0u8);
+    }
+    out
+}
+
+pub fn decode_control_pong(bytes: &[u8]) -> Option<(u64, [f32; 3], OraclePayload)> {
+    if bytes.len() < 65 || bytes[0..4] != CONTROL_PONG_MAGIC {
+        return None;
+    }
+    let echo_send_us = u64::from_le_bytes([
+        bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+    ]);
+    let obs_x = f32::from_bits(u32::from_le_bytes([
+        bytes[12], bytes[13], bytes[14], bytes[15],
+    ]));
+    let obs_y = f32::from_bits(u32::from_le_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19],
+    ]));
+    let obs_z = f32::from_bits(u32::from_le_bytes([
+        bytes[20], bytes[21], bytes[22], bytes[23],
+    ]));
+    let oracle_net_tick = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+    let kf_tick = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+    let mut expected_kf_digest = [0u8; 32];
+    expected_kf_digest.copy_from_slice(&bytes[32..64]);
+    let count = usize::from(bytes[64]).min(MAX_ORACLE_SAMPLES);
+    if bytes.len() < 65 + count * 14 {
+        return None;
+    }
+    let mut samples = Vec::with_capacity(count);
+    let mut pos = 65usize;
+    for _ in 0..count {
+        let body_id = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+        let x = f32::from_bits(u32::from_le_bytes([
+            bytes[pos + 2],
+            bytes[pos + 3],
+            bytes[pos + 4],
+            bytes[pos + 5],
+        ]));
+        let y = f32::from_bits(u32::from_le_bytes([
+            bytes[pos + 6],
+            bytes[pos + 7],
+            bytes[pos + 8],
+            bytes[pos + 9],
+        ]));
+        let z = f32::from_bits(u32::from_le_bytes([
+            bytes[pos + 10],
+            bytes[pos + 11],
+            bytes[pos + 12],
+            bytes[pos + 13],
+        ]));
+        samples.push((body_id, [x, y, z]));
+        pos += 14;
+    }
+    Some((
+        echo_send_us,
+        [obs_x, obs_y, obs_z],
+        OraclePayload {
+            oracle_net_tick,
+            kf_tick,
+            expected_kf_digest,
+            samples,
+        },
+    ))
+}
 
 #[cfg(any(
     target_os = "macos",
