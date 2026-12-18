@@ -193,8 +193,7 @@ fn encode_recipient(
 
     let mut plaintext = Vec::new();
     let mut encoded_count = selected_samples.len();
-    loop {
-        let mut session_try = recipient.codec4.clone();
+    if 10 + encoded_count * 22 <= strata_net::wire_v2::V2_MAX_PLAINTEXT_LEN {
         let tick_input = Codec4TickInput {
             tick,
             dt_s,
@@ -206,14 +205,32 @@ fn encode_recipient(
             occupancy: &[],
             force_resync: false,
         };
-        if session_try.encode_tick(&tick_input, &mut plaintext).is_ok() {
-            recipient.codec4 = session_try;
-            break;
-        }
-        if encoded_count == 0 {
+        if recipient.codec4.encode_tick(&tick_input, &mut plaintext).is_err() {
             return None;
         }
-        encoded_count /= 2;
+    } else {
+        loop {
+            let mut session_try = recipient.codec4.clone();
+            let tick_input = Codec4TickInput {
+                tick,
+                dt_s,
+                observer_pos: recipient.observer_pos,
+                bodies: &selected_samples[..encoded_count],
+                heat_updates: &[],
+                part_updates: &[],
+                bursts: &[],
+                occupancy: &[],
+                force_resync: false,
+            };
+            if session_try.encode_tick(&tick_input, &mut plaintext).is_ok() {
+                recipient.codec4 = session_try;
+                break;
+            }
+            if encoded_count == 0 {
+                return None;
+            }
+            encoded_count /= 2;
+        }
     }
 
     for &(body_id, _, scheduled) in selected.iter().take(encoded_count) {
