@@ -1238,7 +1238,7 @@ impl World {
             .cols
             .character
             .iter()
-            .filter(|(i, _)| !self.cols.behavior.contains(*i))
+            .filter(|(i, _)| !self.cols.behavior.contains(*i) && !self.body_intents.contains(*i))
             .map(|(i, c)| (i, c.move_speed))
             .collect();
         for (i, speed) in free {
