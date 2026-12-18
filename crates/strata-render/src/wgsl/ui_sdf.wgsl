@@ -2,15 +2,15 @@
 // no vertex buffer. Canvas space: +x right, +y down, origin top-left.
 
 struct Inst {
-    // quad/bar: rect xywh; line: endpoints; ring/arc: center.xy, radius, 0
+    // quad/bar/glyph: rect xywh; line: endpoints; ring/arc: center.xy, radius, 0
     geom: vec4f,
-    // quad/bar: corner radius, fill fraction; line/ring: width; arc: width, start, sweep
+    // quad/bar: corner radius, fill fraction; line/ring: width; arc: width, start, sweep; glyph: uv_rect
     param: vec4f,
     // premultiplied linear RGBA
     color: vec4f,
     // effective canvas clip min.xy, max.xy
     clip: vec4f,
-    // kind (0 quad, 1 line, 2 ring, 3 arc, 4 bar fill), cap (0 butt, 1 round), canvas, 0
+    // kind (0 quad, 1 line, 2 ring, 3 arc, 4 bar fill, 5 glyph), cap (0 butt, 1 round), canvas, glyph px_range f32 bits
     tags: vec4u,
 }
 
@@ -25,6 +25,13 @@ struct Canvas {
 @group(0) @binding(1) var<storage, read> insts: array<Inst>;
 @group(0) @binding(2) var<storage, read> canvases: array<Canvas>;
 @group(0) @binding(3) var<storage, read> msdf_atlas: array<u32>;
+
+const KIND_QUAD: u32 = 0u;
+const KIND_LINE: u32 = 1u;
+const KIND_RING: u32 = 2u;
+const KIND_ARC: u32 = 3u;
+const KIND_BAR: u32 = 4u;
+const KIND_GLYPH: u32 = 5u;
 
 const MSDF_ATLAS_W: u32 = 256u;
 const MSDF_ATLAS_H: u32 = 96u;
@@ -54,10 +61,10 @@ struct V {
 fn shape_bounds(s: Inst) -> vec4f {
     let kind = s.tags.x;
     let hw = 0.5 * s.param.x;
-    if kind == 0u || kind == 4u || kind == 5u {
+    if kind == KIND_QUAD || kind == KIND_BAR || kind == KIND_GLYPH {
         return vec4f(s.geom.xy, s.geom.xy + s.geom.zw);
     }
-    if kind == 1u {
+    if kind == KIND_LINE {
         return vec4f(min(s.geom.xy, s.geom.zw) - hw, max(s.geom.xy, s.geom.zw) + hw);
     }
     let r = s.geom.z + hw;
@@ -105,10 +112,10 @@ fn round_box(p: vec2f, rect: vec4f, radius: f32) -> f32 {
 
     var d = 0.0;
     switch kind {
-        case 0u: {
+        case KIND_QUAD: {
             d = round_box(p, s.geom, s.param.x);
         }
-        case 1u: {
+        case KIND_LINE: {
             let a = s.geom.xy;
             let ab = s.geom.zw - s.geom.xy;
             let len2 = max(dot(ab, ab), 1e-12);
@@ -123,11 +130,11 @@ fn round_box(p: vec2f, rect: vec4f, radius: f32) -> f32 {
                 d = length(max(qb, vec2f(0.0))) + min(max(qb.x, qb.y), 0.0);
             }
         }
-        case 2u: {
+        case KIND_RING: {
             let to_p = p - s.geom.xy;
             d = abs(length(to_p) - s.geom.z) - hw;
         }
-        case 3u: {
+        case KIND_ARC: {
             let to_p = p - s.geom.xy;
             let d_ring = abs(length(to_p) - s.geom.z) - hw;
             let u = vec2f(cos(s.param.y), sin(s.param.y));
@@ -147,7 +154,7 @@ fn round_box(p: vec2f, rect: vec4f, radius: f32) -> f32 {
                 d = max(d_ring, sector);
             }
         }
-        case 4u: {
+        case KIND_BAR: {
             let d_box = round_box(p, s.geom, s.param.x);
             d = max(d_box, p.x - (s.geom.x + s.geom.z * s.param.y));
         }
@@ -161,7 +168,7 @@ fn round_box(p: vec2f, rect: vec4f, radius: f32) -> f32 {
     let duv = max(fwidth(v.glyph_uv), vec2f(1e-5));
     let shape_cov = 1.0 - smoothstep(-0.5 * w, 0.5 * w, d);
     var glyph_cov = 0.0;
-    if kind == 5u {
+    if kind == KIND_GLYPH {
         let clamped_uv = clamp(v.glyph_uv, s.param.xy, s.param.zw);
         let rgb = sample_msdf_atlas(clamped_uv);
         let msdf_sd = max(min(rgb.r, rgb.g), min(max(rgb.r, rgb.g), rgb.b)) - 0.5;
@@ -170,7 +177,7 @@ fn round_box(p: vec2f, rect: vec4f, radius: f32) -> f32 {
         let screen_px_range = max(0.5 * dot(unit_range, vec2f(1.0) / duv), 1.0);
         glyph_cov = clamp(screen_px_range * msdf_sd + 0.5, 0.0, 1.0);
     }
-    let coverage = select(shape_cov, glyph_cov, kind == 5u);
+    let coverage = select(shape_cov, glyph_cov, kind == KIND_GLYPH);
 
     let in_clip = all(p >= s.clip.xy) && all(p < s.clip.zw);
     return s.color * (coverage * select(0.0, 1.0, in_clip));

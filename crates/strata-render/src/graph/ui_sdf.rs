@@ -701,18 +701,198 @@ fn glyph_bit(rows: &[u8; 7], gx: isize, gy: isize) -> bool {
     ((rows[gy as usize] >> (4 - gx)) & 1) != 0
 }
 
-fn point_seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let abx = bx - ax;
-    let aby = by - ay;
-    let len2 = abx * abx + aby * aby;
-    let t = if len2 > 1e-12 {
-        (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0)
-    } else {
-        0.0
+#[derive(Clone, Copy)]
+struct MsdfEdge {
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    nx: f32,
+    ny: f32,
+    color: u8,
+    prev_color: u8,
+    next_color: u8,
+}
+
+fn build_glyph_msdf_edges(
+    rows: &[u8; 7],
+    ox: f32,
+    oy: f32,
+    cell_w: f32,
+    cell_h: f32,
+) -> Vec<MsdfEdge> {
+    const MAGENTA: u8 = 0b101;
+    const YELLOW: u8 = 0b011;
+    const CYAN: u8 = 0b110;
+    const PALETTE: [u8; 3] = [MAGENTA, YELLOW, CYAN];
+
+    let mut unit_edges: Vec<(i32, i32, i32, i32, u8)> = Vec::with_capacity(64);
+    for gy in 0..7isize {
+        for gx in 0..5isize {
+            if !glyph_bit(rows, gx, gy) {
+                continue;
+            }
+            let x = gx as i32;
+            let y = gy as i32;
+            if !glyph_bit(rows, gx, gy - 1) {
+                unit_edges.push((x, y, x + 1, y, 0));
+            }
+            if !glyph_bit(rows, gx + 1, gy) {
+                unit_edges.push((x + 1, y, x + 1, y + 1, 1));
+            }
+            if !glyph_bit(rows, gx, gy + 1) {
+                unit_edges.push((x + 1, y + 1, x, y + 1, 2));
+            }
+            if !glyph_bit(rows, gx - 1, gy) {
+                unit_edges.push((x, y + 1, x, y, 3));
+            }
+        }
+    }
+
+    let mut used = vec![false; unit_edges.len()];
+    let mut out = Vec::with_capacity(32);
+    let mut loop_edges: Vec<(i32, i32, i32, i32, u8)> = Vec::with_capacity(32);
+    let mut merged: Vec<(i32, i32, i32, i32, u8)> = Vec::with_capacity(32);
+
+    for start_idx in 0..unit_edges.len() {
+        if used[start_idx] {
+            continue;
+        }
+        loop_edges.clear();
+        let mut cur_idx = start_idx;
+        let (sx, sy, _, _, _) = unit_edges[start_idx];
+        loop {
+            used[cur_idx] = true;
+            let e = unit_edges[cur_idx];
+            loop_edges.push(e);
+            let (_, _, ex, ey, dir) = e;
+            if ex == sx && ey == sy {
+                break;
+            }
+            let pref = [(dir + 1) & 3, dir, (dir + 3) & 3];
+            let mut next_idx = None;
+            for &want_dir in &pref {
+                if let Some((idx, _)) = unit_edges
+                    .iter()
+                    .enumerate()
+                    .find(|&(i, ue)| !used[i] && ue.0 == ex && ue.1 == ey && ue.4 == want_dir)
+                {
+                    next_idx = Some(idx);
+                    break;
+                }
+            }
+            let Some(ni) = next_idx else {
+                break;
+            };
+            cur_idx = ni;
+        }
+        if loop_edges.is_empty() {
+            continue;
+        }
+        let first_turn = (0..loop_edges.len())
+            .find(|&i| {
+                let prev = (i + loop_edges.len() - 1) % loop_edges.len();
+                loop_edges[i].4 != loop_edges[prev].4
+            })
+            .unwrap_or(0);
+        loop_edges.rotate_left(first_turn);
+
+        merged.clear();
+        for &(x0, y0, x1, y1, dir) in &loop_edges {
+            if let Some(last) = merged.last_mut() {
+                if last.4 == dir && last.2 == x0 && last.3 == y0 {
+                    last.2 = x1;
+                    last.3 = y1;
+                    continue;
+                }
+            }
+            merged.push((x0, y0, x1, y1, dir));
+        }
+        let m = merged.len();
+        if m == 0 {
+            continue;
+        }
+        let colors: Vec<u8> = (0..m)
+            .map(|i| {
+                if i + 1 == m && i % 3 == 0 {
+                    YELLOW
+                } else {
+                    PALETTE[i % 3]
+                }
+            })
+            .collect();
+        for (i, &(x0, y0, x1, y1, dir)) in merged.iter().enumerate() {
+            let (nx, ny) = match dir {
+                0 => (0.0, 1.0),
+                1 => (-1.0, 0.0),
+                2 => (0.0, -1.0),
+                _ => (1.0, 0.0),
+            };
+            out.push(MsdfEdge {
+                ax: ox + x0 as f32 * cell_w,
+                ay: oy + y0 as f32 * cell_h,
+                bx: ox + x1 as f32 * cell_w,
+                by: oy + y1 as f32 * cell_h,
+                nx,
+                ny,
+                color: colors[i],
+                prev_color: colors[(i + m - 1) % m],
+                next_color: colors[(i + 1) % m],
+            });
+        }
+    }
+    out
+}
+
+fn channel_msdf_sd(edges: &[MsdfEdge], ch_bit: u8, px: f32, py: f32) -> f32 {
+    let mut best_dist = f32::INFINITY;
+    let mut best_ortho = -1.0f32;
+    let mut best_t = 0.0f32;
+    let mut best_edge: Option<MsdfEdge> = None;
+
+    for &edge in edges {
+        if (edge.color & ch_bit) == 0 {
+            continue;
+        }
+        let abx = edge.bx - edge.ax;
+        let aby = edge.by - edge.ay;
+        let len2 = abx * abx + aby * aby;
+        if len2 <= 1e-12 {
+            continue;
+        }
+        let t = ((px - edge.ax) * abx + (py - edge.ay) * aby) / len2;
+        let tc = t.clamp(0.0, 1.0);
+        let dx = px - (edge.ax + abx * tc);
+        let dy = py - (edge.ay + aby * tc);
+        let dist = (dx * dx + dy * dy).sqrt();
+        let ortho = if dist > 1e-6 {
+            (dx * edge.nx + dy * edge.ny).abs() / dist
+        } else {
+            1.0
+        };
+        if dist + 1e-5 < best_dist || ((dist - best_dist).abs() <= 1e-5 && ortho > best_ortho) {
+            best_dist = dist;
+            best_ortho = ortho;
+            best_t = t;
+            best_edge = Some(edge);
+        }
+    }
+
+    let Some(edge) = best_edge else {
+        return -MSDF_PX_RANGE;
     };
-    let dx = px - (ax + abx * t);
-    let dy = py - (ay + aby * t);
-    (dx * dx + dy * dy).sqrt()
+    let pseudo_sd = (px - edge.ax) * edge.nx + (py - edge.ay) * edge.ny;
+    let shared_corner = (best_t < 0.0 && (edge.prev_color & ch_bit) != 0)
+        || (best_t > 1.0 && (edge.next_color & ch_bit) != 0);
+    if shared_corner {
+        if pseudo_sd >= 0.0 {
+            best_dist
+        } else {
+            -best_dist
+        }
+    } else {
+        pseudo_sd
+    }
 }
 
 fn encode_sd_u8(sd: f32) -> u8 {
@@ -726,80 +906,22 @@ fn build_msdf_atlas_words() -> Vec<u32> {
     let cell_h = 1.6f32;
     let ox = 4.0f32;
     let oy = 2.4f32;
-    let mut horiz = Vec::with_capacity(48);
-    let mut vert = Vec::with_capacity(48);
     for (idx, rows) in ASCII_FONT_5X7.iter().enumerate() {
-        horiz.clear();
-        vert.clear();
-        for gy in 0..=7isize {
-            let mut gx = 0isize;
-            while gx < 5 {
-                let top = glyph_bit(rows, gx, gy - 1);
-                let bot = glyph_bit(rows, gx, gy);
-                if top != bot {
-                    let start = gx;
-                    while gx < 5
-                        && glyph_bit(rows, gx, gy - 1) == top
-                        && glyph_bit(rows, gx, gy) == bot
-                    {
-                        gx += 1;
-                    }
-                    let y = oy + gy as f32 * cell_h;
-                    horiz.push((ox + start as f32 * cell_w, y, ox + gx as f32 * cell_w, y));
-                } else {
-                    gx += 1;
-                }
-            }
-        }
-        for gx in 0..=5isize {
-            let mut gy = 0isize;
-            while gy < 7 {
-                let left = glyph_bit(rows, gx - 1, gy);
-                let right = glyph_bit(rows, gx, gy);
-                if left != right {
-                    let start = gy;
-                    while gy < 7
-                        && glyph_bit(rows, gx - 1, gy) == left
-                        && glyph_bit(rows, gx, gy) == right
-                    {
-                        gy += 1;
-                    }
-                    let x = ox + gx as f32 * cell_w;
-                    vert.push((x, oy + start as f32 * cell_h, x, oy + gy as f32 * cell_h));
-                } else {
-                    gy += 1;
-                }
-            }
-        }
+        let edges = build_glyph_msdf_edges(rows, ox, oy, cell_w, cell_h);
         let col = idx % MSDF_ATLAS_COLS;
         let row = idx / MSDF_ATLAS_COLS;
         let base_x = col * MSDF_GLYPH_W;
         let base_y = row * MSDF_GLYPH_H;
         for ty in 0..MSDF_GLYPH_H {
             let py = ty as f32 + 0.5;
-            let gy_cell = ((py - oy) / cell_h).floor() as isize;
             for tx in 0..MSDF_GLYPH_W {
                 let px = tx as f32 + 0.5;
-                let gx_cell = ((px - ox) / cell_w).floor() as isize;
-                let word = if horiz.is_empty() && vert.is_empty() {
+                let word = if edges.is_empty() {
                     0u32
                 } else {
-                    let inside = glyph_bit(rows, gx_cell, gy_cell);
-                    let sign = if inside { 1.0f32 } else { -1.0f32 };
-                    let mut min_h = f32::INFINITY;
-                    for &(ax, ay, bx, by) in &horiz {
-                        min_h = min_h.min(point_seg_dist(px, py, ax, ay, bx, by));
-                    }
-                    let mut min_v = f32::INFINITY;
-                    for &(ax, ay, bx, by) in &vert {
-                        min_v = min_v.min(point_seg_dist(px, py, ax, ay, bx, by));
-                    }
-                    let min_all = min_h.min(min_v);
-                    let r_d = if min_h.is_finite() { min_h } else { min_all };
-                    let b_d = if min_v.is_finite() { min_v } else { min_all };
-                    let r = encode_sd_u8(sign * r_d);
-                    let g = encode_sd_u8(sign * min_all);
-                    let b = encode_sd_u8(sign * b_d);
+                    let r = encode_sd_u8(channel_msdf_sd(&edges, 0b001, px, py));
+                    let g = encode_sd_u8(channel_msdf_sd(&edges, 0b010, px, py));
+                    let b = encode_sd_u8(channel_msdf_sd(&edges, 0b100, px, py));
                     u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16) | (255u32 << 24)
                 };
                 words[(base_y + ty) * MSDF_ATLAS_W + (base_x + tx)] = word;
@@ -1241,7 +1363,7 @@ pub fn measure_ui_sdf_gpu_ms(
     validate_timing_list(list)?;
     static HARNESS: OnceLock<Mutex<Option<UiTimingHarness>>> = OnceLock::new();
     let lock = HARNESS.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Some(UiTimingHarness::open()?);
     }
@@ -2014,6 +2136,25 @@ mod tests {
             });
         }
         list
+    }
+
+    #[test]
+    fn msdf_atlas_has_distinct_rgb_corners_where_median_differs_from_green() {
+        let atlas = msdf_atlas_words();
+        let mut distinct_and_median_ne_g = 0usize;
+        for &word in atlas {
+            let r = (word & 0xFF) as u8;
+            let g = ((word >> 8) & 0xFF) as u8;
+            let b = ((word >> 16) & 0xFF) as u8;
+            let med = r.min(g).max(r.max(g).min(b));
+            if r != g && g != b && r != b && med != g {
+                distinct_and_median_ne_g += 1;
+            }
+        }
+        assert!(
+            distinct_and_median_ne_g > 100,
+            "expected >100 corner MSDF texels with distinct (r,g,b) and median3 != g, got {distinct_and_median_ne_g}"
+        );
     }
 
     #[test]

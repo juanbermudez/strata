@@ -116,7 +116,7 @@ impl UiHostBridge {
             MouseButton::Middle => 2,
             MouseButton::Back => 3,
             MouseButton::Forward => 4,
-            MouseButton::Other(code) => code.min(u16::from(u8::MAX)) as u8,
+            MouseButton::Other(code) => 5u16.saturating_add(code).min(u16::from(u8::MAX)) as u8,
         }
     }
 
@@ -255,6 +255,20 @@ impl UiHostBridge {
             )
         {
             action.consumed_by_ui = true;
+            return action;
+        }
+        if self.pointer_grabbed.load(Ordering::Relaxed)
+            && matches!(
+                event,
+                HostInputEvent::CursorMoved { .. }
+                    | HostInputEvent::Wheel(_)
+                    | HostInputEvent::Button {
+                        binding: PhysicalBinding::Mouse(_),
+                        ..
+                    }
+            )
+        {
+            action.consumed_by_ui = false;
             return action;
         }
         let has_focus = nodes
@@ -459,5 +473,111 @@ mod tests {
             &modal_nodes,
         );
         assert!(modal_miss_click.consumed_by_ui);
+    }
+
+    #[test]
+    fn pointer_grab_suppresses_ui_consumption_and_other_buttons_do_not_collide() {
+        let bridge = UiHostBridge::new(1.0);
+        let nodes = [node(
+            1,
+            UiRect::new(100.0, 80.0, 120.0, 44.0),
+            0,
+            false,
+            UiStateMask::RESTING,
+        )];
+
+        let _ = bridge.translate_for_nodes(&HostInputEvent::PointerGrabbed(true), &nodes);
+        let grabbed_move = bridge.translate_for_nodes(
+            &HostInputEvent::CursorMoved { x: 140.0, y: 100.0 },
+            &nodes,
+        );
+        assert!(!grabbed_move.consumed_by_ui);
+
+        let grabbed_click = bridge.translate_for_nodes(
+            &HostInputEvent::Button {
+                binding: PhysicalBinding::Mouse(MouseButton::Left),
+                pressed: true,
+                action: None,
+            },
+            &nodes,
+        );
+        assert!(!grabbed_click.consumed_by_ui);
+
+        let grabbed_wheel = bridge.translate_for_nodes(
+            &HostInputEvent::Wheel(MouseScrollDelta::LineDelta(0.0, 1.0)),
+            &nodes,
+        );
+        assert!(!grabbed_wheel.consumed_by_ui);
+
+        let modal_nodes = [
+            nodes[0],
+            node(
+                2,
+                UiRect::new(300.0, 200.0, 320.0, 240.0),
+                20,
+                true,
+                UiStateMask::RESTING,
+            ),
+        ];
+        let modal_grabbed_click = bridge.translate_for_nodes(
+            &HostInputEvent::Button {
+                binding: PhysicalBinding::Mouse(MouseButton::Left),
+                pressed: true,
+                action: None,
+            },
+            &modal_nodes,
+        );
+        assert!(modal_grabbed_click.consumed_by_ui);
+
+        let _ = bridge.translate_for_nodes(&HostInputEvent::PointerGrabbed(false), &nodes);
+        let ungrabbed_click = bridge.translate_for_nodes(
+            &HostInputEvent::Button {
+                binding: PhysicalBinding::Mouse(MouseButton::Left),
+                pressed: true,
+                action: None,
+            },
+            &nodes,
+        );
+        assert!(ungrabbed_click.consumed_by_ui);
+
+        let left = bridge.translate(&HostInputEvent::Button {
+            binding: PhysicalBinding::Mouse(MouseButton::Left),
+            pressed: true,
+            action: None,
+        });
+        let other0 = bridge.translate(&HostInputEvent::Button {
+            binding: PhysicalBinding::Mouse(MouseButton::Other(0)),
+            pressed: true,
+            action: None,
+        });
+        let other_max = bridge.translate(&HostInputEvent::Button {
+            binding: PhysicalBinding::Mouse(MouseButton::Other(u16::MAX)),
+            pressed: true,
+            action: None,
+        });
+        assert_eq!(
+            left.events,
+            vec![UiEvent::PointerDown {
+                x: 140.0,
+                y: 100.0,
+                button: 0,
+            }]
+        );
+        assert_eq!(
+            other0.events,
+            vec![UiEvent::PointerDown {
+                x: 140.0,
+                y: 100.0,
+                button: 5,
+            }]
+        );
+        assert_eq!(
+            other_max.events,
+            vec![UiEvent::PointerDown {
+                x: 140.0,
+                y: 100.0,
+                button: u8::MAX,
+            }]
+        );
     }
 }
