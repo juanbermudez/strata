@@ -449,29 +449,45 @@ fn oldest_repairable_tick(
     None
 }
 
+struct PendingOracleSnapshot {
+    net_tick: u32,
+    bodies: Vec<(u16, BodyStateSample)>,
+    by_id: BTreeMap<u16, BodyStateSample>,
+}
+
+struct DirectRepairOutcome {
+    repairs_served: u64,
+    send_errors: u64,
+    tx_bytes: u64,
+    tx_dgrams: u64,
+}
+
 fn flush_direct_repairs(
     transport: &mut UdpV2Transport,
     peer_pending_repairs: &mut Vec<(u32, Vec<u8>)>,
     in_measure: bool,
-    repairs_served: &mut u64,
-    send_errors: &mut u64,
-    tx_bytes_total: &mut u64,
-    tx_dgrams_total: &mut u64,
     peer_tx_bytes_post: &mut BTreeMap<u32, u64>,
-) {
+) -> DirectRepairOutcome {
+    let mut out = DirectRepairOutcome {
+        repairs_served: 0,
+        send_errors: 0,
+        tx_bytes: 0,
+        tx_dgrams: 0,
+    };
     for (conn_id, enc) in peer_pending_repairs.drain(..) {
-        let out = transport.send_to_peer(conn_id, V2PacketKind::RepairData, &enc);
-        if out.err.is_some() {
-            *send_errors += 1;
+        let sent = transport.send_to_peer(conn_id, V2PacketKind::RepairData, &enc);
+        if sent.err.is_some() {
+            out.send_errors += 1;
         } else {
-            *repairs_served += 1;
+            out.repairs_served += 1;
             if in_measure {
-                *tx_bytes_total += out.bytes_sent as u64;
-                *tx_dgrams_total += 1;
-                *peer_tx_bytes_post.entry(conn_id).or_insert(0) += out.bytes_sent as u64;
+                out.tx_bytes += sent.bytes_sent as u64;
+                out.tx_dgrams += 1;
+                *peer_tx_bytes_post.entry(conn_id).or_insert(0) += sent.bytes_sent as u64;
             }
         }
     }
+    out
 }
 
 struct DirectIngestCtx<'a> {
@@ -641,16 +657,16 @@ fn ingest_direct_packets(ctx: &mut DirectIngestCtx<'_>, in_measure: bool) {
     }
 
     if !ctx.no_repair && !ctx.peer_pending_repairs.is_empty() {
-        flush_direct_repairs(
+        let res = flush_direct_repairs(
             ctx.transport,
             ctx.peer_pending_repairs,
             in_measure,
-            ctx.repairs_served,
-            ctx.send_errors,
-            ctx.tx_bytes_total,
-            ctx.tx_dgrams_total,
             ctx.peer_tx_bytes_post,
         );
+        *ctx.repairs_served += res.repairs_served;
+        *ctx.send_errors += res.send_errors;
+        *ctx.tx_bytes_total += res.tx_bytes;
+        *ctx.tx_dgrams_total += res.tx_dgrams;
     }
 }
 
@@ -880,6 +896,7 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
     let total_dur = Duration::from_secs(cfg.duration_s);
 
     let mut next_tick_at = run_start;
+    let mut last_idle_rx = run_start;
     let mut sim_tick: u64 = 0;
     let mut net_tick: u32 = 0;
 
@@ -909,54 +926,68 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
     let mut kf_chunk_cursor = 0usize;
     let mut oracle_cursor = 0usize;
     let mut latest_kf_meta: Option<(u32, [u8; 32])> = None;
+    let mut pending_oracle_snap: Option<PendingOracleSnapshot> = None;
 
     while run_start.elapsed() < total_dur {
         let now = Instant::now();
         if now < next_tick_at {
-            let idle_measure = now.saturating_duration_since(run_start) >= warmup_dur;
-            let t_idle_rx = Instant::now();
-            let mut ctx = DirectIngestCtx {
-                transport: &mut transport,
-                peek_buf: &mut peek_buf,
-                received: &mut received,
-                psk,
-                salt: &salt,
-                edge_key: &edge_key,
-                world: &world,
-                walker_ids: &walker_ids,
-                pool: &pool,
-                admitted_peers: &mut admitted_peers,
-                peer_latest_input: &mut peer_latest_input,
-                peer_last_send_us: &mut peer_last_send_us,
-                peer_s2c_keys: &mut peer_s2c_keys,
-                peer_bundle_history: &mut peer_bundle_history,
-                peer_last_repair_sent: &mut peer_last_repair_sent,
-                peer_pending_repairs: &mut peer_pending_repairs,
-                peer_tx_bytes_post: &mut peer_tx_bytes_post,
-                tamper_rejected: &mut tamper_rejected,
-                recv_errors: &mut recv_errors,
-                rx_dgrams_total: &mut rx_dgrams_total,
-                rx_bytes_total: &mut rx_bytes_total,
-                forged_inputs_accepted: &mut forged_inputs_accepted,
-                forged_batches_rejected: &mut forged_batches_rejected,
-                repairs_served: &mut repairs_served,
-                send_errors: &mut send_errors,
-                tx_bytes_total: &mut tx_bytes_total,
-                tx_dgrams_total: &mut tx_dgrams_total,
-                no_repair: cfg.no_repair,
-                net_tick,
+            let min_idle_gap = if cfg.walkers <= 128 {
+                Duration::from_micros(450)
+            } else {
+                Duration::from_micros(800)
             };
-            ingest_direct_packets(&mut ctx, idle_measure);
-            if idle_measure {
-                recv_busy_s += t_idle_rx.elapsed().as_secs_f64();
+            if now.saturating_duration_since(last_idle_rx) >= min_idle_gap {
+                last_idle_rx = now;
+                let idle_measure = now.saturating_duration_since(run_start) >= warmup_dur;
+                let t_idle_rx = Instant::now();
+                let mut ctx = DirectIngestCtx {
+                    transport: &mut transport,
+                    peek_buf: &mut peek_buf,
+                    received: &mut received,
+                    psk,
+                    salt: &salt,
+                    edge_key: &edge_key,
+                    world: &world,
+                    walker_ids: &walker_ids,
+                    pool: &pool,
+                    admitted_peers: &mut admitted_peers,
+                    peer_latest_input: &mut peer_latest_input,
+                    peer_last_send_us: &mut peer_last_send_us,
+                    peer_s2c_keys: &mut peer_s2c_keys,
+                    peer_bundle_history: &mut peer_bundle_history,
+                    peer_last_repair_sent: &mut peer_last_repair_sent,
+                    peer_pending_repairs: &mut peer_pending_repairs,
+                    peer_tx_bytes_post: &mut peer_tx_bytes_post,
+                    tamper_rejected: &mut tamper_rejected,
+                    recv_errors: &mut recv_errors,
+                    rx_dgrams_total: &mut rx_dgrams_total,
+                    rx_bytes_total: &mut rx_bytes_total,
+                    forged_inputs_accepted: &mut forged_inputs_accepted,
+                    forged_batches_rejected: &mut forged_batches_rejected,
+                    repairs_served: &mut repairs_served,
+                    send_errors: &mut send_errors,
+                    tx_bytes_total: &mut tx_bytes_total,
+                    tx_dgrams_total: &mut tx_dgrams_total,
+                    no_repair: cfg.no_repair,
+                    net_tick,
+                };
+                ingest_direct_packets(&mut ctx, idle_measure);
+                if idle_measure {
+                    recv_busy_s += t_idle_rx.elapsed().as_secs_f64();
+                }
             }
             let after_rx = Instant::now();
             if after_rx < next_tick_at {
                 let sleep_for = next_tick_at.saturating_duration_since(after_rx);
-                if sleep_for > Duration::from_micros(400) {
-                    std::thread::sleep(
-                        (sleep_for - Duration::from_micros(200)).min(Duration::from_micros(500)),
-                    );
+                let max_sleep = if cfg.walkers <= 128 {
+                    Duration::from_micros(450)
+                } else {
+                    Duration::from_micros(600)
+                };
+                if sleep_for > Duration::from_micros(120) {
+                    std::thread::sleep((sleep_for - Duration::from_micros(80)).min(max_sleep));
+                } else {
+                    std::thread::yield_now();
                 }
             }
             continue;
@@ -1101,16 +1132,16 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
                     let keep_since = net_tick.saturating_sub(128);
                     peer_last_repair_sent.retain(|&(_, rt), _| rt >= keep_since);
                 }
-                flush_direct_repairs(
+                let res = flush_direct_repairs(
                     &mut transport,
                     &mut peer_pending_repairs,
                     in_measure,
-                    &mut repairs_served,
-                    &mut send_errors,
-                    &mut tx_bytes_total,
-                    &mut tx_dgrams_total,
                     &mut peer_tx_bytes_post,
                 );
+                repairs_served += res.repairs_served;
+                send_errors += res.send_errors;
+                tx_bytes_total += res.tx_bytes;
+                tx_dgrams_total += res.tx_dgrams;
             }
 
             if (net_tick == 5 || net_tick % keyframe_period_ticks == 0) && !admitted_peers.is_empty() {
@@ -1138,37 +1169,52 @@ fn run_direct(cfg: &ServerArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String
 
             snd_ms = t_snd.elapsed().as_secs_f64() * 1000.0;
 
-            if net_tick % 15 == 0 && !admitted_peers.is_empty() {
-                let oracle_t0 = Instant::now();
-                let (kf_tick, expected_kf_digest) = latest_kf_meta.unwrap_or((0, [0u8; 32]));
-                let oracle_samples = select_cycling_oracle_samples(&bodies, &mut oracle_cursor);
-                let oracle = OraclePayload {
-                    oracle_net_tick: net_tick,
-                    kf_tick,
-                    expected_kf_digest,
-                    samples: oracle_samples,
-                };
-                for &conn_id in &admitted_peers {
-                    let echo_us = peer_last_send_us
-                        .remove(&conn_id)
-                        .map_or(0, |(ts, rx_at)| ts.saturating_add(rx_at.elapsed().as_micros() as u64));
-                    let walker_slot = ((conn_id.saturating_sub(CLIENT_CONN_ID_BASE)) as usize)
-                        % walker_ids.len();
-                    let obs_id = walker_ids[walker_slot].index() as u16;
-                    let obs_pos = body_by_id
-                        .get(&obs_id)
-                        .map_or([0.0, 1.0, 0.0], |s| [s.x, s.y, s.z]);
-                    let pong = encode_control_pong(echo_us, obs_pos, Some(&oracle));
-                    let outcome = transport.send_to_peer(conn_id, V2PacketKind::Control, &pong);
-                    if outcome.err.is_some() {
-                        send_errors += 1;
-                    }
-                }
-                oracle_ms = oracle_t0.elapsed().as_secs_f64() * 1000.0;
-            }
-
             if in_measure {
                 ticks_published_post += 1;
+            }
+            if net_tick % 15 == 7 && !admitted_peers.is_empty() {
+                pending_oracle_snap = Some(PendingOracleSnapshot {
+                    net_tick,
+                    bodies,
+                    by_id: body_by_id,
+                });
+            }
+        }
+
+        if (net_ratio == 1 || sim_tick % u64::from(net_ratio) == 1) && pending_oracle_snap.is_some()
+        {
+            if let Some(orc) = pending_oracle_snap.take() {
+                if !admitted_peers.is_empty() {
+                    let oracle_t0 = Instant::now();
+                    let (kf_tick, expected_kf_digest) = latest_kf_meta.unwrap_or((0, [0u8; 32]));
+                    let oracle_samples =
+                        select_cycling_oracle_samples(&orc.bodies, &mut oracle_cursor);
+                    let oracle = OraclePayload {
+                        oracle_net_tick: orc.net_tick,
+                        kf_tick,
+                        expected_kf_digest,
+                        samples: oracle_samples,
+                    };
+                    for &conn_id in &admitted_peers {
+                        let echo_us =
+                            peer_last_send_us.remove(&conn_id).map_or(0, |(ts, rx_at)| {
+                                ts.saturating_add(rx_at.elapsed().as_micros() as u64)
+                            });
+                        let walker_slot = ((conn_id.saturating_sub(CLIENT_CONN_ID_BASE)) as usize)
+                            % walker_ids.len();
+                        let obs_id = walker_ids[walker_slot].index() as u16;
+                        let obs_pos = orc
+                            .by_id
+                            .get(&obs_id)
+                            .map_or([0.0, 1.0, 0.0], |s| [s.x, s.y, s.z]);
+                        let pong = encode_control_pong(echo_us, obs_pos, Some(&oracle));
+                        let outcome = transport.send_to_peer(conn_id, V2PacketKind::Control, &pong);
+                        if outcome.err.is_some() {
+                            send_errors += 1;
+                        }
+                    }
+                    oracle_ms = oracle_t0.elapsed().as_secs_f64() * 1000.0;
+                }
             }
         }
 
