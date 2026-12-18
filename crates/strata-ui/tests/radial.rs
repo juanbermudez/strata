@@ -1,6 +1,6 @@
 use core::f32::consts::{PI, TAU};
 use glam::{Mat4, Vec3, Vec4};
-use strata_core::math::{abs_f32, cos_f32, sin_f32, sqrt_f32};
+use strata_core::math::{abs_f32, cos_f32, pow_f32, sin_f32, sqrt_f32};
 use strata_core::Pcg32;
 
 use strata_ui::behavior::{
@@ -11,13 +11,13 @@ use strata_ui::behavior::{
     VirtualListBehavior,
 };
 use strata_ui::components::{
-    ButtonProps, ComponentFrame, ComponentStyle, DeltaBarProps, DrawerEdge, DrawerProps,
-    FloatingPickerProps, HoldButtonProps, HoldIndicatorMode, ModalLayerProps, PopoverProps,
-    ScrollAreaProps, SlotTileProps, SubpartNodeProps, TelemetryGaugeProps, VirtualListRow,
-    push_button, push_delta_bar, push_drawer, push_floating_picker, push_hold_button,
-    push_modal_layer, push_panel, push_popover, push_scroll_area, push_segmented_switch,
-    push_slot_tile, push_subpart_node, push_tabs, push_telemetry_gauge, push_virtual_list,
-    resolve_slot_tile_group, resolve_subpart_group,
+    ButtonProps, ComponentFrame, ComponentPalette, ComponentStyle, DeltaBarProps, DrawerEdge,
+    DrawerProps, FloatingPickerProps, HoldButtonProps, HoldIndicatorMode, ModalLayerProps,
+    PopoverProps, ScrollAreaProps, SlotTileProps, SubpartNodeProps, TelemetryGaugeProps,
+    VirtualListRow, push_button, push_delta_bar, push_drawer, push_floating_picker,
+    push_hold_button, push_modal_layer, push_panel, push_popover, push_scroll_area,
+    push_segmented_switch, push_slot_tile, push_subpart_node, push_tabs, push_telemetry_gauge,
+    push_virtual_list, resolve_slot_tile_group, resolve_subpart_group,
 };
 use strata_ui::focus::FocusManager;
 use strata_ui::hit::MIN_HIT_SLOP_PX;
@@ -795,6 +795,33 @@ fn telemetry_gauge_and_delta_bar_tabular_nums_absent_label_and_zero_shift_warnin
         _ => false,
     }));
 
+    let absent_gauge_x = out_absent
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            UiDrawCmd::TextRun { origin, text, .. } if text == ABSENT_VALUE_LABEL => Some(origin[0]),
+            _ => None,
+        })
+        .expect("absent gauge readout");
+    let mut gauge_one = TelemetryGaugeBehavior::new(0.0, 100.0, 80.0);
+    gauge_one.value = Some(0.0);
+    let mut one_props = TelemetryGaugeProps::new("Core Temp");
+    one_props.value_text = Some("0");
+    let mut out_one = UiDrawList::default();
+    push_telemetry_gauge(rect, &gauge_one, &one_props, &style, &mut out_one);
+    let one_glyph_gauge_x = out_one
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            UiDrawCmd::TextRun { origin, text, .. } if text == "0" => Some(origin[0]),
+            _ => None,
+        })
+        .expect("single-glyph gauge readout");
+    assert!(
+        abs_f32(absent_gauge_x - one_glyph_gauge_x) < 1e-4,
+        "absent em-dash x ({absent_gauge_x}) should match 1-glyph x ({one_glyph_gauge_x})"
+    );
+
     let mut gauge_warn = TelemetryGaugeBehavior::new(0.0, 100.0, 80.0);
     gauge_warn.value = Some(92.5);
     let mut out_warn = UiDrawList::default();
@@ -849,6 +876,32 @@ fn telemetry_gauge_and_delta_bar_tabular_nums_absent_label_and_zero_shift_warnin
         } => text == ABSENT_VALUE_LABEL && *tabular_nums,
         _ => false,
     }));
+    let absent_delta_x = delta_absent_out
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            UiDrawCmd::TextRun { origin, text, .. } if text == ABSENT_VALUE_LABEL => Some(origin[0]),
+            _ => None,
+        })
+        .expect("absent delta readout");
+    let mut delta_one = DeltaBarBehavior::new(0.0, 100.0, true);
+    delta_one.staged = Some(0.0);
+    let mut delta_one_props = DeltaBarProps::new("Power Budget");
+    delta_one_props.value_text = Some("0");
+    let mut delta_one_out = UiDrawList::default();
+    push_delta_bar(rect, &delta_one, &delta_one_props, &style, &mut delta_one_out);
+    let one_glyph_delta_x = delta_one_out
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            UiDrawCmd::TextRun { origin, text, .. } if text == "0" => Some(origin[0]),
+            _ => None,
+        })
+        .expect("single-glyph delta readout");
+    assert!(
+        abs_f32(absent_delta_x - one_glyph_delta_x) < 1e-4,
+        "absent delta em-dash x ({absent_delta_x}) should match 1-glyph x ({one_glyph_delta_x})"
+    );
 
     delta.baseline = Some(50.0);
     delta.staged = Some(75.0);
@@ -919,6 +972,214 @@ fn radial_cluster_asymmetric_rebalance_and_top_bottom_spill() {
                 placements[i].id,
                 placements[j].id
             );
+        }
+    }
+}
+
+fn wcag_srgb_to_linear(c: f32) -> f32 {
+    let clamped = c.clamp(0.0, 1.0);
+    if clamped <= 0.04045 {
+        clamped / 12.92
+    } else {
+        pow_f32((clamped + 0.055) / 1.055, 2.4)
+    }
+}
+
+fn wcag_composite_over(fg: [f32; 4], bg: [f32; 4]) -> [f32; 4] {
+    let a = fg[3].clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    [
+        fg[0] * a + bg[0] * inv,
+        fg[1] * a + bg[1] * inv,
+        fg[2] * a + bg[2] * inv,
+        1.0,
+    ]
+}
+
+fn wcag_luminance(rgba: [f32; 4]) -> f32 {
+    0.2126 * wcag_srgb_to_linear(rgba[0])
+        + 0.7152 * wcag_srgb_to_linear(rgba[1])
+        + 0.0722 * wcag_srgb_to_linear(rgba[2])
+}
+
+fn wcag_contrast_ratio(fg: [f32; 4], bg: [f32; 4]) -> f32 {
+    let composed_fg = wcag_composite_over(fg, bg);
+    let l1 = wcag_luminance(composed_fg);
+    let l2 = wcag_luminance(bg);
+    let hi = l1.max(l2);
+    let lo = l1.min(l2);
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[test]
+fn component_palette_dark_and_light_meet_wcag_contrast_floors() {
+    let palettes = [
+        ("dark", ComponentPalette::dark()),
+        ("light", ComponentPalette::light()),
+    ];
+
+    for (name, p) in palettes {
+        let canvas = [p.canvas_bg[0], p.canvas_bg[1], p.canvas_bg[2], 1.0];
+        let panel = wcag_composite_over(p.panel_bg, canvas);
+        let elevated = wcag_composite_over(p.elevated_bg, canvas);
+        let modal = wcag_composite_over(p.modal_bg, canvas);
+        let inset = wcag_composite_over(p.inset_bg, canvas);
+        let accent = wcag_composite_over(p.accent_bg, canvas);
+        let telemetry = wcag_composite_over(p.telemetry_fill, canvas);
+        let ghost_on_panel = wcag_composite_over(p.ghost_fill, panel);
+
+        let ink_pairs: [(&str, [f32; 4], [f32; 4]); 16] = [
+            ("primary_ink/primary_fill", p.primary_ink, p.primary_fill),
+            ("secondary_ink/secondary_fill", p.secondary_ink, p.secondary_fill),
+            ("danger_ink/danger_fill", p.danger_ink, p.danger_fill),
+            ("telemetry_ink/telemetry_fill", p.telemetry_ink, telemetry),
+            ("ink_primary/ghost_fill", p.ink_primary, ghost_on_panel),
+            ("ink_primary/canvas", p.ink_primary, canvas),
+            ("ink_primary/panel", p.ink_primary, panel),
+            ("ink_primary/elevated", p.ink_primary, elevated),
+            ("ink_primary/modal", p.ink_primary, modal),
+            ("ink_primary/inset", p.ink_primary, inset),
+            ("ink_primary/accent", p.ink_primary, accent),
+            ("ink_muted/canvas", p.ink_muted, canvas),
+            ("ink_muted/panel", p.ink_muted, panel),
+            ("ink_muted/elevated", p.ink_muted, elevated),
+            ("ink_muted/modal", p.ink_muted, modal),
+            ("ink_muted/inset", p.ink_muted, inset),
+        ];
+
+        for (pair_name, fg, bg) in ink_pairs {
+            let ratio = wcag_contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "{name} palette {pair_name} contrast {ratio:.3} < 4.5"
+            );
+        }
+
+        let border_pairs: [(&str, [f32; 4], [f32; 4]); 8] = [
+            ("focus_ring/panel", p.focus_ring, panel),
+            ("focus_ring/elevated", p.focus_ring, elevated),
+            ("border_strong/panel", p.border_strong, panel),
+            ("border_strong/elevated", p.border_strong, elevated),
+            ("selected_accent/panel", p.selected_accent, panel),
+            ("success_accent/panel", p.success_accent, panel),
+            ("warning_accent/panel", p.warning_accent, panel),
+            ("error_accent/panel", p.error_accent, panel),
+        ];
+
+        for (pair_name, fg, bg) in border_pairs {
+            let ratio = wcag_contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 3.0,
+                "{name} palette {pair_name} contrast {ratio:.3} < 3.0"
+            );
+        }
+    }
+}
+
+#[test]
+fn radial_cluster_dense_behind_camera_zero_crossings_and_overlaps() {
+    let viewports = [
+        [1280.0_f32, 720.0],
+        [1440.0, 900.0],
+        [1920.0, 1080.0],
+        [800.0, 1280.0],
+    ];
+
+    for seed in 0_u64..250 {
+        let mut rng = Pcg32::from_seed(seed.wrapping_mul(0xD1B5_4A32_D192_ED03).wrapping_add(91));
+        let viewport = viewports[(seed as usize) % viewports.len()];
+        let aspect = viewport[0] / viewport[1];
+
+        let az = rng.range_f32(0.0, TAU);
+        let el = rng.range_f32(-0.85, 0.85);
+        let dist = rng.range_f32(0.05, 0.65);
+        let eye = Vec3::new(
+            dist * cos_f32(el) * cos_f32(az),
+            dist * sin_f32(el),
+            dist * cos_f32(el) * sin_f32(az),
+        );
+        let target = eye
+            + Vec3::new(
+                cos_f32(el) * cos_f32(az + PI),
+                sin_f32(-el),
+                cos_f32(el) * sin_f32(az + PI),
+            );
+        let fov_rad = rng.range_f32(35.0, 75.0) * (PI / 180.0);
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+        let proj = Mat4::perspective_rh(fov_rad, aspect, 0.1, 100.0);
+        let view_proj = proj * view;
+
+        let sil_w = (viewport[0] * rng.range_f32(0.24, 0.42)).min(viewport[0] - 360.0);
+        let sil_h = (viewport[1] * rng.range_f32(0.24, 0.46)).min(viewport[1] - 120.0);
+        let sil_x = 0.5 * (viewport[0] - sil_w) + rng.range_f32(-30.0, 30.0);
+        let sil_y = 0.5 * (viewport[1] - sil_h) + rng.range_f32(-30.0, 30.0);
+        let silhouette = UiRect::new(sil_x, sil_y, sil_w, sil_h);
+
+        let count = 6 + (rng.range_u32(7) as usize);
+        let mut sockets = Vec::with_capacity(count);
+        for idx in 0..count {
+            let world_pos = if idx % 3 == 0 {
+                eye + Vec3::new(
+                    rng.range_f32(-0.08, 0.08),
+                    rng.range_f32(-0.08, 0.08),
+                    rng.range_f32(-0.08, 0.08),
+                )
+            } else {
+                let behind_dir = (eye - target).normalize_or_zero();
+                eye + behind_dir * rng.range_f32(0.2, 3.5)
+                    + Vec3::new(
+                        rng.range_f32(-1.4, 1.4),
+                        rng.range_f32(-1.4, 1.4),
+                        rng.range_f32(-1.4, 1.4),
+                    )
+            };
+            sockets.push(SocketAnchor3D {
+                id: 500 + idx as u32,
+                world_pos,
+                callout_size: [rng.range_f32(96.0, 136.0), rng.range_f32(24.0, 34.0)],
+            });
+        }
+
+        let placements = RadialLeaderCluster::solve(view_proj, viewport, silhouette, &sockets);
+        assert_eq!(placements.len(), sockets.len(), "seed {seed}: count mismatch");
+
+        for p in &placements {
+            assert!(p.anchor_px[0].is_finite() && p.anchor_px[1].is_finite());
+            assert!(p.elbow_px[0].is_finite() && p.elbow_px[1].is_finite());
+            assert!(p.anchor_px[0] >= 0.0 && p.anchor_px[0] <= viewport[0]);
+            assert!(p.anchor_px[1] >= 0.0 && p.anchor_px[1] <= viewport[1]);
+            assert!(
+                p.box_rect.x >= 11.5
+                    && p.box_rect.y >= 11.5
+                    && p.box_rect.right() <= viewport[0] - 11.5
+                    && p.box_rect.bottom() <= viewport[1] - 11.5,
+                "seed {seed}: box out of safe bounds: {:?}",
+                p.box_rect
+            );
+            assert!(!aabb_overlaps_strict(p.box_rect, silhouette));
+        }
+
+        for i in 0..placements.len() {
+            for j in (i + 1)..placements.len() {
+                assert!(
+                    !aabb_overlaps_strict(placements[i].box_rect, placements[j].box_rect),
+                    "seed {seed}: behind-camera box overlap between {} and {}",
+                    placements[i].id,
+                    placements[j].id
+                );
+                assert!(
+                    !test_leaders_cross(&placements[i], &placements[j]),
+                    "seed {seed}: behind-camera crossing between {} ({:?}->{:?}->{:?}) and {} ({:?}->{:?}->{:?})",
+                    placements[i].id,
+                    placements[i].anchor_px,
+                    placements[i].elbow_px,
+                    callout_attach_point(&placements[i]),
+                    placements[j].id,
+                    placements[j].anchor_px,
+                    placements[j].elbow_px,
+                    callout_attach_point(&placements[j])
+                );
+            }
         }
     }
 }

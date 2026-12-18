@@ -111,7 +111,7 @@ pub fn push_telemetry_gauge(
         (Some(v), None) => format!("{v:.1}"),
         (None, _) => String::from(ABSENT_VALUE_LABEL),
     };
-    let est_w = (readout.len() as f32) * style.text_md_px * 0.62;
+    let est_w = (readout.chars().count() as f32) * style.text_md_px * 0.62;
     let readout_x = (layout.header_rect.right() - est_w).max(layout.header_rect.x);
     let readout_rgba = if over_limit {
         style.palette.error_accent
@@ -263,7 +263,7 @@ pub fn push_delta_bar(
         Some(d) => format!("{value_str} ({d})"),
         None => value_str,
     };
-    let est_w = (full_readout.len() as f32) * style.text_md_px * 0.60;
+    let est_w = (full_readout.chars().count() as f32) * style.text_md_px * 0.60;
     let readout_x = (layout.header_rect.right() - est_w).max(layout.header_rect.x);
     out.commands.push(UiDrawCmd::TextRun {
         origin: [readout_x, layout.header_rect.y],

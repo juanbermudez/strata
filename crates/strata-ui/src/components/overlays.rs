@@ -269,7 +269,7 @@ pub fn push_modal_layer(
 
     if let Some(hint) = props.dismiss_hint {
         if !hint.is_empty() && behavior.dialog.close_on_escape {
-            let est_w = (hint.len() as f32) * style.text_sm_px * 0.65;
+            let est_w = (hint.chars().count() as f32) * style.text_sm_px * 0.65;
             out.commands.push(UiDrawCmd::TextRun {
                 origin: [(draw_rect.right() - est_w - 14.0).max(draw_rect.x + 14.0), draw_rect.y + 13.0],
                 size_px: style.text_sm_px,

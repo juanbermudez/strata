@@ -141,7 +141,7 @@ impl RadialLeaderCluster {
 
         let mut items: Vec<ProjectedSocket> = Vec::with_capacity(sockets.len());
         for (orig_index, socket) in sockets.iter().enumerate() {
-            let anchor_px = project_socket(view_proj, [vw, vh], socket.world_pos);
+            let (anchor_px, behind_camera) = project_socket(view_proj, [vw, vh], socket.world_pos);
             let w = sanitize_positive(socket.callout_size[0], 96.0).min(safe.w);
             let h = sanitize_positive(socket.callout_size[1], 28.0).min(safe.h);
             items.push(ProjectedSocket {
@@ -149,6 +149,7 @@ impl RadialLeaderCluster {
                 id: socket.id,
                 anchor_px,
                 size: [w, h],
+                behind_camera,
             });
         }
 
@@ -396,6 +397,7 @@ struct ProjectedSocket {
     id: u32,
     anchor_px: [f32; 2],
     size: [f32; 2],
+    behind_camera: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -448,7 +450,7 @@ fn sanitize_silhouette(rect: UiRect, safe: UiRect) -> UiRect {
     }
 }
 
-fn project_socket(view_proj: Mat4, viewport: [f32; 2], world_pos: Vec3) -> [f32; 2] {
+fn project_socket(view_proj: Mat4, viewport: [f32; 2], world_pos: Vec3) -> ([f32; 2], bool) {
     let vw = viewport[0];
     let vh = viewport[1];
     let anchor_pad = 4.0_f32.min(0.25 * vw.min(vh));
@@ -471,10 +473,11 @@ fn project_socket(view_proj: Mat4, viewport: [f32; 2], world_pos: Vec3) -> [f32;
     );
     let clip = view_proj * Vec4::new(px_pos.x, px_pos.y, px_pos.z, 1.0);
     if !clip.x.is_finite() || !clip.y.is_finite() || !clip.z.is_finite() || !clip.w.is_finite() {
-        return [0.5 * vw, 0.5 * vh];
+        return ([0.5 * vw, 0.5 * vh], true);
     }
 
-    let (ndc_x, ndc_y) = if clip.w <= 1e-4 {
+    let behind_camera = clip.w <= 1e-4;
+    let (ndc_x, ndc_y) = if behind_camera {
         let ax = abs_f32(clip.x);
         let ay = abs_f32(clip.y);
         let peak = ax.max(ay);
@@ -492,7 +495,7 @@ fn project_socket(view_proj: Mat4, viewport: [f32; 2], world_pos: Vec3) -> [f32;
 
     let sx = ((ndc_x * 0.5 + 0.5) * vw).clamp(anchor_pad, (vw - anchor_pad).max(anchor_pad));
     let sy = ((0.5 - ndc_y * 0.5) * vh).clamp(anchor_pad, (vh - anchor_pad).max(anchor_pad));
-    [sx, sy]
+    ([sx, sy], behind_camera)
 }
 
 fn required_span_y(items: &[ProjectedSocket], gap: f32) -> f32 {
@@ -530,7 +533,7 @@ fn rebalance_side_rails(
             let best_idx = right
                 .iter()
                 .enumerate()
-                .filter(|(_, item)| item.anchor_px[0] <= sil.right() + 1.0)
+                .filter(|(_, item)| item.behind_camera || item.anchor_px[0] <= sil.right() + 1.0)
                 .min_by(|(_, a), (_, b)| {
                     cmp_f32(a.anchor_px[0], b.anchor_px[0])
                         .then_with(|| cmp_f32(a.anchor_px[1], b.anchor_px[1]))
@@ -551,7 +554,7 @@ fn rebalance_side_rails(
             let best_idx = left
                 .iter()
                 .enumerate()
-                .filter(|(_, item)| item.anchor_px[0] >= sil.x - 1.0)
+                .filter(|(_, item)| item.behind_camera || item.anchor_px[0] >= sil.x - 1.0)
                 .max_by(|(_, a), (_, b)| {
                     cmp_f32(a.anchor_px[0], b.anchor_px[0])
                         .then_with(|| cmp_f32(a.anchor_px[1], b.anchor_px[1]))
@@ -829,10 +832,16 @@ fn build_vertical_rail_placements(
             _ => spec.box_edge_x,
         };
         let cy = box_y + 0.5 * box_h;
+        let elbow_px = [spec.elbow_x, cy];
+        let anchor_px = if item.behind_camera {
+            elbow_px
+        } else {
+            item.anchor_px
+        };
         placements.push(RadialCalloutPlacement {
             id: item.id,
-            anchor_px: item.anchor_px,
-            elbow_px: [spec.elbow_x, cy],
+            anchor_px,
+            elbow_px,
             box_rect: UiRect::new(box_x, box_y, box_w, box_h),
         });
     }
@@ -879,10 +888,16 @@ fn build_horizontal_rail_placements(
             _ => spec.box_edge_y,
         };
         let cx = box_x + 0.5 * box_w;
+        let elbow_px = [cx, spec.elbow_y];
+        let anchor_px = if item.behind_camera {
+            elbow_px
+        } else {
+            item.anchor_px
+        };
         placements.push(RadialCalloutPlacement {
             id: item.id,
-            anchor_px: item.anchor_px,
-            elbow_px: [cx, spec.elbow_y],
+            anchor_px,
+            elbow_px,
             box_rect: UiRect::new(box_x, box_y, box_w, box_h),
         });
     }
@@ -984,10 +999,16 @@ fn uncross_fixed_slots(
                 let bw = item.size[0].min(slot_box.w);
                 let by = slot_box.y + 0.5 * (slot_box.h - bh);
                 let bx = slot_box.x + 0.5 * (slot_box.w - bw);
+                let elbow_px = slot_elbows[slot_idx];
+                let anchor_px = if item.behind_camera {
+                    elbow_px
+                } else {
+                    item.anchor_px
+                };
                 RadialCalloutPlacement {
                     id: item.id,
-                    anchor_px: item.anchor_px,
-                    elbow_px: slot_elbows[slot_idx],
+                    anchor_px,
+                    elbow_px,
                     box_rect: UiRect::new(bx, by, bw, bh),
                 }
             })
@@ -1048,34 +1069,40 @@ fn solve_vertical_rail(
         RailSide::Left => {
             let min_ax = items
                 .iter()
+                .filter(|i| !i.behind_camera)
                 .fold(f32::MAX, |acc, i| acc.min(i.anchor_px[0]));
             let mut right_edge = (sil.x - gutter).clamp(safe.x, safe.right());
-            let pushed = min_ax - gutter;
-            if pushed < right_edge && pushed - max_bw >= safe.x {
-                right_edge = pushed;
+            if min_ax < f32::MAX {
+                let pushed = min_ax - gutter;
+                if pushed < right_edge && pushed - max_bw >= safe.x {
+                    right_edge = pushed;
+                }
             }
-            let raw_elbow = right_edge + elbow_offset.max(2.0);
-            let clamped_elbow = if min_ax > right_edge + 2.0 {
+            let raw_elbow = (right_edge + elbow_offset.max(2.0)).min(safe.right());
+            let clamped_elbow = if min_ax < f32::MAX && min_ax > right_edge + 2.0 {
                 raw_elbow.min(0.5 * (right_edge + min_ax))
             } else {
-                raw_elbow.min(sil.x.max(right_edge + 1.0))
+                raw_elbow.min(sil.x.max(right_edge + 1.0).min(safe.right()))
             };
             (right_edge, clamped_elbow)
         }
         RailSide::Right => {
             let max_ax = items
                 .iter()
+                .filter(|i| !i.behind_camera)
                 .fold(f32::MIN, |acc, i| acc.max(i.anchor_px[0]));
             let mut left_edge = (sil.right() + gutter).clamp(safe.x, safe.right());
-            let pushed = max_ax + gutter;
-            if pushed > left_edge && pushed + max_bw <= safe.right() {
-                left_edge = pushed;
+            if max_ax > f32::MIN {
+                let pushed = max_ax + gutter;
+                if pushed > left_edge && pushed + max_bw <= safe.right() {
+                    left_edge = pushed;
+                }
             }
-            let raw_elbow = left_edge - elbow_offset.max(2.0);
-            let clamped_elbow = if max_ax < left_edge - 2.0 {
+            let raw_elbow = (left_edge - elbow_offset.max(2.0)).max(safe.x);
+            let clamped_elbow = if max_ax > f32::MIN && max_ax < left_edge - 2.0 {
                 raw_elbow.max(0.5 * (max_ax + left_edge))
             } else {
-                raw_elbow.max(sil.right().min(left_edge - 1.0))
+                raw_elbow.max(sil.right().min(left_edge - 1.0).max(safe.x))
             };
             (left_edge, clamped_elbow)
         }
@@ -1144,34 +1171,40 @@ fn solve_horizontal_rail(
         RailSide::Top => {
             let min_ay = items
                 .iter()
+                .filter(|i| !i.behind_camera)
                 .fold(f32::MAX, |acc, i| acc.min(i.anchor_px[1]));
             let mut bot_edge = (sil.y - gutter).clamp(safe.y, safe.bottom());
-            let pushed = min_ay - gutter;
-            if pushed < bot_edge && pushed - max_bh >= safe.y {
-                bot_edge = pushed;
+            if min_ay < f32::MAX {
+                let pushed = min_ay - gutter;
+                if pushed < bot_edge && pushed - max_bh >= safe.y {
+                    bot_edge = pushed;
+                }
             }
-            let raw_elbow = bot_edge + elbow_offset.max(2.0);
-            let clamped_elbow = if min_ay > bot_edge + 2.0 {
+            let raw_elbow = (bot_edge + elbow_offset.max(2.0)).min(safe.bottom());
+            let clamped_elbow = if min_ay < f32::MAX && min_ay > bot_edge + 2.0 {
                 raw_elbow.min(0.5 * (bot_edge + min_ay))
             } else {
-                raw_elbow.min(sil.y.max(bot_edge + 1.0))
+                raw_elbow.min(sil.y.max(bot_edge + 1.0).min(safe.bottom()))
             };
             (bot_edge, clamped_elbow)
         }
         RailSide::Bottom => {
             let max_ay = items
                 .iter()
+                .filter(|i| !i.behind_camera)
                 .fold(f32::MIN, |acc, i| acc.max(i.anchor_px[1]));
             let mut top_edge = (sil.bottom() + gutter).clamp(safe.y, safe.bottom());
-            let pushed = max_ay + gutter;
-            if pushed > top_edge && pushed + max_bh <= safe.bottom() {
-                top_edge = pushed;
+            if max_ay > f32::MIN {
+                let pushed = max_ay + gutter;
+                if pushed > top_edge && pushed + max_bh <= safe.bottom() {
+                    top_edge = pushed;
+                }
             }
-            let raw_elbow = top_edge - elbow_offset.max(2.0);
-            let clamped_elbow = if max_ay < top_edge - 2.0 {
+            let raw_elbow = (top_edge - elbow_offset.max(2.0)).max(safe.y);
+            let clamped_elbow = if max_ay > f32::MIN && max_ay < top_edge - 2.0 {
                 raw_elbow.max(0.5 * (max_ay + top_edge))
             } else {
-                raw_elbow.max(sil.bottom().min(top_edge - 1.0))
+                raw_elbow.max(sil.bottom().min(top_edge - 1.0).max(safe.y))
             };
             (top_edge, clamped_elbow)
         }

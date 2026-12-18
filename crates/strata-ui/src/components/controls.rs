@@ -347,7 +347,8 @@ pub fn push_slot_tile(
 
     if let Some(badge) = props.badge {
         if !badge.is_empty() {
-            let badge_w = (badge.len() as f32 * style.text_sm_px * 0.62 + 10.0).min(draw_rect.w * 0.45);
+            let badge_w =
+                (badge.chars().count() as f32 * style.text_sm_px * 0.62 + 10.0).min(draw_rect.w * 0.45);
             let badge_h = style.text_sm_px + 6.0;
             let badge_rect = UiRect::new(
                 (draw_rect.right() - badge_w - 6.0).max(draw_rect.x + 4.0),

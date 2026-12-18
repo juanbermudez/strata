@@ -449,7 +449,7 @@ where
 
         if let Some(detail) = row.detail {
             if !detail.is_empty() {
-                let est_w = (detail.len() as f32) * style.text_sm_px * 0.62;
+                let est_w = (detail.chars().count() as f32) * style.text_sm_px * 0.62;
                 let detail_x = (row_rect.right() - est_w - 10.0).max(row_rect.x + 10.0);
                 out.commands.push(UiDrawCmd::TextRun {
                     origin: [detail_x, row_rect.y + 0.5 * (row_rect.h - style.text_sm_px).max(0.0)],

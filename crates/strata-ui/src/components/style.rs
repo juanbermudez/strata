@@ -49,7 +49,7 @@ impl ComponentPalette {
             scrim_bg: [0.02, 0.03, 0.05, 0.68],
             inset_bg: [0.07, 0.09, 0.12, 0.96],
             accent_bg: [0.14, 0.34, 0.48, 0.96],
-            primary_fill: [0.18, 0.48, 0.68, 1.0],
+            primary_fill: [0.16, 0.44, 0.64, 1.0],
             primary_ink: [0.97, 0.98, 0.99, 1.0],
             secondary_fill: [0.16, 0.20, 0.25, 1.0],
             secondary_ink: [0.92, 0.95, 0.98, 1.0],
