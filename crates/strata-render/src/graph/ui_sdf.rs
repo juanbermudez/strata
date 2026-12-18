@@ -3,6 +3,8 @@
 use super::*;
 use core::ops::Range;
 use std::f32::consts::TAU;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 pub(super) const KIND_QUAD: u32 = 0;
 pub(super) const KIND_LINE: u32 = 1;
@@ -12,6 +14,13 @@ pub(super) const KIND_BAR: u32 = 4;
 pub(super) const KIND_GLYPH: u32 = 5;
 const MAX_DISPLAY_SLOTS: usize = 8;
 const HDR_MAX: f32 = 65504.;
+const MSDF_ATLAS_COLS: usize = 16;
+const MSDF_ATLAS_ROWS: usize = 6;
+const MSDF_GLYPH_W: usize = 16;
+const MSDF_GLYPH_H: usize = 16;
+const MSDF_ATLAS_W: usize = MSDF_ATLAS_COLS * MSDF_GLYPH_W;
+const MSDF_ATLAS_H: usize = MSDF_ATLAS_ROWS * MSDF_GLYPH_H;
+const MSDF_PX_RANGE: f32 = 4.0;
 /// Panels fall back to rasterizing their whole effective clip: a one-pixel fringe in canvas
 /// units cannot be bounded for arbitrary perspective.
 const PANEL_PAD: f32 = f32::MAX / 4.;
@@ -297,7 +306,13 @@ pub(super) fn check_cmd(cmd: &UiSdfCmd, hdr: bool) -> Result<(), String> {
             paint,
         } => {
             check_rect(*rect, 0.0)?;
-            if !finite(uv_rect) || !px_range.is_finite() || *px_range <= 0.0 {
+            if !finite(uv_rect)
+                || uv_rect.iter().any(|&v| !(0.0..=1.0).contains(&v))
+                || uv_rect[0] > uv_rect[2]
+                || uv_rect[1] > uv_rect[3]
+                || !px_range.is_finite()
+                || *px_range <= 0.0
+            {
                 return Err("invalid UI glyph payload".into());
             }
             check_paint(paint, hdr)
@@ -432,7 +447,7 @@ pub(super) struct CanvasInfo {
 
 /// Canonicalize one public command into zero, one or two records (bar track then fill).
 pub(super) fn pack_cmd(cmd: &UiSdfCmd, canvas: CanvasInfo, out: &mut Vec<UiSdfInstance>) {
-    let mut emit = |kind: u32, cap: u32, geom: [f32; 4], param: [f32; 4], paint: &UiPaint| {
+    let mut emit = |kind: u32, cap: u32, tag3: u32, geom: [f32; 4], param: [f32; 4], paint: &UiPaint| {
         let Some(clip) = effective_clip(paint.clip, canvas.size) else {
             return;
         };
@@ -441,7 +456,7 @@ pub(super) fn pack_cmd(cmd: &UiSdfCmd, canvas: CanvasInfo, out: &mut Vec<UiSdfIn
             param,
             color: paint.rgba,
             clip,
-            tags: [kind, cap, canvas.index, 0],
+            tags: [kind, cap, canvas.index, tag3],
         };
         if raster_rect(&inst, canvas.pad).is_some() {
             out.push(inst);
@@ -457,7 +472,7 @@ pub(super) fn pack_cmd(cmd: &UiSdfCmd, canvas: CanvasInfo, out: &mut Vec<UiSdfIn
         } => {
             if rect[2] > 0. && rect[3] > 0. {
                 let r = rect_radius(*rect, *radius);
-                emit(KIND_QUAD, 0, *rect, [r, 1., 0., 0.], paint);
+                emit(KIND_QUAD, 0, 0, *rect, [r, 1., 0., 0.], paint);
             }
         }
         UiSdfCmd::Line {
@@ -469,7 +484,7 @@ pub(super) fn pack_cmd(cmd: &UiSdfCmd, canvas: CanvasInfo, out: &mut Vec<UiSdfIn
         } => {
             if *width > 0. && start != end {
                 let geom = [start[0], start[1], end[0], end[1]];
-                emit(KIND_LINE, cap_tag(cap), geom, [*width, 0., 0., 0.], paint);
+                emit(KIND_LINE, cap_tag(cap), 0, geom, [*width, 0., 0., 0.], paint);
             }
         }
         UiSdfCmd::Ring {
@@ -480,7 +495,7 @@ pub(super) fn pack_cmd(cmd: &UiSdfCmd, canvas: CanvasInfo, out: &mut Vec<UiSdfIn
         } => {
             if *radius > 0. && *width > 0. {
                 let geom = [center[0], center[1], *radius, 0.];
-                emit(KIND_RING, 0, geom, [*width, 0., 0., 0.], paint);
+                emit(KIND_RING, 0, 0, geom, [*width, 0., 0., 0.], paint);
             }
         }
         UiSdfCmd::Arc {
@@ -497,7 +512,7 @@ pub(super) fn pack_cmd(cmd: &UiSdfCmd, canvas: CanvasInfo, out: &mut Vec<UiSdfIn
             }
             let geom = [center[0], center[1], *radius, 0.];
             if sweep_rad.abs() >= TAU {
-                emit(KIND_RING, 0, geom, [*width, 0., 0., 0.], paint);
+                emit(KIND_RING, 0, 0, geom, [*width, 0., 0., 0.], paint);
                 return;
             }
             let (mut start, sweep) = if *sweep_rad < 0. {
@@ -512,6 +527,7 @@ pub(super) fn pack_cmd(cmd: &UiSdfCmd, canvas: CanvasInfo, out: &mut Vec<UiSdfIn
             emit(
                 KIND_ARC,
                 cap_tag(cap),
+                0,
                 geom,
                 [*width, start, sweep, 0.],
                 paint,
@@ -528,12 +544,12 @@ pub(super) fn pack_cmd(cmd: &UiSdfCmd, canvas: CanvasInfo, out: &mut Vec<UiSdfIn
                 return;
             }
             let r = rect_radius(*rect, *radius);
-            emit(KIND_QUAD, 0, *rect, [r, 1., 0., 0.], track);
+            emit(KIND_QUAD, 0, 0, *rect, [r, 1., 0., 0.], track);
             let progress = progress.clamp(0., 1.);
             if progress >= 1. {
-                emit(KIND_QUAD, 0, *rect, [r, 1., 0., 0.], fill);
+                emit(KIND_QUAD, 0, 0, *rect, [r, 1., 0., 0.], fill);
             } else if progress > 0. {
-                emit(KIND_BAR, 0, *rect, [r, progress, 0., 0.], fill);
+                emit(KIND_BAR, 0, 0, *rect, [r, progress, 0., 0.], fill);
             }
         }
         UiSdfCmd::Glyph {
@@ -548,12 +564,254 @@ pub(super) fn pack_cmd(cmd: &UiSdfCmd, canvas: CanvasInfo, out: &mut Vec<UiSdfIn
             emit(
                 KIND_GLYPH,
                 0,
+                px_range.to_bits(),
                 *rect,
-                [uv_rect[0], uv_rect[1], uv_rect[2], *px_range],
+                *uv_rect,
                 paint,
             );
         }
     }
+}
+
+const ASCII_FONT_5X7: [[u8; 7]; 96] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+    [0x0A, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00],
+    [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+    [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
+    [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+    [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+    [0x06, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+    [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+    [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+    [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
+    [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+    [0x00, 0x00, 0x00, 0x00, 0x06, 0x04, 0x08],
+    [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06],
+    [0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x00],
+    [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+    [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+    [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+    [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+    [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+    [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+    [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+    [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+    [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+    [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+    [0x00, 0x06, 0x06, 0x00, 0x06, 0x06, 0x00],
+    [0x00, 0x06, 0x06, 0x00, 0x06, 0x04, 0x08],
+    [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+    [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+    [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+    [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+    [0x0E, 0x11, 0x01, 0x0D, 0x15, 0x15, 0x0E],
+    [0x0E, 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11],
+    [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+    [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+    [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+    [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+    [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+    [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+    [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+    [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+    [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+    [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+    [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+    [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+    [0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11],
+    [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+    [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+    [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+    [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+    [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+    [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+    [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+    [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+    [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A],
+    [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+    [0x11, 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04],
+    [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+    [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+    [0x00, 0x10, 0x08, 0x04, 0x02, 0x01, 0x00],
+    [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+    [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+    [0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00],
+    [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+    [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x1E],
+    [0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E],
+    [0x01, 0x01, 0x0D, 0x13, 0x11, 0x11, 0x0F],
+    [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+    [0x06, 0x09, 0x08, 0x1C, 0x08, 0x08, 0x08],
+    [0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+    [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11],
+    [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
+    [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C],
+    [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+    [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+    [0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11],
+    [0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11],
+    [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+    [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10],
+    [0x00, 0x00, 0x0D, 0x13, 0x0F, 0x01, 0x01],
+    [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+    [0x00, 0x00, 0x0E, 0x10, 0x0E, 0x01, 0x1E],
+    [0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06],
+    [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D],
+    [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04],
+    [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A],
+    [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+    [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+    [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
+    [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02],
+    [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+    [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
+    [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
+    [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
+];
+
+fn glyph_cell_index(ch: char) -> usize {
+    let code = ch as u32;
+    if (32..=126).contains(&code) {
+        (code - 32) as usize
+    } else {
+        95
+    }
+}
+
+fn msdf_glyph_uv(ch: char) -> [f32; 4] {
+    let idx = glyph_cell_index(ch);
+    let col = idx % MSDF_ATLAS_COLS;
+    let row = idx / MSDF_ATLAS_COLS;
+    let aw = MSDF_ATLAS_W as f32;
+    let ah = MSDF_ATLAS_H as f32;
+    let x0 = (col * MSDF_GLYPH_W) as f32 + 0.5;
+    let y0 = (row * MSDF_GLYPH_H) as f32 + 0.5;
+    let x1 = ((col + 1) * MSDF_GLYPH_W) as f32 - 0.5;
+    let y1 = ((row + 1) * MSDF_GLYPH_H) as f32 - 0.5;
+    [x0 / aw, y0 / ah, x1 / aw, y1 / ah]
+}
+
+fn glyph_bit(rows: &[u8; 7], gx: isize, gy: isize) -> bool {
+    if !(0..5).contains(&gx) || !(0..7).contains(&gy) {
+        return false;
+    }
+    ((rows[gy as usize] >> (4 - gx)) & 1) != 0
+}
+
+fn point_seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len2 = abx * abx + aby * aby;
+    let t = if len2 > 1e-12 {
+        (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = px - (ax + abx * t);
+    let dy = py - (ay + aby * t);
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn encode_sd_u8(sd: f32) -> u8 {
+    let norm = (0.5 + sd / MSDF_PX_RANGE).clamp(0.0, 1.0);
+    (norm * 255.0 + 0.5) as u8
+}
+
+fn build_msdf_atlas_words() -> Vec<u32> {
+    let mut words = vec![0u32; MSDF_ATLAS_W * MSDF_ATLAS_H];
+    let cell_w = 1.6f32;
+    let cell_h = 1.6f32;
+    let ox = 4.0f32;
+    let oy = 2.4f32;
+    let mut horiz = Vec::with_capacity(48);
+    let mut vert = Vec::with_capacity(48);
+    for (idx, rows) in ASCII_FONT_5X7.iter().enumerate() {
+        horiz.clear();
+        vert.clear();
+        for gy in 0..=7isize {
+            let mut gx = 0isize;
+            while gx < 5 {
+                let top = glyph_bit(rows, gx, gy - 1);
+                let bot = glyph_bit(rows, gx, gy);
+                if top != bot {
+                    let start = gx;
+                    while gx < 5
+                        && glyph_bit(rows, gx, gy - 1) == top
+                        && glyph_bit(rows, gx, gy) == bot
+                    {
+                        gx += 1;
+                    }
+                    let y = oy + gy as f32 * cell_h;
+                    horiz.push((ox + start as f32 * cell_w, y, ox + gx as f32 * cell_w, y));
+                } else {
+                    gx += 1;
+                }
+            }
+        }
+        for gx in 0..=5isize {
+            let mut gy = 0isize;
+            while gy < 7 {
+                let left = glyph_bit(rows, gx - 1, gy);
+                let right = glyph_bit(rows, gx, gy);
+                if left != right {
+                    let start = gy;
+                    while gy < 7
+                        && glyph_bit(rows, gx - 1, gy) == left
+                        && glyph_bit(rows, gx, gy) == right
+                    {
+                        gy += 1;
+                    }
+                    let x = ox + gx as f32 * cell_w;
+                    vert.push((x, oy + start as f32 * cell_h, x, oy + gy as f32 * cell_h));
+                } else {
+                    gy += 1;
+                }
+            }
+        }
+        let col = idx % MSDF_ATLAS_COLS;
+        let row = idx / MSDF_ATLAS_COLS;
+        let base_x = col * MSDF_GLYPH_W;
+        let base_y = row * MSDF_GLYPH_H;
+        for ty in 0..MSDF_GLYPH_H {
+            let py = ty as f32 + 0.5;
+            let gy_cell = ((py - oy) / cell_h).floor() as isize;
+            for tx in 0..MSDF_GLYPH_W {
+                let px = tx as f32 + 0.5;
+                let gx_cell = ((px - ox) / cell_w).floor() as isize;
+                let word = if horiz.is_empty() && vert.is_empty() {
+                    0u32
+                } else {
+                    let inside = glyph_bit(rows, gx_cell, gy_cell);
+                    let sign = if inside { 1.0f32 } else { -1.0f32 };
+                    let mut min_h = f32::INFINITY;
+                    for &(ax, ay, bx, by) in &horiz {
+                        min_h = min_h.min(point_seg_dist(px, py, ax, ay, bx, by));
+                    }
+                    let mut min_v = f32::INFINITY;
+                    for &(ax, ay, bx, by) in &vert {
+                        min_v = min_v.min(point_seg_dist(px, py, ax, ay, bx, by));
+                    }
+                    let min_all = min_h.min(min_v);
+                    let r_d = if min_h.is_finite() { min_h } else { min_all };
+                    let b_d = if min_v.is_finite() { min_v } else { min_all };
+                    let r = encode_sd_u8(sign * r_d);
+                    let g = encode_sd_u8(sign * min_all);
+                    let b = encode_sd_u8(sign * b_d);
+                    u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16) | (255u32 << 24)
+                };
+                words[(base_y + ty) * MSDF_ATLAS_W + (base_x + tx)] = word;
+            }
+        }
+    }
+    words
+}
+
+fn msdf_atlas_words() -> &'static [u32] {
+    static ATLAS: OnceLock<Vec<u32>> = OnceLock::new();
+    ATLAS.get_or_init(build_msdf_atlas_words)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -563,19 +821,517 @@ pub struct UiGpuTimingSample {
     pub instance_count: u32,
 }
 
+fn srgb_to_linear(channel: f32) -> f32 {
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn convert_clip(clip: Option<strata_ui::UiRect>) -> Result<Option<[f32; 4]>, String> {
+    let Some(r) = clip else {
+        return Ok(None);
+    };
+    let rect = [r.x, r.y, r.w, r.h];
+    if !finite(&rect) || !finite(&[r.x + r.w, r.y + r.h]) || r.w < 0.0 || r.h < 0.0 {
+        return Err("invalid strata-ui clip rectangle".into());
+    }
+    Ok(Some(rect))
+}
+
+fn convert_paint(rgba: [f32; 4], clip: Option<strata_ui::UiRect>) -> Result<UiPaint, String> {
+    if !finite(&rgba) || rgba.iter().any(|&c| !(0.0..=1.0).contains(&c)) {
+        return Err("strata-ui color components must be finite in [0, 1]".into());
+    }
+    let a = rgba[3];
+    let premul = [
+        srgb_to_linear(rgba[0]) * a,
+        srgb_to_linear(rgba[1]) * a,
+        srgb_to_linear(rgba[2]) * a,
+        a,
+    ];
+    Ok(UiPaint {
+        rgba: premul,
+        clip: convert_clip(clip)?,
+    })
+}
+
+fn glyph_advance(ch: char, size_px: f32, tabular_nums: bool) -> f32 {
+    if tabular_nums && (ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.' | ':' | '%' | ',')) {
+        return 0.62 * size_px;
+    }
+    match ch {
+        ' ' => 0.42 * size_px,
+        'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' => 0.40 * size_px,
+        'm' | 'w' | 'M' | 'W' => 0.72 * size_px,
+        _ => 0.60 * size_px,
+    }
+}
+
 pub fn compile_strata_ui_draw_list(
-    _src: &strata_ui::UiDrawList,
-    _dst: &mut UiDisplayList,
+    src: &strata_ui::UiDrawList,
+    dst: &mut UiDisplayList,
 ) -> Result<(), String> {
+    if !finite(&src.canvas_size) || src.canvas_size[0] < 0.0 || src.canvas_size[1] < 0.0 {
+        return Err("invalid strata-ui canvas size".into());
+    }
+    let mut cmds = Vec::with_capacity(src.commands.len());
+    for cmd in &src.commands {
+        match cmd {
+            strata_ui::UiDrawCmd::Quad {
+                rect,
+                radius_px,
+                fill_rgba,
+                border_rgba,
+                border_px,
+                clip,
+            } => {
+                let raw = [rect.x, rect.y, rect.w, rect.h];
+                check_rect(raw, *radius_px)?;
+                if !border_px.is_finite() || *border_px < 0.0 {
+                    return Err("invalid strata-ui quad border width".into());
+                }
+                let fill_paint = convert_paint(*fill_rgba, *clip)?;
+                let border_paint = convert_paint(*border_rgba, *clip)?;
+                let has_fill = fill_rgba[3] > 0.0;
+                let has_border = *border_px > 0.0 && border_rgba[3] > 0.0;
+                if raw[2] > 0.0 && raw[3] > 0.0 {
+                    if has_border && fill_rgba[3] >= 0.999 {
+                        let outer = UiSdfCmd::Quad {
+                            rect: raw,
+                            radius: *radius_px,
+                            paint: border_paint,
+                        };
+                        check_cmd(&outer, false)?;
+                        cmds.push(outer);
+                        let inset = border_px.min(0.5 * raw[2].min(raw[3]));
+                        let inner_w = (raw[2] - 2.0 * inset).max(0.0);
+                        let inner_h = (raw[3] - 2.0 * inset).max(0.0);
+                        if inner_w > 0.0 && inner_h > 0.0 {
+                            let inner = UiSdfCmd::Quad {
+                                rect: [raw[0] + inset, raw[1] + inset, inner_w, inner_h],
+                                radius: (*radius_px - inset).max(0.0),
+                                paint: fill_paint,
+                            };
+                            check_cmd(&inner, false)?;
+                            cmds.push(inner);
+                        }
+                    } else {
+                        if has_fill {
+                            let fill_cmd = UiSdfCmd::Quad {
+                                rect: raw,
+                                radius: *radius_px,
+                                paint: fill_paint,
+                            };
+                            check_cmd(&fill_cmd, false)?;
+                            cmds.push(fill_cmd);
+                        }
+                        if has_border {
+                            let b = border_px.min(0.5 * raw[2].min(raw[3]));
+                            let hb = 0.5 * b;
+                            let x0 = raw[0] + hb;
+                            let y0 = raw[1] + hb;
+                            let x1 = raw[0] + raw[2] - hb;
+                            let y1 = raw[1] + raw[3] - hb;
+                            let cap = if *radius_px > 0.0 {
+                                UiCap::Round
+                            } else {
+                                UiCap::Butt
+                            };
+                            let edges = [
+                                ([x0, y0], [x1, y0]),
+                                ([x1, y0], [x1, y1]),
+                                ([x1, y1], [x0, y1]),
+                                ([x0, y1], [x0, y0]),
+                            ];
+                            for (start, end) in edges {
+                                let edge = UiSdfCmd::Line {
+                                    start,
+                                    end,
+                                    width: b,
+                                    cap,
+                                    paint: border_paint,
+                                };
+                                check_cmd(&edge, false)?;
+                                cmds.push(edge);
+                            }
+                        }
+                    }
+                }
+            }
+            strata_ui::UiDrawCmd::Line {
+                start,
+                end,
+                width_px,
+                round_cap,
+                rgba,
+                clip,
+            } => {
+                let paint = convert_paint(*rgba, *clip)?;
+                let line = UiSdfCmd::Line {
+                    start: *start,
+                    end: *end,
+                    width: *width_px,
+                    cap: if *round_cap {
+                        UiCap::Round
+                    } else {
+                        UiCap::Butt
+                    },
+                    paint,
+                };
+                check_cmd(&line, false)?;
+                cmds.push(line);
+            }
+            strata_ui::UiDrawCmd::Ring {
+                center,
+                radius_px,
+                width_px,
+                rgba,
+                clip,
+            } => {
+                let paint = convert_paint(*rgba, *clip)?;
+                let ring = UiSdfCmd::Ring {
+                    center: *center,
+                    radius: *radius_px,
+                    width: *width_px,
+                    paint,
+                };
+                check_cmd(&ring, false)?;
+                cmds.push(ring);
+            }
+            strata_ui::UiDrawCmd::Arc {
+                center,
+                radius_px,
+                width_px,
+                start_rad,
+                sweep_rad,
+                round_cap,
+                rgba,
+                clip,
+            } => {
+                let paint = convert_paint(*rgba, *clip)?;
+                let arc = UiSdfCmd::Arc {
+                    center: *center,
+                    radius: *radius_px,
+                    width: *width_px,
+                    start_rad: *start_rad,
+                    sweep_rad: *sweep_rad,
+                    cap: if *round_cap {
+                        UiCap::Round
+                    } else {
+                        UiCap::Butt
+                    },
+                    paint,
+                };
+                check_cmd(&arc, false)?;
+                cmds.push(arc);
+            }
+            strata_ui::UiDrawCmd::Bar {
+                rect,
+                radius_px,
+                progress,
+                track_rgba,
+                fill_rgba,
+                clip,
+            } => {
+                let track = convert_paint(*track_rgba, *clip)?;
+                let fill = convert_paint(*fill_rgba, *clip)?;
+                let bar = UiSdfCmd::Bar {
+                    rect: [rect.x, rect.y, rect.w, rect.h],
+                    radius: *radius_px,
+                    progress: *progress,
+                    track,
+                    fill,
+                };
+                check_cmd(&bar, false)?;
+                cmds.push(bar);
+            }
+            strata_ui::UiDrawCmd::Glyph {
+                rect,
+                uv_rect,
+                px_range,
+                rgba,
+                clip,
+            } => {
+                let paint = convert_paint(*rgba, *clip)?;
+                let glyph = UiSdfCmd::Glyph {
+                    rect: [rect.x, rect.y, rect.w, rect.h],
+                    uv_rect: *uv_rect,
+                    px_range: *px_range,
+                    paint,
+                };
+                check_cmd(&glyph, false)?;
+                cmds.push(glyph);
+            }
+            strata_ui::UiDrawCmd::TextRun {
+                origin,
+                size_px,
+                tabular_nums,
+                rgba,
+                text,
+                clip,
+            } => {
+                if !finite(origin) || !size_px.is_finite() || *size_px <= 0.0 {
+                    return Err("invalid strata-ui text run geometry".into());
+                }
+                let paint = convert_paint(*rgba, *clip)?;
+                let mut cursor_x = origin[0];
+                let mut cursor_y = origin[1];
+                let glyph_w = (0.64 * *size_px).max(1.0);
+                let glyph_h = *size_px;
+                let line_step = *size_px * 1.25;
+                for ch in text.chars() {
+                    if ch == '\n' {
+                        cursor_x = origin[0];
+                        cursor_y += line_step;
+                        continue;
+                    }
+                    let adv = glyph_advance(ch, *size_px, *tabular_nums);
+                    if ch != ' ' && rgba[3] > 0.0 {
+                        let glyph = UiSdfCmd::Glyph {
+                            rect: [cursor_x, cursor_y, glyph_w, glyph_h],
+                            uv_rect: msdf_glyph_uv(ch),
+                            px_range: MSDF_PX_RANGE,
+                            paint,
+                        };
+                        check_cmd(&glyph, false)?;
+                        cmds.push(glyph);
+                    }
+                    cursor_x += adv;
+                }
+            }
+        }
+    }
+    dst.clear();
+    if !cmds.is_empty() {
+        let range = dst.push_commands(&cmds)?;
+        dst.push_screen(UiScreenOp::Shapes(range))?;
+    }
+    Ok(())
+}
+
+struct TimestampHarness {
+    query_set: g::QuerySet,
+    resolve_buf: g::Buffer,
+    readback_buf: g::Buffer,
+}
+
+struct UiTimingHarness {
+    device: g::Device,
+    queue: g::Queue,
+    ui_gpu: UiSdfGpu,
+    plan: UiPlan,
+    timestamps: Option<TimestampHarness>,
+    target: Option<([u32; 2], g::TextureView)>,
+}
+
+impl UiTimingHarness {
+    fn open() -> Result<Self, String> {
+        let instance = g::Instance::new(&g::InstanceDescriptor {
+            backends: if cfg!(target_os = "macos") {
+                g::Backends::METAL
+            } else {
+                g::Backends::PRIMARY
+            },
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&g::RequestAdapterOptions::default()))
+            .ok_or("no graphics adapter")?;
+        let required_features = adapter.features() & g::Features::TIMESTAMP_QUERY;
+        let has_timestamps = required_features.contains(g::Features::TIMESTAMP_QUERY);
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &g::DeviceDescriptor {
+                required_features,
+                ..Default::default()
+            },
+            None,
+        ))
+        .map_err(|e| e.to_string())?;
+        let mut ui_gpu = UiSdfGpu::new(&device);
+        let _ = ui_gpu.pipeline(&device, FORMAT, UiSdfPass::Native);
+        let timestamps = has_timestamps.then(|| {
+            let query_set = device.create_query_set(&g::QuerySetDescriptor {
+                label: Some("ui sdf timestamp queries"),
+                ty: g::QueryType::Timestamp,
+                count: 2,
+            });
+            let resolve_buf = device.create_buffer(&g::BufferDescriptor {
+                label: Some("ui sdf timestamp resolve"),
+                size: 16,
+                usage: g::BufferUsages::QUERY_RESOLVE | g::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let readback_buf = device.create_buffer(&g::BufferDescriptor {
+                label: Some("ui sdf timestamp readback"),
+                size: 16,
+                usage: g::BufferUsages::MAP_READ | g::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            TimestampHarness {
+                query_set,
+                resolve_buf,
+                readback_buf,
+            }
+        });
+        Ok(Self {
+            device,
+            queue,
+            ui_gpu,
+            plan: UiPlan::default(),
+            timestamps,
+            target: None,
+        })
+    }
+
+    fn target_view(&mut self, size: [u32; 2]) -> Result<&g::TextureView, String> {
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        if size[0] == 0 || size[1] == 0 || size[0] > max_dim || size[1] > max_dim {
+            return Err("invalid UI timing target dimensions".into());
+        }
+        if self.target.as_ref().is_none_or(|(s, _)| *s != size) {
+            let tex = self.device.create_texture(&g::TextureDescriptor {
+                label: Some("ui sdf timing target"),
+                size: g::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: g::TextureDimension::D2,
+                format: FORMAT,
+                usage: g::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            self.target = Some((size, tex.create_view(&Default::default())));
+        }
+        Ok(&self.target.as_ref().unwrap().1)
+    }
+}
+
+fn validate_timing_list(list: &UiDisplayList) -> Result<(), String> {
+    if list.panels().len() > MAX_DISPLAY_SLOTS {
+        return Err("more than eight textured displays and vector panels".into());
+    }
+    for panel in list.panels() {
+        check_cmds(list.commands(&panel.standard_glow), true)?;
+    }
+    for op in list.displays() {
+        if let UiDisplayOp::Shapes { commands, .. } = op {
+            check_cmds(list.commands(commands), false)?;
+        }
+    }
+    for op in list.screen() {
+        if let UiScreenOp::Shapes(range) = op {
+            check_cmds(list.commands(range), false)?;
+        }
+    }
     Ok(())
 }
 
 pub fn measure_ui_sdf_gpu_ms(
-    _renderer: &mut WgpuRenderer,
-    _list: &UiDisplayList,
-    _size: [u32; 2],
+    renderer: &mut WgpuRenderer,
+    list: &UiDisplayList,
+    size: [u32; 2],
 ) -> Result<UiGpuTimingSample, String> {
-    Ok(UiGpuTimingSample::default())
+    if renderer.recovery_state() != GpuRecoveryState::Ready {
+        return Err("device lost; call recover".into());
+    }
+    validate_timing_list(list)?;
+    static HARNESS: OnceLock<Mutex<Option<UiTimingHarness>>> = OnceLock::new();
+    let lock = HARNESS.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(UiTimingHarness::open()?);
+    }
+    let h = guard.as_mut().unwrap();
+    let limits = h.device.limits();
+    let storage_limit =
+        u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+    let packet = FramePacket::default();
+    let source = if list.is_empty() {
+        UiSource::Empty
+    } else {
+        UiSource::List(list)
+    };
+    h.plan.build(&packet, source, size, storage_limit)?;
+    let instance_count = h.plan.instances.len() as u32;
+    let group = h.ui_gpu.prepare(&h.device, &h.queue, &h.plan)?;
+    let pipe = h.ui_gpu.pipeline(&h.device, FORMAT, UiSdfPass::Native);
+    let _ = h.target_view(size)?;
+    let view = &h.target.as_ref().unwrap().1;
+    let mut enc = h.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_render_pass(&g::RenderPassDescriptor {
+            label: Some("ui sdf timing"),
+            color_attachments: &[Some(g::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: g::Operations {
+                    load: g::LoadOp::Clear(g::Color::TRANSPARENT),
+                    store: g::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: h.timestamps.as_ref().map(|ts| g::RenderPassTimestampWrites {
+                query_set: &ts.query_set,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: Some(1),
+            }),
+        });
+        if let Some(bg) = &group {
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, bg, &[]);
+            for step in &h.plan.screen {
+                if let PlanStep::Sdf(run) = step {
+                    if !run.is_empty() {
+                        pass.draw(0..6, run.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ts) = &h.timestamps {
+        let pass_sub = h.queue.submit(Some(enc.finish()));
+        h.device.poll(g::Maintain::WaitForSubmissionIndex(pass_sub));
+        let mut resolve_enc = h.device.create_command_encoder(&Default::default());
+        resolve_enc.resolve_query_set(&ts.query_set, 0..2, &ts.resolve_buf, 0);
+        resolve_enc.copy_buffer_to_buffer(&ts.resolve_buf, 0, &ts.readback_buf, 0, 16);
+        let resolve_sub = h.queue.submit(Some(resolve_enc.finish()));
+        let slice = ts.readback_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(g::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        h.device
+            .poll(g::Maintain::WaitForSubmissionIndex(resolve_sub));
+        rx.recv()
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let mapped = slice.get_mapped_range();
+        let t0 = u64::from_le_bytes(mapped[0..8].try_into().unwrap());
+        let t1 = u64::from_le_bytes(mapped[8..16].try_into().unwrap());
+        drop(mapped);
+        ts.readback_buf.unmap();
+        let period_ns = f64::from(h.queue.get_timestamp_period());
+        let gpu_ms = (t1.saturating_sub(t0) as f64) * period_ns / 1_000_000.0;
+        Ok(UiGpuTimingSample {
+            gpu_ms,
+            used_timestamp_query: true,
+            instance_count,
+        })
+    } else {
+        let start = Instant::now();
+        h.queue.submit(Some(enc.finish()));
+        h.device.poll(g::Maintain::Wait);
+        Ok(UiGpuTimingSample {
+            gpu_ms: start.elapsed().as_secs_f64() * 1_000.0,
+            used_timestamp_query: false,
+            instance_count,
+        })
+    }
 }
 
 /// One painter-order step at a seam: an SDF instance run or a source op by index.
@@ -730,6 +1486,7 @@ pub(super) struct UiSdfGpu {
     pipeline_layout: g::PipelineLayout,
     module: g::ShaderModule,
     camera: g::Buffer,
+    msdf_atlas: g::Buffer,
     instances: Option<g::Buffer>,
     canvases: Option<g::Buffer>,
     group: Option<g::BindGroup>,
@@ -750,6 +1507,7 @@ impl UiSdfGpu {
                 entry(0, buffer(false)),
                 entry(1, buffer(true)),
                 entry(2, buffer(true)),
+                entry(3, buffer(true)),
             ],
         });
         Self {
@@ -761,6 +1519,12 @@ impl UiSdfGpu {
                 "ui sdf camera",
                 &Mat4::IDENTITY.to_cols_array(),
                 g::BufferUsages::UNIFORM,
+            ),
+            msdf_atlas: upload(
+                d,
+                "ui sdf msdf atlas",
+                msdf_atlas_words(),
+                g::BufferUsages::STORAGE,
             ),
             instances: None,
             canvases: None,
@@ -813,6 +1577,7 @@ impl UiSdfGpu {
                     self.camera.as_entire_binding(),
                     inst.as_entire_binding(),
                     canvas.as_entire_binding(),
+                    self.msdf_atlas.as_entire_binding(),
                 ],
             ));
         }
@@ -1137,6 +1902,227 @@ mod tests {
         assert_eq!(
             steps,
             [PlanStep::Sdf(0..5), PlanStep::Op(1), PlanStep::Sdf(5..6)]
+        );
+    }
+
+    fn build_realistic_strata_ui_workload(width: f32, height: f32) -> strata_ui::UiDrawList {
+        let mut list = strata_ui::UiDrawList {
+            canvas_size: [width, height],
+            commands: Vec::with_capacity(320),
+        };
+        for i in 0..10usize {
+            let x = 24.0 + (i % 2) as f32 * (width - 280.0);
+            let y = 32.0 + (i / 2) as f32 * 250.0;
+            list.commands.push(strata_ui::UiDrawCmd::Quad {
+                rect: strata_ui::UiRect::new(x, y, 240.0, 84.0),
+                radius_px: 6.0,
+                fill_rgba: [0.09, 0.12, 0.16, 1.0],
+                border_rgba: [0.32, 0.56, 0.78, 1.0],
+                border_px: 1.5,
+                clip: None,
+            });
+        }
+        for i in 0..40usize {
+            let col = (i % 4) as f32;
+            let row = (i / 4) as f32;
+            let x = 28.0 + col * 108.0;
+            let y = 140.0 + row * 52.0;
+            list.commands.push(strata_ui::UiDrawCmd::Quad {
+                rect: strata_ui::UiRect::new(x, y, 96.0, 40.0),
+                radius_px: 4.0,
+                fill_rgba: [0.11, 0.15, 0.21, 1.0],
+                border_rgba: [0.35, 0.45, 0.58, 1.0],
+                border_px: 1.0,
+                clip: None,
+            });
+        }
+        for i in 0..50usize {
+            let col = (i % 10) as f32;
+            let row = (i / 10) as f32;
+            let x = width - 560.0 + col * 52.0;
+            let y = 140.0 + row * 28.0;
+            list.commands.push(strata_ui::UiDrawCmd::Quad {
+                rect: strata_ui::UiRect::new(x, y, 44.0, 18.0),
+                radius_px: 3.0,
+                fill_rgba: [0.14, 0.20, 0.28, 0.96],
+                border_rgba: [0.0, 0.0, 0.0, 0.0],
+                border_px: 0.0,
+                clip: None,
+            });
+        }
+        for i in 0..50usize {
+            let x = 32.0 + (i % 5) as f32 * 160.0;
+            let y = 720.0 + (i / 5) as f32 * 24.0;
+            list.commands.push(strata_ui::UiDrawCmd::Bar {
+                rect: strata_ui::UiRect::new(x, y, 140.0, 8.0),
+                radius_px: 3.0,
+                progress: ((i % 9) as f32 + 1.0) / 10.0,
+                track_rgba: [0.16, 0.20, 0.26, 0.95],
+                fill_rgba: [0.22, 0.74, 0.96, 1.0],
+                clip: None,
+            });
+        }
+        for i in 0..40usize {
+            let x = 40.0 + (i % 8) as f32 * 150.0;
+            let y = height - 120.0 + (i / 8) as f32 * 18.0;
+            list.commands.push(strata_ui::UiDrawCmd::Line {
+                start: [x, y],
+                end: [x + 120.0, y],
+                width_px: 2.0,
+                round_cap: true,
+                rgba: [0.42, 0.72, 0.92, 0.9],
+                clip: None,
+            });
+        }
+        for i in 0..30usize {
+            let cx = width - 480.0 + (i % 6) as f32 * 72.0;
+            let cy = 340.0 + (i / 6) as f32 * 64.0;
+            list.commands.push(strata_ui::UiDrawCmd::Ring {
+                center: [cx, cy],
+                radius_px: 14.0,
+                width_px: 2.0,
+                rgba: [0.35, 0.85, 0.55, 0.95],
+                clip: None,
+            });
+        }
+        for i in 0..30usize {
+            let cx = width - 444.0 + (i % 6) as f32 * 72.0;
+            let cy = 340.0 + (i / 6) as f32 * 64.0;
+            list.commands.push(strata_ui::UiDrawCmd::Arc {
+                center: [cx, cy],
+                radius_px: 14.0,
+                width_px: 2.5,
+                start_rad: -0.5 * PI,
+                sweep_rad: 1.2 * PI,
+                round_cap: true,
+                rgba: [0.96, 0.72, 0.24, 1.0],
+                clip: None,
+            });
+        }
+        for i in 0..40usize {
+            let col = (i % 4) as f32;
+            let row = (i / 4) as f32;
+            let x = 36.0 + col * 108.0;
+            let y = 152.0 + row * 52.0;
+            list.commands.push(strata_ui::UiDrawCmd::TextRun {
+                origin: [x, y],
+                size_px: 15.0,
+                tabular_nums: true,
+                rgba: [0.95, 0.97, 0.99, 1.0],
+                text: format!("CH{:02}:98.4K", i),
+                clip: None,
+            });
+        }
+        list
+    }
+
+    #[test]
+    fn glyph_packing_preserves_full_uv_rect_and_px_range() {
+        let uv = msdf_glyph_uv('A');
+        let out = pack(UiSdfCmd::Glyph {
+            rect: [12.0, 8.0, 14.0, 20.0],
+            uv_rect: uv,
+            px_range: MSDF_PX_RANGE,
+            paint: paint([1.0, 1.0, 1.0, 1.0]),
+        });
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].tags, [KIND_GLYPH, 0, 0, MSDF_PX_RANGE.to_bits()]);
+        assert_eq!(out[0].param, uv);
+        assert_eq!(out[0].geom, [12.0, 8.0, 14.0, 20.0]);
+    }
+
+    #[test]
+    fn compile_strata_ui_draw_list_batches_and_renders_msdf_glyphs() {
+        let src = build_realistic_strata_ui_workload(2560.0, 1440.0);
+        let mut display = UiDisplayList::default();
+        compile_strata_ui_draw_list(&src, &mut display).unwrap();
+        let mut plan = UiPlan::default();
+        plan.build(&FramePacket::default(), UiSource::List(&display), [2560, 1440], 1 << 26)
+            .unwrap();
+        let glyph_count = plan
+            .instances
+            .iter()
+            .filter(|inst| inst.tags[0] == KIND_GLYPH)
+            .count();
+        assert_eq!(glyph_count, 400);
+        assert!(plan.instances.len() >= 650);
+        assert!(plan.screen.len() <= 4);
+        assert_eq!(plan.screen.len(), 1);
+
+        let gpu = WgpuRenderer::open().unwrap();
+        let mut glyph_src = strata_ui::UiDrawList {
+            canvas_size: [160.0, 64.0],
+            commands: vec![strata_ui::UiDrawCmd::TextRun {
+                origin: [16.0, 12.0],
+                size_px: 36.0,
+                tabular_nums: false,
+                rgba: [1.0, 1.0, 1.0, 1.0],
+                text: "HAM0".into(),
+                clip: None,
+            }],
+        };
+        let mut glyph_list = UiDisplayList::default();
+        compile_strata_ui_draw_list(&glyph_src, &mut glyph_list).unwrap();
+        let camera =
+            CameraDesc::perspective(glam::Vec3::Z * 3.0, glam::Vec3::ZERO, 0.8, 160.0 / 64.0, 0.1, 20.0);
+        let mut base_pkt = FramePacket::scene(camera);
+        base_pkt.diagnostic_exterior = Some([0.0, 0.0, 0.0]);
+        let bg_only = gpu.render_offscreen_rgba(&base_pkt, 160, 64).unwrap();
+        base_pkt.ui = Some(&glyph_list);
+        let with_glyphs = gpu.render_offscreen_rgba(&base_pkt, 160, 64).unwrap();
+        let lit_pixels = bg_only
+            .chunks_exact(4)
+            .zip(with_glyphs.chunks_exact(4))
+            .filter(|(a, b)| b[0] > a[0].saturating_add(40))
+            .count();
+        assert!(lit_pixels > 80, "expected MSDF glyphs to rasterize bright pixels, got {lit_pixels}");
+
+        glyph_src.commands.push(strata_ui::UiDrawCmd::TextRun {
+            origin: [0.0, f32::NAN],
+            size_px: 14.0,
+            tabular_nums: false,
+            rgba: [1.0; 4],
+            text: "X".into(),
+            clip: None,
+        });
+        assert!(compile_strata_ui_draw_list(&glyph_src, &mut glyph_list).is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn ui_sdf_gpu_timing_1440p_under_0_25ms() {
+        let mut renderer = WgpuRenderer::open().unwrap();
+        let src = build_realistic_strata_ui_workload(2560.0, 1440.0);
+        let mut display = UiDisplayList::default();
+        compile_strata_ui_draw_list(&src, &mut display).unwrap();
+        for _ in 0..3 {
+            let _ = measure_ui_sdf_gpu_ms(&mut renderer, &display, [2560, 1440]).unwrap();
+        }
+        let mut samples = Vec::with_capacity(9);
+        let mut last_count = 0u32;
+        let mut used_ts = true;
+        for _ in 0..9 {
+            let s = measure_ui_sdf_gpu_ms(&mut renderer, &display, [2560, 1440]).unwrap();
+            used_ts &= s.used_timestamp_query;
+            last_count = s.instance_count;
+            samples.push(s.gpu_ms);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let median_ms = samples[samples.len() / 2];
+        let min_ms = samples[0];
+        let max_ms = *samples.last().unwrap();
+        println!(
+            "ui_sdf_gpu_timing_1440p: instances={} used_timestamp_query={} median_ms={:.4} min_ms={:.4} max_ms={:.4} samples={:?}",
+            last_count, used_ts, median_ms, min_ms, max_ms, samples
+        );
+        assert!(last_count >= 650);
+        if cfg!(target_os = "macos") {
+            assert!(used_ts, "expected hardware Metal TIMESTAMP_QUERY");
+            assert!(median_ms > 0.0, "expected non-zero Metal GPU timestamp");
+        }
+        assert!(
+            median_ms < 0.25,
+            "expected 1440p UI SDF median < 0.25 ms, got {median_ms:.4} ms"
         );
     }
 }
