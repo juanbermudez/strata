@@ -109,7 +109,8 @@ pub fn proximity_conductance_w_per_k(
     let t = t_mean_k.max(0.0);
     let h_total =
         h_bay.max(0.0) + 4.0 * STEFAN_BOLTZMANN * emissivity_eff.clamp(0.0, 1.0) * (t * t * t);
-    let falloff = 1.0 / (1.0 + (dist_m.max(0.0) / r0_m.max(1e-4)));
+    let q = dist_m.max(0.0) / r0_m.max(1e-4);
+    let falloff = 1.0 / (1.0 + q * q);
     let result = shield_factor.clamp(0.0, 1.0) * h_total * facing_area_m2.max(0.0) * falloff;
     if result.is_finite() {
         result.max(0.0)
@@ -159,11 +160,17 @@ pub fn step_thermal_network(
         if !inv.is_finite() {
             return Err(ThermalError::InvalidCapacity);
         }
+        let amb_g = spec.ambient_g_w_per_k[i];
+        let cryo_w = inputs.cryo_power_w[i];
+        let cool_g = inputs.coolant_g_w_per_k[i];
         if !state.temp_c[i].is_finite()
-            || !spec.ambient_g_w_per_k[i].is_finite()
+            || !amb_g.is_finite()
+            || amb_g < 0.0
             || !inputs.power_gen_w[i].is_finite()
-            || !inputs.cryo_power_w[i].is_finite()
-            || !inputs.coolant_g_w_per_k[i].is_finite()
+            || !cryo_w.is_finite()
+            || cryo_w < 0.0
+            || !cool_g.is_finite()
+            || cool_g < 0.0
         {
             return Err(ThermalError::NonFiniteInput);
         }
@@ -210,9 +217,9 @@ pub fn step_thermal_network(
     let mut next_temp = [0.0f32; MAX_THERMAL_NODES];
     for i in 0..n {
         let dt_c = dt_over_c[i];
-        let cool_g = inputs.coolant_g_w_per_k[i].max(0.0);
-        let amb_g = spec.ambient_g_w_per_k[i].max(0.0);
-        let cryo_w = inputs.cryo_power_w[i].max(0.0);
+        let cool_g = inputs.coolant_g_w_per_k[i];
+        let amb_g = spec.ambient_g_w_per_k[i];
+        let cryo_w = inputs.cryo_power_w[i];
         let t_mid = state.temp_c[i] + flux_j[i] * inv_c[i];
         let source_w = inputs.power_gen_w[i] - cryo_w + cool_g * loop_c + amb_g * ambient_c;
         let denom = 1.0 + dt_c * (cool_g + amb_g);

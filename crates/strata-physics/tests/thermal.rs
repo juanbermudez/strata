@@ -223,9 +223,12 @@ fn stiff_copper_edge_monotone_convergence_no_overshoot() {
 fn proximity_conductance_decay_shield_and_clamping() {
     let g_close = proximity_conductance_w_per_k(1.0, 15.0, 0.8, 600.0, 0.5, 0.0, 0.5);
     let g_mid = proximity_conductance_w_per_k(1.0, 15.0, 0.8, 600.0, 0.5, 0.5, 0.5);
+    let g_double = proximity_conductance_w_per_k(1.0, 15.0, 0.8, 600.0, 0.5, 1.0, 0.5);
     let g_far = proximity_conductance_w_per_k(1.0, 15.0, 0.8, 600.0, 0.5, 2.5, 0.5);
-    assert!(g_close > g_mid && g_mid > g_far && g_far > 0.0);
+    assert!(g_close > g_mid && g_mid > g_double && g_double > g_far && g_far > 0.0);
     assert!((g_mid / g_close - 0.5).abs() < 1e-6);
+    assert!((g_double / g_close - 0.2).abs() < 1e-6);
+    assert!((g_far / g_close - (1.0 / 26.0)).abs() < 1e-6);
 
     let g_half_shield = proximity_conductance_w_per_k(0.5, 15.0, 0.8, 600.0, 0.5, 0.5, 0.5);
     let g_zero_shield = proximity_conductance_w_per_k(0.0, 15.0, 0.8, 600.0, 0.5, 0.5, 0.5);
@@ -273,7 +276,7 @@ fn coolant_and_cryo_sink_clamping() {
     let spec = ThermalNetworkSpec {
         node_count: 3,
         heat_capacity_j_per_k,
-        ambient_g_w_per_k: [-10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ambient_g_w_per_k: [0.0; MAX_THERMAL_NODES],
         edges: [ThermalEdge12B::default(); MAX_THERMAL_EDGES],
         edge_count: 0,
     };
@@ -306,19 +309,31 @@ fn coolant_and_cryo_sink_clamping() {
     assert!((state.temp_c[1] - 45.0).abs() < 1e-2);
     assert!((state.temp_c[2] - (-273.15)).abs() < 1e-4);
 
-    let mut neg_inputs = ThermalTickInputs {
-        dt_s: 4.0 / 60.0,
-        ambient_c: 20.0,
-        loop_c: 45.0,
-        power_gen_w: [0.0; MAX_THERMAL_NODES],
-        cryo_power_w: [0.0; MAX_THERMAL_NODES],
-        coolant_g_w_per_k: [0.0; MAX_THERMAL_NODES],
-    };
-    neg_inputs.coolant_g_w_per_k[0] = -1000.0;
-    neg_inputs.cryo_power_w[0] = -5000.0;
-    let before = state.temp_c[0];
-    step_thermal_network(&spec, &mut state, &neg_inputs).unwrap();
-    assert!((state.temp_c[0] - before).abs() < 1e-6);
+    let saved_temps = state.temp_c;
+
+    let mut neg_amb_spec = spec.clone();
+    neg_amb_spec.ambient_g_w_per_k[0] = -10.0;
+    assert_eq!(
+        step_thermal_network(&neg_amb_spec, &mut state, &inputs),
+        Err(ThermalError::NonFiniteInput)
+    );
+    assert_eq!(state.temp_c, saved_temps);
+
+    let mut neg_cool_inputs = inputs.clone();
+    neg_cool_inputs.coolant_g_w_per_k[0] = -1000.0;
+    assert_eq!(
+        step_thermal_network(&spec, &mut state, &neg_cool_inputs),
+        Err(ThermalError::NonFiniteInput)
+    );
+    assert_eq!(state.temp_c, saved_temps);
+
+    let mut neg_cryo_inputs = inputs.clone();
+    neg_cryo_inputs.cryo_power_w[0] = -5000.0;
+    assert_eq!(
+        step_thermal_network(&spec, &mut state, &neg_cryo_inputs),
+        Err(ThermalError::NonFiniteInput)
+    );
+    assert_eq!(state.temp_c, saved_temps);
 }
 
 #[test]
@@ -425,10 +440,39 @@ fn error_validation_and_state_atomicity() {
 
     let mut inp = base_inputs.clone();
     inp.dt_s = -0.01;
+    let mut st = base_state.clone();
     assert_eq!(
         step_thermal_network(&base_spec, &mut st, &inp),
         Err(ThermalError::NonFiniteInput)
     );
+    assert_eq!(st.temp_c, base_state.temp_c);
+
+    let mut s = base_spec.clone();
+    s.ambient_g_w_per_k[3] = -1.0;
+    let mut st = base_state.clone();
+    assert_eq!(
+        step_thermal_network(&s, &mut st, &base_inputs),
+        Err(ThermalError::NonFiniteInput)
+    );
+    assert_eq!(st.temp_c, base_state.temp_c);
+
+    let mut inp = base_inputs.clone();
+    inp.coolant_g_w_per_k[3] = -2.0;
+    let mut st = base_state.clone();
+    assert_eq!(
+        step_thermal_network(&base_spec, &mut st, &inp),
+        Err(ThermalError::NonFiniteInput)
+    );
+    assert_eq!(st.temp_c, base_state.temp_c);
+
+    let mut inp = base_inputs.clone();
+    inp.cryo_power_w[3] = -3.0;
+    let mut st = base_state.clone();
+    assert_eq!(
+        step_thermal_network(&base_spec, &mut st, &inp),
+        Err(ThermalError::NonFiniteInput)
+    );
+    assert_eq!(st.temp_c, base_state.temp_c);
 
     let mut inp = base_inputs.clone();
     inp.dt_s = f32::NAN;
