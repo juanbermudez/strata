@@ -1773,3 +1773,143 @@ fn genuine_dash_impulse_triggers_high_jerk_escape() {
         assert!(sample.position_error_m(&rx_pose) <= eps);
     }
 }
+
+#[test]
+fn cached_pose_error_and_aim_bit_identical_under_drops_and_turns() {
+    let dt_s = 1.0 / 30.0;
+    let observer = [0.0f32, 0.0, 0.0];
+    let mut ref_session = Codec4Session::new(300);
+    let mut cached_session = Codec4Session::new(300);
+    let mut ref_wire = Vec::new();
+    let mut cached_wire = Vec::new();
+    let mut pending_acks: VecDeque<(u32, bool)> = VecDeque::new();
+    let mut rng = Pcg32::from_seed(0xC4C4_2026);
+    let mut bodies: Vec<(u16, BodyStateSample)> = (0..64u16)
+        .map(|i| {
+            let angle = (f32::from(i) / 64.0) * std::f32::consts::TAU;
+            (
+                i,
+                BodyStateSample {
+                    x: 15.0 * angle.cos(),
+                    y: 1.0,
+                    z: 15.0 * angle.sin(),
+                    vx: -3.0 * angle.sin(),
+                    vz: 3.0 * angle.cos(),
+                    yaw: angle,
+                    pitch: 0.05 * angle.sin(),
+                    grounded: true,
+                },
+            )
+        })
+        .collect();
+    bodies.push((
+        1200u16,
+        BodyStateSample {
+            x: 80.0,
+            y: 1.0,
+            z: -40.0,
+            vx: 2.5,
+            vz: -1.5,
+            yaw: 0.4,
+            pitch: -0.1,
+            grounded: true,
+        },
+    ));
+
+    for tick in 1..=240u32 {
+        for (idx, (body_id, b)) in bodies.iter_mut().enumerate() {
+            let phase = (tick as f32) * 0.05 + (idx as f32) * 0.21;
+            let turn_rate = if idx % 3 == 0 { 0.45 } else { 0.0 };
+            if *body_id == 1200 || idx % 5 != 4 {
+                let speed = 2.8 + 0.6 * phase.sin();
+                let dir = phase * (0.2 + turn_rate);
+                b.vx = speed * dir.cos();
+                b.vz = speed * dir.sin();
+            }
+            b.x += b.vx * dt_s;
+            b.z += b.vz * dt_s;
+            b.yaw = (phase * 0.7).sin() * std::f32::consts::PI;
+            b.pitch = (phase * 0.3).cos() * 0.4;
+            b.grounded = !((tick + idx as u32) % 41 >= 18 && (tick + idx as u32) % 41 <= 24);
+            b.y = if b.grounded { 1.0 } else { 2.4 };
+        }
+
+        for &(body_id, ref sample) in &bodies {
+            let (ref_err, ref_g) = ref_session.predicted_pose_error_m(tick, dt_s, body_id, sample);
+            let (cached_err, cached_g) =
+                cached_session.predicted_pose_error_cached(tick, dt_s, body_id, sample);
+            assert_eq!(
+                cached_err.to_bits(),
+                ref_err.to_bits(),
+                "tick {tick} body {body_id} err mismatch: cached={cached_err} ref={ref_err}"
+            );
+            assert_eq!(cached_g, ref_g, "tick {tick} body {body_id} grounded mismatch");
+            assert_eq!(
+                cached_session.acked_or_pending_aim_cached(body_id),
+                ref_session.acked_or_pending_aim(body_id),
+                "tick {tick} body {body_id} aim mismatch"
+            );
+        }
+
+        let start = ((tick as usize) * 7) % bodies.len();
+        let mut encode_slice = Vec::with_capacity(20);
+        for offset in 0..20 {
+            let item = bodies[(start + offset * 3) % bodies.len()];
+            if !encode_slice.iter().any(|&(id, _)| id == item.0) {
+                encode_slice.push(item);
+            }
+        }
+        encode_slice.sort_by_key(|&(id, _)| id);
+
+        let r1 = ref_session.encode_tick(
+            &Codec4TickInput {
+                tick,
+                dt_s,
+                observer_pos: observer,
+                bodies: &encode_slice,
+                heat_updates: &[],
+                part_updates: &[],
+                bursts: &[],
+                occupancy: &[],
+                force_resync: tick % 90 == 0,
+            },
+            &mut ref_wire,
+        );
+        let r2 = cached_session.encode_tick(
+            &Codec4TickInput {
+                tick,
+                dt_s,
+                observer_pos: observer,
+                bodies: &encode_slice,
+                heat_updates: &[],
+                part_updates: &[],
+                bursts: &[],
+                occupancy: &[],
+                force_resync: tick % 90 == 0,
+            },
+            &mut cached_wire,
+        );
+        assert_eq!(r1.is_ok(), r2.is_ok());
+        assert_eq!(ref_wire, cached_wire);
+
+        let acked_this_tick = (rng.next_u32() % 10) != 0;
+        pending_acks.push_back((tick, acked_this_tick));
+        if pending_acks.len() > 2 {
+            let mut mask = 0u32;
+            let ack_t = pending_acks[pending_acks.len() - 1].0;
+            for &(t, ok) in &pending_acks {
+                if ok && t < ack_t {
+                    let delta = ack_t - t;
+                    if (1..=32).contains(&delta) {
+                        mask |= 1u32 << (delta - 1);
+                    }
+                }
+            }
+            ref_session.on_ack(ack_t, mask);
+            cached_session.on_ack(ack_t, mask);
+            if pending_acks.len() > 36 {
+                pending_acks.pop_front();
+            }
+        }
+    }
+}
