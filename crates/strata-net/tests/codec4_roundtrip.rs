@@ -1417,3 +1417,236 @@ fn aba_value_change_in_flight_resends_immediately() {
         );
     }
 }
+
+#[test]
+fn codec4_session_query_helpers_and_step_unobserved_tick() {
+    let dt_s = 1.0 / 30.0;
+    let observer = [0.0f32, 0.0, 0.0];
+    let mut sender = Codec4Session::new(300);
+    let mut receiver = Codec4Session::new(300);
+    let mut wire = Vec::new();
+
+    assert_eq!(sender.last_encoded_body_bytes, 0);
+    assert!(!receiver.has_decoded_pose(7));
+    assert_eq!(sender.acked_or_pending_aim(7), None);
+
+    let b1 = BodyStateSample {
+        x: 20.0,
+        y: 1.0,
+        z: -5.0,
+        vx: 3.0,
+        vz: 1.0,
+        yaw: 0.4,
+        pitch: -0.1,
+        grounded: true,
+    };
+    let (init_err, init_g) = sender.predicted_pose_error_m(1, dt_s, 7, &b1);
+    assert!(init_err.is_infinite());
+    assert!(init_g);
+
+    let burst = StraceBurst {
+        origin: 7,
+        seed: 0x1234,
+        class: 2,
+        count: 8,
+        yaw: 0.4,
+        pitch: -0.1,
+    };
+    let occ = Bitboard64::<Planar8x8>::from_bits(0x00ff_00ff_00ff_00ff);
+    let total_t1 = sender
+        .encode_tick(
+            &Codec4TickInput {
+                tick: 1,
+                dt_s,
+                observer_pos: observer,
+                bodies: &[(7, b1)],
+                heat_updates: &[],
+                part_updates: &[],
+                bursts: &[burst],
+                occupancy: &[(3, occ)],
+                force_resync: false,
+            },
+            &mut wire,
+        )
+        .unwrap();
+    assert_eq!(sender.last_encoded_body_bytes, 2 + 1 + 10 + 3);
+    assert_eq!(
+        total_t1,
+        10 + sender.last_encoded_body_bytes + 8 + CODEC4_OCCUPANCY_ABS_LEN
+    );
+
+    let pending_aim_1 = sender.acked_or_pending_aim(7).unwrap();
+    assert!(angle_error_rad(pending_aim_1.0, b1.yaw) < 0.002);
+    assert!(angle_error_rad(pending_aim_1.1, b1.pitch) < 0.002);
+
+    let b2_pred = BodyStateSample {
+        x: b1.x + b1.vx * dt_s,
+        y: b1.y,
+        z: b1.z + b1.vz * dt_s,
+        vx: b1.vx,
+        vz: b1.vz,
+        yaw: b1.yaw,
+        pitch: b1.pitch,
+        grounded: true,
+    };
+    let (err_pending, g_pending) = sender.predicted_pose_error_m(2, dt_s, 7, &b2_pred);
+    assert!(err_pending < 0.01);
+    assert!(!g_pending);
+
+    let mut b2_air = b2_pred;
+    b2_air.grounded = false;
+    let (_, g_changed) = sender.predicted_pose_error_m(2, dt_s, 7, &b2_air);
+    assert!(g_changed);
+
+    receiver.decode_tick(dt_s, &wire).unwrap();
+    assert!(receiver.has_decoded_pose(7));
+    assert!(!receiver.has_decoded_pose(8));
+    sender.on_ack(1, u32::MAX);
+
+    let acked_aim_1 = sender.acked_or_pending_aim(7).unwrap();
+    assert_eq!(acked_aim_1, pending_aim_1);
+
+    let b2_shifted = BodyStateSample {
+        x: b1.x + 1.5,
+        y: 1.0,
+        z: b1.z - 0.8,
+        vx: 4.0,
+        vz: -1.5,
+        yaw: 1.25,
+        pitch: 0.25,
+        grounded: true,
+    };
+    sender
+        .encode_tick(
+            &Codec4TickInput {
+                tick: 2,
+                dt_s,
+                observer_pos: observer,
+                bodies: &[(7, b2_shifted)],
+                heat_updates: &[],
+                part_updates: &[],
+                bursts: &[],
+                occupancy: &[],
+                force_resync: false,
+            },
+            &mut wire,
+        )
+        .unwrap();
+    assert_eq!(sender.last_encoded_body_bytes, wire.len() - 10);
+
+    let pending_aim_2 = sender.acked_or_pending_aim(7).unwrap();
+    assert!(angle_error_rad(pending_aim_2.0, 1.25) < 0.002);
+    assert!(angle_error_rad(pending_aim_2.1, 0.25) < 0.002);
+
+    let b3_from_pending = BodyStateSample {
+        x: b2_shifted.x + b2_shifted.vx * dt_s,
+        y: 1.0,
+        z: b2_shifted.z + b2_shifted.vz * dt_s,
+        vx: b2_shifted.vx,
+        vz: b2_shifted.vz,
+        yaw: 1.25,
+        pitch: 0.25,
+        grounded: true,
+    };
+    let (err_from_pending, g_from_pending) =
+        sender.predicted_pose_error_m(3, dt_s, 7, &b3_from_pending);
+    assert!(err_from_pending < 0.05);
+    assert!(!g_from_pending);
+
+    sender.on_ack(35, 0);
+    assert_eq!(sender.acked_or_pending_aim(7), Some(acked_aim_1));
+    let (err_after_drop, _) = sender.predicted_pose_error_m(3, dt_s, 7, &b3_from_pending);
+    assert!(err_after_drop > 1.0);
+
+    let mut tx_gap = Codec4Session::new(300);
+    let mut rx_step = Codec4Session::new(300);
+    let mut rx_empty_pkt = Codec4Session::new(300);
+    let mut wire_gap = Vec::new();
+
+    let s1 = BodyStateSample {
+        x: 10.0,
+        y: 1.0,
+        z: 2.0,
+        vx: 2.0,
+        vz: 0.5,
+        yaw: 0.3,
+        pitch: -0.05,
+        grounded: true,
+    };
+    tx_gap
+        .encode_tick(
+            &Codec4TickInput {
+                tick: 1,
+                dt_s,
+                observer_pos: observer,
+                bodies: &[(0, s1)],
+                heat_updates: &[],
+                part_updates: &[],
+                bursts: &[],
+                occupancy: &[],
+                force_resync: false,
+            },
+            &mut wire_gap,
+        )
+        .unwrap();
+    rx_step.decode_tick(dt_s, &wire_gap).unwrap();
+    rx_empty_pkt.decode_tick(dt_s, &wire_gap).unwrap();
+    tx_gap.on_ack(1, u32::MAX);
+
+    let s2 = BodyStateSample {
+        x: s1.x + 2.5 * dt_s + 0.04,
+        y: 1.0,
+        z: s1.z + 0.8 * dt_s - 0.03,
+        vx: 3.0,
+        vz: 1.2,
+        yaw: 0.3,
+        pitch: -0.05,
+        grounded: true,
+    };
+    tx_gap
+        .encode_tick(
+            &Codec4TickInput {
+                tick: 2,
+                dt_s,
+                observer_pos: observer,
+                bodies: &[(0, s2)],
+                heat_updates: &[],
+                part_updates: &[],
+                bursts: &[],
+                occupancy: &[],
+                force_resync: false,
+            },
+            &mut wire_gap,
+        )
+        .unwrap();
+    rx_step.decode_tick(dt_s, &wire_gap).unwrap();
+    rx_empty_pkt.decode_tick(dt_s, &wire_gap).unwrap();
+    tx_gap.on_ack(2, u32::MAX);
+
+    let mut wire_empty_t5 = Vec::new();
+    tx_gap
+        .encode_tick(
+            &Codec4TickInput {
+                tick: 5,
+                dt_s,
+                observer_pos: observer,
+                bodies: &[],
+                heat_updates: &[],
+                part_updates: &[],
+                bursts: &[],
+                occupancy: &[],
+                force_resync: false,
+            },
+            &mut wire_empty_t5,
+        )
+        .unwrap();
+    assert_eq!(tx_gap.last_encoded_body_bytes, 0);
+
+    rx_empty_pkt.decode_tick(dt_s, &wire_empty_t5).unwrap();
+    rx_step.step_unobserved_tick(5, dt_s);
+    assert_eq!(rx_step.predictors[&0].last, rx_empty_pkt.predictors[&0].last);
+
+    let at_t5 = rx_step.predictors[&0].last;
+    rx_step.step_unobserved_tick(3, dt_s);
+    assert_eq!(rx_step.predictors[&0].last, at_t5);
+}

@@ -1,7 +1,9 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::f32::consts::{FRAC_PI_2, PI, TAU};
-use strata_core::math::{abs_f32, clamp_f32, floor_f32, round_f32, sqrt_f32};
+use strata_core::math::{
+    abs_f32, atan2_f32, clamp_f32, cos_f32, floor_f32, round_f32, sin_f32, sqrt_f32,
+};
 use strata_core::{Bitboard64, Planar8x8};
 
 use crate::wire_v2::{DownlinkRepairHeader, V2_MAX_PLAINTEXT_LEN};
@@ -429,6 +431,8 @@ struct PredictorKinematics {
     sample: BodyStateSample,
     ax: f32,
     az: f32,
+    omega: f32,
+    a_tan: f32,
     anchor_vx: f32,
     anchor_vz: f32,
     last_pose_tick: u32,
@@ -436,11 +440,33 @@ struct PredictorKinematics {
 
 impl PredictorKinematics {
     fn step_one_tick(&mut self, dt_s: f32) {
-        let half_dt2 = 0.5 * dt_s * dt_s;
-        self.sample.x += self.sample.vx * dt_s + self.ax * half_dt2;
-        self.sample.z += self.sample.vz * dt_s + self.az * half_dt2;
-        self.sample.vx += self.ax * dt_s;
-        self.sample.vz += self.az * dt_s;
+        if abs_f32(self.omega) > 1e-4 {
+            let vx0 = self.sample.vx;
+            let vz0 = self.sample.vz;
+            let speed = sqrt_f32(vx0 * vx0 + vz0 * vz0);
+            let dtheta = self.omega * dt_s;
+            let c = cos_f32(dtheta);
+            let s = sin_f32(dtheta);
+            let rx = vx0 * c - vz0 * s;
+            let rz = vx0 * s + vz0 * c;
+            let scale = if speed > 1e-4 {
+                (speed + self.a_tan * dt_s).max(0.0) / speed
+            } else {
+                1.0
+            };
+            let vx1 = rx * scale;
+            let vz1 = rz * scale;
+            self.sample.x += 0.5 * (vx0 + vx1) * dt_s;
+            self.sample.z += 0.5 * (vz0 + vz1) * dt_s;
+            self.sample.vx = vx1;
+            self.sample.vz = vz1;
+        } else {
+            let half_dt2 = 0.5 * dt_s * dt_s;
+            self.sample.x += self.sample.vx * dt_s + self.ax * half_dt2;
+            self.sample.z += self.sample.vz * dt_s + self.az * half_dt2;
+            self.sample.vx += self.ax * dt_s;
+            self.sample.vz += self.az * dt_s;
+        }
     }
 
     fn step_n_ticks(&self, steps: u32, dt_s: f32) -> Self {
@@ -460,27 +486,55 @@ impl PredictorKinematics {
     ) -> Self {
         let decoded = decode_grounded_delta_pose(&self.sample, bytes, grounded);
         let elapsed_ticks = tick.saturating_sub(self.last_pose_tick);
-        let (ax, az) = if elapsed_ticks > 0 && dt_s > 0.0 {
+        let (ax, az, omega, a_tan) = if elapsed_ticks > 0 && dt_s > 0.0 {
             let dt_elapsed = (elapsed_ticks as f32) * dt_s;
-            (
-                clamp_f32(
-                    (decoded.vx - self.anchor_vx) / dt_elapsed,
+            let sp_prev = sqrt_f32(self.anchor_vx * self.anchor_vx + self.anchor_vz * self.anchor_vz);
+            let sp_now = sqrt_f32(decoded.vx * decoded.vx + decoded.vz * decoded.vz);
+            let dtheta = if sp_prev > 0.25 && sp_now > 0.25 {
+                wrap_angle_rad(
+                    atan2_f32(decoded.vz, decoded.vx)
+                        - atan2_f32(self.anchor_vz, self.anchor_vx),
+                )
+            } else {
+                0.0
+            };
+            let cand_omega = clamp_f32(dtheta / dt_elapsed, -4.0, 4.0);
+            if sp_prev > 0.25
+                && sp_now > 0.25
+                && abs_f32(dtheta) <= 1.5
+                && abs_f32(cand_omega) > 0.02
+            {
+                let cand_a_tan = clamp_f32(
+                    (sp_now - sp_prev) / dt_elapsed,
                     -MAX_PREDICTOR_ACCEL_MPS2,
                     MAX_PREDICTOR_ACCEL_MPS2,
-                ),
-                clamp_f32(
-                    (decoded.vz - self.anchor_vz) / dt_elapsed,
-                    -MAX_PREDICTOR_ACCEL_MPS2,
-                    MAX_PREDICTOR_ACCEL_MPS2,
-                ),
-            )
+                );
+                (0.0, 0.0, cand_omega, cand_a_tan)
+            } else {
+                (
+                    clamp_f32(
+                        (decoded.vx - self.anchor_vx) / dt_elapsed,
+                        -MAX_PREDICTOR_ACCEL_MPS2,
+                        MAX_PREDICTOR_ACCEL_MPS2,
+                    ),
+                    clamp_f32(
+                        (decoded.vz - self.anchor_vz) / dt_elapsed,
+                        -MAX_PREDICTOR_ACCEL_MPS2,
+                        MAX_PREDICTOR_ACCEL_MPS2,
+                    ),
+                    0.0,
+                    0.0,
+                )
+            }
         } else {
-            (0.0, 0.0)
+            (0.0, 0.0, 0.0, 0.0)
         };
         Self {
             sample: decoded,
             ax,
             az,
+            omega,
+            a_tan,
             anchor_vx: decoded.vx,
             anchor_vz: decoded.vz,
             last_pose_tick: tick,
@@ -497,6 +551,8 @@ impl PredictorKinematics {
             sample,
             ax: 0.0,
             az: 0.0,
+            omega: 0.0,
+            a_tan: 0.0,
             anchor_vx: sample.vx,
             anchor_vz: sample.vz,
             last_pose_tick: tick,
@@ -856,6 +912,7 @@ pub struct Codec4Session {
     last_decoded_tick: Option<u32>,
     pub grounded_delta_count: u64,
     pub escape_pose_count: u64,
+    pub last_encoded_body_bytes: usize,
 }
 
 enum ParsedPose {
@@ -1347,6 +1404,7 @@ impl Codec4Session {
             }
         }
 
+        self.last_encoded_body_bytes = body_records.len();
         Ok(total_len)
     }
 
@@ -1552,6 +1610,71 @@ impl Codec4Session {
             bursts,
             occupancy,
         })
+    }
+
+    pub fn has_decoded_pose(&self, body_id: u16) -> bool {
+        self.rx_anchor_kinematics.contains_key(&body_id)
+    }
+
+    pub fn acked_or_pending_aim(&self, body_id: u16) -> Option<(f32, f32)> {
+        let acked = self.acked_aim.get(&body_id).copied();
+        let acked_tick = acked.map(|(t, _)| t);
+        for (&sent_tick, snap) in self.pending_sent.iter().rev() {
+            if acked_tick.is_some_and(|t| sent_tick <= t) {
+                break;
+            }
+            if let Some(aim) = snap.bodies.get(&body_id).and_then(|u| u.aim) {
+                return Some(aim);
+            }
+        }
+        acked.map(|(_, aim)| aim)
+    }
+
+    pub fn predicted_pose_error_m(
+        &self,
+        tick: u32,
+        dt_s: f32,
+        body_id: u16,
+        target: &BodyStateSample,
+    ) -> (f32, bool) {
+        let acked = self.acked_kinematics.get(&body_id).copied();
+        let acked_pose_tick = acked.map(|k| k.last_pose_tick);
+        let mut newest = acked;
+        for (&sent_tick, snap) in self.pending_sent.iter().rev() {
+            if acked_pose_tick.is_some_and(|t| sent_tick <= t) {
+                break;
+            }
+            if let Some((kin, _)) = snap.bodies.get(&body_id).and_then(|u| u.pose) {
+                newest = Some(kin);
+                break;
+            }
+        }
+        let Some(kin) = newest else {
+            return (f32::INFINITY, true);
+        };
+        let pred = kin.step_n_ticks(tick.saturating_sub(kin.last_pose_tick), dt_s);
+        (
+            target.position_error_m(&pred.sample),
+            target.grounded != pred.sample.grounded,
+        )
+    }
+
+    pub fn step_unobserved_tick(&mut self, front_tick: u32, dt_s: f32) {
+        let next_front = self
+            .last_decoded_tick
+            .map_or(front_tick, |prev| prev.max(front_tick));
+        self.last_decoded_tick = Some(next_front);
+        for (&body_id, &anchor) in &self.rx_anchor_kinematics {
+            let steps = next_front.saturating_sub(anchor.last_pose_tick);
+            let mut eval = anchor.step_n_ticks(steps, dt_s);
+            if let Some(&(ay, ap)) = self.rx_aim.get(&body_id) {
+                eval.sample.yaw = ay;
+                eval.sample.pitch = ap;
+            }
+            self.rx_kinematics.insert(body_id, eval);
+            let state = self.predictors.entry(body_id).or_default();
+            state.last = eval.sample;
+        }
     }
 }
 
