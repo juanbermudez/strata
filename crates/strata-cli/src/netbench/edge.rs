@@ -275,6 +275,58 @@ fn queue_repairs_from_outcome(
     queued
 }
 
+struct FanoutAccounting<'a> {
+    in_measure: bool,
+    encode_s: &'a mut f64,
+    send_s: &'a mut f64,
+    client_tx_bytes: &'a mut u64,
+    client_tx_dgrams: &'a mut u64,
+    send_errors: &'a mut u64,
+    max_datagram_bytes: &'a mut usize,
+}
+
+fn fanout_all_peers(
+    splitter: &EdgeSimulcastSplitter,
+    client_sock: &UdpSocket,
+    peers: &mut BTreeMap<u32, SimulcastClientPeer>,
+    acct: &mut FanoutAccounting<'_>,
+) {
+    let limit = if splitter.max_seats > 0 {
+        splitter.max_seats
+    } else {
+        peers.len()
+    };
+    for peer in peers.values_mut().take(limit) {
+        let t_enc = Instant::now();
+        let fanout_res = splitter.fanout_datagrams_for_seat(&mut peer.observer);
+        if acct.in_measure {
+            *acct.encode_s += t_enc.elapsed().as_secs_f64();
+        }
+        if let Ok(datagrams) = fanout_res {
+            for fanout in datagrams {
+                if fanout.datagram.len() > *acct.max_datagram_bytes {
+                    *acct.max_datagram_bytes = fanout.datagram.len();
+                }
+                let t_snd = Instant::now();
+                match client_sock.send_to(&fanout.datagram, peer.addr) {
+                    Ok(sent_n) => {
+                        if acct.in_measure {
+                            *acct.client_tx_bytes += sent_n as u64;
+                            *acct.client_tx_dgrams += 1;
+                        }
+                    }
+                    Err(_) => {
+                        *acct.send_errors += 1;
+                    }
+                }
+                if acct.in_measure {
+                    *acct.send_s += t_snd.elapsed().as_secs_f64();
+                }
+            }
+        }
+    }
+}
+
 fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, String> {
     let salt = derive_run_salt(psk);
     let edge_key = derive_edge_key(psk);
@@ -311,7 +363,6 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
 
     let mut recv_buf = [0u8; MAX_DATAGRAM_LEN + 64];
     let mut plain_buf = Vec::new();
-    let mut scratch_dgram = Vec::with_capacity(MAX_DATAGRAM_LEN);
     let mut current_tick_slices: Vec<Vec<u8>> = Vec::new();
 
     let tick_dt = Duration::from_secs_f64(1.0 / 30.0);
@@ -398,38 +449,21 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                                                     current_tick_slices.clone(),
                                                 );
                                             }
-                                            for peer in peers.values_mut() {
-                                                let t_enc = Instant::now();
-                                                let fanout_res = splitter.fanout_for_seat(
-                                                    &mut peer.observer,
-                                                    &mut scratch_dgram,
-                                                );
-                                                if in_measure {
-                                                    encode_s += t_enc.elapsed().as_secs_f64();
-                                                }
-                                                if let Ok(fanout) = fanout_res {
-                                                    if fanout.datagram.len() > max_datagram_bytes {
-                                                        max_datagram_bytes = fanout.datagram.len();
-                                                    }
-                                                    let t_snd = Instant::now();
-                                                    match client_sock
-                                                        .send_to(&fanout.datagram, peer.addr)
-                                                    {
-                                                        Ok(sent_n) => {
-                                                            if in_measure {
-                                                                client_tx_bytes += sent_n as u64;
-                                                                client_tx_dgrams += 1;
-                                                            }
-                                                        }
-                                                        Err(_) => {
-                                                            send_errors += 1;
-                                                        }
-                                                    }
-                                                    if in_measure {
-                                                        send_s += t_snd.elapsed().as_secs_f64();
-                                                    }
-                                                }
-                                            }
+                                            let mut acct = FanoutAccounting {
+                                                in_measure,
+                                                encode_s: &mut encode_s,
+                                                send_s: &mut send_s,
+                                                client_tx_bytes: &mut client_tx_bytes,
+                                                client_tx_dgrams: &mut client_tx_dgrams,
+                                                send_errors: &mut send_errors,
+                                                max_datagram_bytes: &mut max_datagram_bytes,
+                                            };
+                                            fanout_all_peers(
+                                                &splitter,
+                                                &client_sock,
+                                                &mut peers,
+                                                &mut acct,
+                                            );
                                             last_fanned_tick = prev_tick;
                                             if in_measure {
                                                 ticks_published_post += 1;
@@ -797,6 +831,16 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
             if !current_tick_slices.is_empty() && !cfg.no_repair {
                 history.record_tick(current_host_tick, current_tick_slices.clone());
             }
+            let mut acct = FanoutAccounting {
+                in_measure,
+                encode_s: &mut encode_s,
+                send_s: &mut send_s,
+                client_tx_bytes: &mut client_tx_bytes,
+                client_tx_dgrams: &mut client_tx_dgrams,
+                send_errors: &mut send_errors,
+                max_datagram_bytes: &mut max_datagram_bytes,
+            };
+            fanout_all_peers(&splitter, &client_sock, &mut peers, &mut acct);
             last_fanned_tick = current_host_tick;
         }
 
@@ -807,33 +851,6 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
         }
 
         for peer in peers.values_mut() {
-            if should_fanout {
-                let t_enc = Instant::now();
-                let fanout_res = splitter.fanout_for_seat(&mut peer.observer, &mut scratch_dgram);
-                if in_measure {
-                    encode_s += t_enc.elapsed().as_secs_f64();
-                }
-                if let Ok(fanout) = fanout_res {
-                    if fanout.datagram.len() > max_datagram_bytes {
-                        max_datagram_bytes = fanout.datagram.len();
-                    }
-                    let t_snd = Instant::now();
-                    match client_sock.send_to(&fanout.datagram, peer.addr) {
-                        Ok(n) => {
-                            if in_measure {
-                                client_tx_bytes += n as u64;
-                                client_tx_dgrams += 1;
-                            }
-                        }
-                        Err(_) => {
-                            send_errors += 1;
-                        }
-                    }
-                    if in_measure {
-                        send_s += t_snd.elapsed().as_secs_f64();
-                    }
-                }
-            }
             for rep in peer.pending_repairs.drain(..) {
                 let t_snd = Instant::now();
                 match client_sock.send_to(&rep, peer.addr) {
@@ -926,14 +943,16 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
         if !current_tick_slices.is_empty() && !cfg.no_repair {
             history.record_tick(final_host_tick, current_tick_slices.clone());
         }
-        for peer in peers.values_mut() {
-            if let Ok(fanout) = splitter.fanout_for_seat(&mut peer.observer, &mut scratch_dgram) {
-                if fanout.datagram.len() > max_datagram_bytes {
-                    max_datagram_bytes = fanout.datagram.len();
-                }
-                let _ = client_sock.send_to(&fanout.datagram, peer.addr);
-            }
-        }
+        let mut acct = FanoutAccounting {
+            in_measure: false,
+            encode_s: &mut encode_s,
+            send_s: &mut send_s,
+            client_tx_bytes: &mut client_tx_bytes,
+            client_tx_dgrams: &mut client_tx_dgrams,
+            send_errors: &mut send_errors,
+            max_datagram_bytes: &mut max_datagram_bytes,
+        };
+        fanout_all_peers(&splitter, &client_sock, &mut peers, &mut acct);
     }
 
     if !cfg.no_repair {

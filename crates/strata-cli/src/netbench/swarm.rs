@@ -17,7 +17,7 @@ use strata_net::wire_v2::{
     NonceDirection, PacketNumberWindow, RepairDataPayload, RepairReqEntry, RepairReqPayload,
     SessionKeys, V2PacketKind, WireV2Error, V2_HEADER_LEN,
 };
-use strata_server::edge::{decode_edge_fanout_payload, SealedInputBatch};
+use strata_server::edge::{decode_edge_fanout_part, SealedInputBatch};
 
 use crate::{
     compute_keyframe_digest, configure_udp_buffers, decode_control_pong, derive_edge_key,
@@ -257,9 +257,14 @@ struct ClientSocketState {
     history_inputs: [CompactInput8B; MAX_REDUNDANCY],
     ul_channel: Option<GilbertElliottChannel>,
     dl_channel: Option<GilbertElliottChannel>,
+    is_edge_simulcast: bool,
     received_ticks: BTreeMap<u32, u64>,
+    edge_repair_parts: BTreeMap<u32, u64>,
+    completed_ticks: BTreeSet<u32>,
     missing_ticks: BTreeMap<u32, Instant>,
+    first_tick: Option<u32>,
     highest_tick: Option<u32>,
+    highest_complete_tick: Option<u32>,
     confirmed_tick: u32,
     last_confirmed_progress_tick: u32,
     stall_ticks_max: u64,
@@ -268,8 +273,15 @@ struct ClientSocketState {
 }
 
 impl ClientSocketState {
-    fn record_tick_part(&mut self, tick: u32, part_idx: u8, total_parts: u8) -> bool {
-        let mask = self.received_ticks.entry(tick).or_insert(0);
+    fn mark_part_complete(
+        map: &mut BTreeMap<u32, u64>,
+        completed_ticks: &mut BTreeSet<u32>,
+        highest_complete_tick: &mut Option<u32>,
+        tick: u32,
+        part_idx: u8,
+        total_parts: u8,
+    ) -> bool {
+        let mask = map.entry(tick).or_insert(0);
         if part_idx < 64 {
             *mask |= 1u64 << part_idx;
         }
@@ -279,11 +291,56 @@ impl ClientSocketState {
             (1u64 << total_parts.max(1)) - 1
         };
         let complete = (*mask & full_mask) == full_mask;
-        if complete && self.received_ticks.len() > 256 {
+        if complete {
+            completed_ticks.insert(tick);
+            *highest_complete_tick = Some(highest_complete_tick.map_or(tick, |p| p.max(tick)));
             let oldest_keep = tick.saturating_sub(200);
-            self.received_ticks.retain(|&t, _| t >= oldest_keep);
+            if map.len() > 256 {
+                map.retain(|&t, _| t >= oldest_keep);
+            }
+            if completed_ticks.len() > 256 {
+                completed_ticks.retain(|&t| t >= oldest_keep);
+            }
         }
         complete
+    }
+
+    fn record_tick_part(&mut self, tick: u32, part_idx: u8, total_parts: u8) -> bool {
+        Self::mark_part_complete(
+            &mut self.received_ticks,
+            &mut self.completed_ticks,
+            &mut self.highest_complete_tick,
+            tick,
+            part_idx,
+            total_parts,
+        )
+    }
+
+    fn record_edge_repair_part(&mut self, tick: u32, part_idx: u8, total_parts: u8) -> bool {
+        Self::mark_part_complete(
+            &mut self.edge_repair_parts,
+            &mut self.completed_ticks,
+            &mut self.highest_complete_tick,
+            tick,
+            part_idx,
+            total_parts,
+        )
+    }
+
+    fn held_parts_mask_for_repair(&self, tick: u32) -> u64 {
+        if self.is_edge_simulcast {
+            self.edge_repair_parts.get(&tick).copied().unwrap_or(0)
+        } else {
+            self.received_ticks.get(&tick).copied().unwrap_or(0)
+        }
+    }
+
+    fn is_missing_repair_due(&self, tick: u32, detected_at: Instant) -> bool {
+        let hi = self.highest_tick.unwrap_or(0);
+        if tick < hi || !self.received_ticks.contains_key(&tick) {
+            return true;
+        }
+        detected_at.elapsed() >= Duration::from_millis(15)
     }
 
     fn note_tick_seen(
@@ -298,8 +355,10 @@ impl ClientSocketState {
                 let span = (tick - prev_hi - 1).min(64);
                 for offset in 1..=span {
                     let missing = prev_hi + offset;
-                    if !self.received_ticks.contains_key(&missing) {
-                        self.missing_ticks.entry(missing).or_insert(now);
+                    if !self.completed_ticks.contains(&missing)
+                        && !self.missing_ticks.contains_key(&missing)
+                    {
+                        self.missing_ticks.insert(missing, now);
                         if in_measure {
                             *seq_gaps_pre_repair += 1;
                         }
@@ -310,8 +369,9 @@ impl ClientSocketState {
                 self.highest_tick = Some(tick);
             }
         } else {
+            self.first_tick = Some(tick);
             self.highest_tick = Some(tick);
-            self.confirmed_tick = tick;
+            self.confirmed_tick = tick.saturating_sub(1);
             self.last_confirmed_progress_tick = tick;
         }
     }
@@ -321,7 +381,10 @@ impl ClientSocketState {
             return;
         }
         let mut advanced = false;
-        while self.received_ticks.contains_key(&self.confirmed_tick.saturating_add(1)) {
+        while self
+            .completed_ticks
+            .contains(&self.confirmed_tick.saturating_add(1))
+        {
             self.confirmed_tick = self.confirmed_tick.saturating_add(1);
             advanced = true;
         }
@@ -336,17 +399,33 @@ impl ClientSocketState {
     }
 
     fn build_ack_header(&self) -> Option<DownlinkRepairHeader> {
-        let hi = self.highest_tick?;
-        let min_tick = hi.saturating_sub(32);
-        let ack_mask = DownlinkRepairHeader::ack_mask_from_predicate(hi, min_tick, |t| {
-            self.received_ticks.contains_key(&t) && !self.missing_ticks.contains_key(&t)
+        let ack_tick = self.highest_complete_tick?;
+        let min_tick = ack_tick
+            .saturating_sub(32)
+            .max(self.first_tick.unwrap_or(1));
+        let ack_mask = DownlinkRepairHeader::ack_mask_from_predicate(ack_tick, min_tick, |t| {
+            self.completed_ticks.contains(&t)
         });
-        let oldest_missing = self.missing_ticks.keys().next().copied();
-        let parts_mask = oldest_missing
-            .and_then(|t| self.received_ticks.get(&t).copied())
-            .unwrap_or(u64::MAX);
+        let parts_mask = if ack_mask != u32::MAX {
+            let probe = DownlinkRepairHeader {
+                ack_tick,
+                ack_mask,
+                parts_mask: u64::MAX,
+            };
+            probe
+                .oldest_incomplete_tick()
+                .map_or(u64::MAX, |t| self.held_parts_mask_for_repair(t))
+        } else {
+            let next_tick = ack_tick.saturating_add(1);
+            match self.missing_ticks.get(&next_tick) {
+                Some(&detected_at) if self.is_missing_repair_due(next_tick, detected_at) => {
+                    self.held_parts_mask_for_repair(next_tick)
+                }
+                _ => u64::MAX,
+            }
+        };
         Some(DownlinkRepairHeader {
-            ack_tick: hi,
+            ack_tick,
             ack_mask,
             parts_mask,
         })
@@ -400,7 +479,9 @@ impl ClientSocketState {
         let hi = self.highest_tick.unwrap_or(0);
         let mut remaining = Vec::new();
         for oracle in self.pending_oracles.drain(..) {
-            let has_snap = self.tick_snapshots.contains_key(&oracle.oracle_net_tick);
+            let tick_complete = self.completed_ticks.contains(&oracle.oracle_net_tick);
+            let has_snap = self.tick_snapshots.contains_key(&oracle.oracle_net_tick)
+                && (!self.is_edge_simulcast || tick_complete);
             let awaiting_repair = self
                 .missing_ticks
                 .keys()
@@ -670,7 +751,7 @@ fn run_worker(
                 }
             }
 
-            let prev_hi = client.highest_tick;
+            let prev_hi_complete = client.highest_complete_tick;
             let mut rx_ctx = RxContext {
                 cfg: &cfg,
                 run_start,
@@ -682,10 +763,19 @@ fn run_worker(
             };
             drain_client_rx(client, &mut rx_ctx);
 
-            let tick_advanced = client.highest_tick != prev_hi;
+            let has_due_missing = client
+                .missing_ticks
+                .iter()
+                .any(|(&t, &detected_at)| client.is_missing_repair_due(t, detected_at));
+            let has_due_oracle = client.pending_oracles.iter().any(|o| {
+                !client.completed_ticks.contains(&o.oracle_net_tick)
+                    && o.received_at.elapsed() >= Duration::from_millis(45)
+            });
+            let tick_completed = client.highest_complete_tick != prev_hi_complete;
             let ack_due = cfg.wire_version == 2
-                && (tick_advanced
-                    || (local_tick % u64::from(ack_every) == 0 && !client.missing_ticks.is_empty()));
+                && (tick_completed
+                    || (local_tick % u64::from(ack_every) == 0
+                        && (has_due_missing || has_due_oracle)));
             if ack_due {
                 if let Some(ack_hdr) = client.build_ack_header() {
                     let pn = client.next_tx_pn;
@@ -716,10 +806,14 @@ fn run_worker(
                 }
 
                 if !cfg.no_repair {
-                    let mut req_ticks: BTreeSet<u32> =
-                        client.missing_ticks.keys().copied().collect();
+                    let mut req_ticks: BTreeSet<u32> = client
+                        .missing_ticks
+                        .iter()
+                        .filter(|&(&t, &detected_at)| client.is_missing_repair_due(t, detected_at))
+                        .map(|(&t, _)| t)
+                        .collect();
                     for oracle in &client.pending_oracles {
-                        if !client.received_ticks.contains_key(&oracle.oracle_net_tick)
+                        if !client.completed_ticks.contains(&oracle.oracle_net_tick)
                             && oracle.received_at.elapsed() >= Duration::from_millis(45)
                         {
                             req_ticks.insert(oracle.oracle_net_tick);
@@ -731,7 +825,7 @@ fn run_worker(
                             .take(8)
                             .map(|t| RepairReqEntry {
                                 tick: t,
-                                held_parts_mask: client.received_ticks.get(&t).copied().unwrap_or(0),
+                                held_parts_mask: client.held_parts_mask_for_repair(t),
                             })
                             .collect();
                         let req = RepairReqPayload { entries };
@@ -834,7 +928,7 @@ fn run_worker(
             for client in &mut clients {
                 let mut req_ticks: BTreeSet<u32> = client.missing_ticks.keys().copied().collect();
                 for oracle in &client.pending_oracles {
-                    if !client.received_ticks.contains_key(&oracle.oracle_net_tick) {
+                    if !client.completed_ticks.contains(&oracle.oracle_net_tick) {
                         req_ticks.insert(oracle.oracle_net_tick);
                     }
                 }
@@ -844,7 +938,7 @@ fn run_worker(
                         .take(8)
                         .map(|t| RepairReqEntry {
                             tick: t,
-                            held_parts_mask: client.received_ticks.get(&t).copied().unwrap_or(0),
+                            held_parts_mask: client.held_parts_mask_for_repair(t),
                         })
                         .collect();
                     let req = RepairReqPayload { entries };
@@ -961,12 +1055,15 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                 Ok(pkt) => {
                     let tick = pkt.base_tick.0 as u32;
                     client.note_tick_seen(tick, now, in_measure, &mut stats.seq_gaps_pre_repair);
+                    let was_complete = client.completed_ticks.contains(&tick);
                     if client.record_tick_part(tick, pkt.part, pkt.parts) {
                         client.missing_ticks.remove(&tick);
-                        client.advance_confirmed(tick);
-                        if in_measure {
+                        client.advance_confirmed(client.highest_tick.unwrap_or(tick));
+                        if in_measure && !was_complete {
                             stats.ticks_applied += 1;
                         }
+                    } else if !was_complete {
+                        client.missing_ticks.entry(tick).or_insert(now);
                     }
                 }
                 Err(_) => {
@@ -1031,12 +1128,15 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                 if let Ok(pkt) = RoomBundlePacket::decode(plain_buf) {
                     let tick = pkt.base_tick.0 as u32;
                     client.note_tick_seen(tick, now, in_measure, &mut stats.seq_gaps_pre_repair);
+                    let was_complete = client.completed_ticks.contains(&tick);
                     if client.record_tick_part(tick, pkt.part, pkt.parts) {
                         client.missing_ticks.remove(&tick);
-                        client.advance_confirmed(tick);
-                        if in_measure {
+                        client.advance_confirmed(client.highest_tick.unwrap_or(tick));
+                        if in_measure && !was_complete {
                             stats.ticks_applied += 1;
                         }
+                    } else if !was_complete {
+                        client.missing_ticks.entry(tick).or_insert(now);
                     }
                 } else {
                     if plain_buf.len() >= 4 {
@@ -1120,20 +1220,32 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                     }
                 }
             }
-            V2PacketKind::Layer => match decode_edge_fanout_payload(plain_buf) {
-                Ok((tick, records)) => {
+            V2PacketKind::Layer => match decode_edge_fanout_part(plain_buf) {
+                Ok((tick, part_idx, total_parts, records)) => {
+                    client.is_edge_simulcast = true;
                     client.note_tick_seen(tick, now, in_measure, &mut stats.seq_gaps_pre_repair);
-                    if client.record_tick_part(tick, 0, 1) {
-                        client.missing_ticks.remove(&tick);
-                        client.advance_confirmed(tick);
-                    }
                     let snap_entry = client.tick_snapshots.entry(tick).or_default();
                     for rec in &records {
-                        snap_entry.insert(rec.body_id, (rec.to_body(), Some(rec.layer)));
+                        let replace = match snap_entry.get(&rec.body_id) {
+                            Some(&(_, Some(existing))) => {
+                                rec.layer.quantum_m() <= existing.quantum_m()
+                            }
+                            _ => true,
+                        };
+                        if replace {
+                            snap_entry.insert(rec.body_id, (rec.to_body(), Some(rec.layer)));
+                        }
                     }
                     client.prune_tick_snapshots();
-                    if in_measure {
-                        stats.ticks_applied += 1;
+                    let was_complete = client.completed_ticks.contains(&tick);
+                    if client.record_tick_part(tick, part_idx, total_parts) {
+                        client.missing_ticks.remove(&tick);
+                        client.advance_confirmed(client.highest_tick.unwrap_or(tick));
+                        if in_measure && !was_complete {
+                            stats.ticks_applied += 1;
+                        }
+                    } else if !was_complete {
+                        client.missing_ticks.entry(tick).or_insert(now);
                     }
                 }
                 Err(_) => {
@@ -1146,10 +1258,19 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                     } else if let Ok((layer, slice_tick, records)) =
                         decode_simulcast_slice(&rep.data)
                     {
+                        client.is_edge_simulcast = true;
                         let target_tick = if slice_tick > 0 { slice_tick } else { rep.tick };
                         let snap_entry = client.tick_snapshots.entry(target_tick).or_default();
                         for rec in &records {
-                            snap_entry.insert(rec.body_id, (rec.to_body(), Some(layer)));
+                            let replace = match snap_entry.get(&rec.body_id) {
+                                Some(&(_, Some(existing))) => {
+                                    layer.quantum_m() <= existing.quantum_m()
+                                }
+                                _ => true,
+                            };
+                            if replace {
+                                snap_entry.insert(rec.body_id, (rec.to_body(), Some(layer)));
+                            }
                         }
                         client.prune_tick_snapshots();
                     } else {
@@ -1214,7 +1335,15 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                             }
                         }
                     }
-                    if client.record_tick_part(rep.tick, rep.part_idx, rep.total_parts) {
+                    let was_complete = client.completed_ticks.contains(&rep.tick);
+                    let tick_complete = if client.is_edge_simulcast {
+                        client.record_edge_repair_part(rep.tick, rep.part_idx, rep.total_parts)
+                    } else {
+                        client.record_tick_part(rep.tick, rep.part_idx, rep.total_parts)
+                    };
+                    if tick_complete {
+                        client.highest_tick =
+                            Some(client.highest_tick.map_or(rep.tick, |h| h.max(rep.tick)));
                         if let Some(detected_at) = client.missing_ticks.remove(&rep.tick) {
                             stats.repairs_received += 1;
                             if detected_at.elapsed() > Duration::from_millis(500) {
@@ -1225,6 +1354,9 @@ fn drain_client_rx(client: &mut ClientSocketState, ctx: &mut RxContext<'_>) {
                             client.pre_gap_sessions.clear();
                         }
                         client.advance_confirmed(client.highest_tick.unwrap_or(rep.tick));
+                        if in_measure && !was_complete {
+                            stats.ticks_applied += 1;
+                        }
                     }
                 }
                 Err(_) => {
@@ -1367,9 +1499,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     history_inputs: [CompactInput8B::NEUTRAL; MAX_REDUNDANCY],
                     ul_channel: ul_ch,
                     dl_channel: dl_ch,
+                    is_edge_simulcast: false,
                     received_ticks: BTreeMap::new(),
+                    edge_repair_parts: BTreeMap::new(),
+                    completed_ticks: BTreeSet::new(),
                     missing_ticks: BTreeMap::new(),
+                    first_tick: None,
                     highest_tick: None,
+                    highest_complete_tick: None,
                     confirmed_tick: 0,
                     last_confirmed_progress_tick: 0,
                     stall_ticks_max: 0,

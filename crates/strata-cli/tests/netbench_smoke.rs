@@ -829,6 +829,222 @@ fn smoke_edge_simulcast_forged_tamper_and_ground_truth() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn smoke_edge_simulcast_multipart_128_bodies_fanout() {
+    let dir = temp_test_dir("edge-simulcast-128");
+    let psk = write_psk(&dir);
+    let edge_client_port = pick_free_udp_port();
+    let edge_host_port = pick_free_udp_port();
+    let srv_bind_port = pick_free_udp_port();
+    let swarm_sockets = 16u16;
+    let swarm_base_port = pick_contiguous_port_range(swarm_sockets);
+
+    let edge_client_addr = format!("127.0.0.1:{edge_client_port}");
+    let edge_host_addr = format!("127.0.0.1:{edge_host_port}");
+    let srv_bind_addr = format!("127.0.0.1:{srv_bind_port}");
+
+    let edge_report = dir.join("edge-B-r1.json");
+    let srv_report = dir.join("server-B-r1.json");
+    let swm_report = dir.join("swarm-B-r1.json");
+
+    let mut edge = Command::new(bin_path())
+        .args([
+            "edge",
+            "--client-bind",
+            &edge_client_addr,
+            "--host-bind",
+            &edge_host_addr,
+            "--max-seats",
+            "128",
+            "--mode",
+            "simulcast",
+            "--wire-version",
+            "2",
+            "--psk-file",
+            psk.to_str().expect("psk"),
+            "--duration-s",
+            "4",
+            "--warmup-s",
+            "0",
+            "--scenario",
+            "a128-edge",
+            "--side",
+            "B",
+            "--run-index",
+            "1",
+            "--report",
+            edge_report.to_str().expect("edge report"),
+        ])
+        .spawn()
+        .expect("spawn edge");
+
+    thread::sleep(Duration::from_millis(100));
+
+    let mut srv = Command::new(bin_path())
+        .args([
+            "server",
+            "--authority",
+            "server",
+            "--transport",
+            "edge",
+            "--edge",
+            &edge_host_addr,
+            "--bind",
+            &srv_bind_addr,
+            "--walkers",
+            "128",
+            "--encoder-workers",
+            "2",
+            "--sim-hz",
+            "60",
+            "--net-hz",
+            "30",
+            "--uplink-cap-mbps",
+            "5.0",
+            "--psk-file",
+            psk.to_str().expect("psk"),
+            "--seed",
+            "42",
+            "--duration-s",
+            "4",
+            "--warmup-s",
+            "0",
+            "--scenario",
+            "a128-edge",
+            "--side",
+            "B",
+            "--run-index",
+            "1",
+            "--report",
+            srv_report.to_str().expect("srv report"),
+        ])
+        .spawn()
+        .expect("spawn edge host server");
+
+    thread::sleep(Duration::from_millis(100));
+
+    let swm_status = Command::new(bin_path())
+        .args([
+            "swarm",
+            "--target",
+            &edge_client_addr,
+            "--sockets",
+            &swarm_sockets.to_string(),
+            "--bind-ip",
+            "127.0.0.1",
+            "--base-port",
+            &swarm_base_port.to_string(),
+            "--threads",
+            "2",
+            "--forged-host-inputs",
+            "10",
+            "--tamper",
+            "10",
+            "--loss",
+            "ge:p=0.0068,r=0.333,h=0,k=1",
+            "--loss-dir",
+            "both",
+            "--psk-file",
+            psk.to_str().expect("psk"),
+            "--seed",
+            "11",
+            "--duration-s",
+            "4",
+            "--warmup-s",
+            "0",
+            "--scenario",
+            "a128-edge",
+            "--side",
+            "B",
+            "--run-index",
+            "1",
+            "--report",
+            swm_report.to_str().expect("swm report"),
+        ])
+        .status()
+        .expect("run edge swarm");
+    assert!(swm_status.success(), "edge swarm failed");
+    assert!(srv.wait().expect("wait server").success(), "server failed");
+    assert!(edge.wait().expect("wait edge").success(), "edge failed");
+
+    let edge_json = read_json(&edge_report);
+    let srv_json = read_json(&srv_report);
+    let swm_json = read_json(&swm_report);
+    assert_has_all_seven_questions(&edge_json);
+    assert_has_all_seven_questions(&srv_json);
+    assert_has_all_seven_questions(&swm_json);
+
+    let edge_sent = edge_json["question7_happened"]["datagrams_sent"]
+        .as_u64()
+        .unwrap_or(0);
+    let edge_repairs = edge_json["question4_errors"]["repairs_served"]
+        .as_u64()
+        .unwrap_or(0);
+    let edge_ticks = edge_json["question7_happened"]["ticks_published"]
+        .as_u64()
+        .unwrap_or(0);
+    let fanout_dgrams = edge_sent.saturating_sub(edge_repairs);
+    let body_set_single_mtu = edge_ticks * u64::from(swarm_sockets);
+    assert!(edge_ticks > 0, "expected published edge ticks");
+    assert!(
+        fanout_dgrams > body_set_single_mtu,
+        "expected multi-part edge fanout datagrams ({fanout_dgrams}) > single-MTU bound ({body_set_single_mtu})"
+    );
+    assert!(
+        edge_json["question3_limits"]["max_datagram_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            <= 1200
+    );
+    assert!(
+        swm_json["question3_limits"]["max_datagram_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            <= 1200
+    );
+
+    assert_eq!(swm_json["question4_errors"]["forged_batches_sent"], 10);
+    assert!(
+        srv_json["question4_errors"]["forged_batches_rejected"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 10
+    );
+    assert_eq!(srv_json["question4_errors"]["forged_inputs_accepted"], 0);
+    assert_eq!(swm_json["question4_errors"]["forged_inputs_accepted"], 0);
+    assert_eq!(swm_json["question4_errors"]["forged_batches_rejected"], 10);
+
+    assert_eq!(swm_json["question4_errors"]["tamper_sent"], 10);
+    assert_eq!(edge_json["question4_errors"]["tamper_rejected"], 10);
+    assert_eq!(srv_json["question4_errors"]["aead_clean_failures"], 0);
+    assert_eq!(swm_json["question4_errors"]["aead_clean_failures"], 0);
+    assert_eq!(swm_json["question4_errors"]["decode_errors"], 0);
+    assert_eq!(swm_json["question4_errors"]["gaps_over_500ms"], 0);
+    assert_eq!(swm_json["question4_errors"]["seq_gaps_post_repair"], 0);
+    assert_eq!(swm_json["question4_errors"]["keyframe_hash_mismatches"], 0);
+    assert_eq!(srv_json["question4_errors"]["keyframe_hash_mismatches"], 0);
+
+    let checked = swm_json["question7_happened"]["reconstruction_samples_checked"]
+        .as_u64()
+        .unwrap_or(0);
+    let within_eps_pct = swm_json["question7_happened"]["reconstruction_within_eps_pct"]
+        .as_f64()
+        .unwrap_or(0.0);
+    assert!(checked > 0, "expected reconstruction samples checked");
+    assert!(
+        within_eps_pct >= 99.9,
+        "expected reconstruction_within_eps_pct >= 99.9, got {within_eps_pct} (checked={checked})"
+    );
+    assert!(
+        swm_json["question7_happened"]["state_checksums_matched"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn write_server_only_direct_run(
     dir: &Path,
     scenario: &str,
