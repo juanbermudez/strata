@@ -18,8 +18,8 @@ const AOI_MID_MAX_M: f32 = 350.0;
 const AOI_FAR_MAX_M: f32 = 1200.0;
 const AOI_NEAR_COUNT: usize = 12;
 const AOI_MID_COUNT: usize = 24;
-const AOI_NEAR_RATE: f32 = 10.0 / 30.0;
-const AOI_MID_RATE: f32 = 3.0 / 30.0;
+const AOI_NEAR_RATE: f32 = 4.0 / 30.0;
+const AOI_MID_RATE: f32 = 1.5 / 30.0;
 const AOI_FAR_RATE: f32 = 0.5 / 30.0;
 const MAX_BODIES_PER_DATAGRAM: usize = 48;
 
@@ -161,7 +161,7 @@ fn encode_recipient(
             recipient
                 .codec4
                 .predicted_pose_error_m(tick, dt_s, body_id, &sample);
-        if grounded_changed || pred_err > 0.85 * eps {
+        if grounded_changed || pred_err > eps {
             if !scheduled {
                 if let Some((ay, ap)) = recipient.codec4.acked_or_pending_aim(body_id) {
                     sample.yaw = ay;
