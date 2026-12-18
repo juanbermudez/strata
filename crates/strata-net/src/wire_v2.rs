@@ -1,11 +1,19 @@
 use alloc::vec::Vec;
 use strata_core::Pcg32;
 
+use crate::crypto::{aead_open_in_place, aead_seal_in_place, derive_key, TAG_LEN};
+
 pub const WIRE_V2_VERSION: u8 = 2;
 pub const V2_HEADER_LEN: usize = 8;
 pub const V2_ENVELOPE_OVERHEAD: usize = 24;
 pub const V2_MAX_PLAINTEXT_LEN: usize = 1176;
 pub const MAX_HISTORY_TICKS: usize = 128;
+pub const DOWNLINK_REPAIR_HEADER_LEN: usize = 16;
+
+const PN24_WINDOW: u64 = 1u64 << 24;
+const PN24_HALF_WINDOW: u64 = 1u64 << 23;
+const PN24_MASK: u64 = PN24_WINDOW - 1;
+const MAX_PARTS_PER_TICK: usize = 64;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +26,22 @@ pub enum V2PacketKind {
     Keyframe = 6,
     Layer = 7,
     Control = 8,
+}
+
+impl V2PacketKind {
+    pub fn from_u8(raw: u8) -> Result<Self, WireV2Error> {
+        match raw {
+            1 => Ok(Self::Input),
+            2 => Ok(Self::Bundle),
+            3 => Ok(Self::Ack),
+            4 => Ok(Self::RepairReq),
+            5 => Ok(Self::RepairData),
+            6 => Ok(Self::Keyframe),
+            7 => Ok(Self::Layer),
+            8 => Ok(Self::Control),
+            other => Err(WireV2Error::BadKind(other)),
+        }
+    }
 }
 
 #[repr(u32)]
@@ -47,7 +71,7 @@ pub struct V2Header {
     pub pn: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionKeys {
     pub c2s: [u8; 32],
     pub s2c: [u8; 32],
@@ -56,19 +80,102 @@ pub struct SessionKeys {
 }
 
 impl SessionKeys {
-    pub fn from_psk(psk: &[u8; 32], _salt: &[u8; 16], _conn_id: u32) -> Self {
+    pub fn from_psk(psk: &[u8; 32], salt: &[u8; 16], conn_id: u32) -> Self {
         Self {
-            c2s: *psk,
-            s2c: *psk,
-            e2h: *psk,
-            h2e: *psk,
+            c2s: derive_key(psk, salt, conn_id, b"c2s"),
+            s2c: derive_key(psk, salt, conn_id, b"s2c"),
+            e2h: derive_key(psk, salt, conn_id, b"e2h"),
+            h2e: derive_key(psk, salt, conn_id, b"h2e"),
+        }
+    }
+
+    pub fn key_for(&self, dir: NonceDirection) -> &[u8; 32] {
+        match dir {
+            NonceDirection::ClientToServer => &self.c2s,
+            NonceDirection::ServerToClient => &self.s2c,
+            NonceDirection::EdgeToHost => &self.e2h,
+            NonceDirection::HostToEdge => &self.h2e,
         }
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PacketNumberWindow {
     pub highest: u64,
+    initialized: bool,
+    replay_bitmap: u64,
+}
+
+impl PacketNumberWindow {
+    pub const fn new() -> Self {
+        Self {
+            highest: 0,
+            initialized: false,
+            replay_bitmap: 0,
+        }
+    }
+
+    pub const fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    pub fn expand_pn24(&self, pn24: u32) -> u64 {
+        let truncated = u64::from(pn24 & 0x00ff_ffff);
+        if !self.initialized {
+            return truncated;
+        }
+        let expected = self.highest.saturating_add(1);
+        let mut candidate = (expected & !PN24_MASK) | truncated;
+        if candidate.saturating_add(PN24_HALF_WINDOW) <= expected
+            && candidate <= u64::MAX - PN24_WINDOW
+        {
+            candidate += PN24_WINDOW;
+        } else if candidate > expected.saturating_add(PN24_HALF_WINDOW) && candidate >= PN24_WINDOW
+        {
+            candidate -= PN24_WINDOW;
+        }
+        candidate
+    }
+
+    pub fn check(&self, pn: u64) -> Result<(), WireV2Error> {
+        if !self.initialized || pn > self.highest {
+            return Ok(());
+        }
+        let diff = self.highest - pn;
+        if diff >= 64 || ((self.replay_bitmap >> diff) & 1) != 0 {
+            return Err(WireV2Error::ReplayOrStale);
+        }
+        Ok(())
+    }
+
+    pub fn commit(&mut self, pn: u64) {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest = pn;
+            self.replay_bitmap = 1;
+            return;
+        }
+        if pn > self.highest {
+            let shift = pn - self.highest;
+            self.replay_bitmap = if shift >= 64 {
+                1
+            } else {
+                (self.replay_bitmap << shift) | 1
+            };
+            self.highest = pn;
+        } else {
+            let diff = self.highest - pn;
+            if diff < 64 {
+                self.replay_bitmap |= 1u64 << diff;
+            }
+        }
+    }
+
+    pub fn accept(&mut self, pn: u64) -> Result<(), WireV2Error> {
+        self.check(pn)?;
+        self.commit(pn);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,27 +185,248 @@ pub struct DownlinkRepairHeader {
     pub parts_mask: u64,
 }
 
+impl DownlinkRepairHeader {
+    pub fn to_bytes(&self) -> [u8; DOWNLINK_REPAIR_HEADER_LEN] {
+        let mut out = [0u8; DOWNLINK_REPAIR_HEADER_LEN];
+        out[0..4].copy_from_slice(&self.ack_tick.to_le_bytes());
+        out[4..8].copy_from_slice(&self.ack_mask.to_le_bytes());
+        out[8..16].copy_from_slice(&self.parts_mask.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WireV2Error> {
+        if bytes.len() < DOWNLINK_REPAIR_HEADER_LEN {
+            return Err(WireV2Error::Truncated);
+        }
+        Ok(Self {
+            ack_tick: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            ack_mask: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            parts_mask: u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]),
+        })
+    }
+
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, WireV2Error> {
+        if out.len() < DOWNLINK_REPAIR_HEADER_LEN {
+            return Err(WireV2Error::BufferTooSmall);
+        }
+        out[..DOWNLINK_REPAIR_HEADER_LEN].copy_from_slice(&self.to_bytes());
+        Ok(DOWNLINK_REPAIR_HEADER_LEN)
+    }
+
+    pub fn acks_tick(&self, tick: u32) -> bool {
+        if tick == self.ack_tick {
+            return true;
+        }
+        if tick < self.ack_tick {
+            let delta = self.ack_tick - 1 - tick;
+            if delta < 32 {
+                return ((self.ack_mask >> delta) & 1) != 0;
+            }
+        }
+        false
+    }
+
+    pub fn missing_parts_mask(expected_parts: u8, received_mask: u64) -> u64 {
+        let clamped = expected_parts.min(MAX_PARTS_PER_TICK as u8);
+        let full = if clamped == 64 {
+            u64::MAX
+        } else {
+            (1u64 << clamped) - 1
+        };
+        full & !received_mask
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RepairOutcome {
     Parts(Vec<Vec<u8>>),
     ExpiredNeedsKeyframe { oldest_retained: u32 },
 }
 
+#[derive(Clone, Debug)]
+struct TickPublication {
+    tick: u32,
+    parts: Vec<Vec<u8>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PublicationHistory128 {
     pub oldest_tick: u32,
+    newest_tick: u32,
+    has_any: bool,
+    slots: Vec<Option<TickPublication>>,
 }
 
 impl PublicationHistory128 {
-    pub fn request(&self, _tick: u32, _parts_mask: u64) -> RepairOutcome {
-        RepairOutcome::ExpiredNeedsKeyframe {
-            oldest_retained: self.oldest_tick,
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn newest_tick(&self) -> Option<u32> {
+        if self.has_any {
+            Some(self.newest_tick)
+        } else {
+            None
         }
+    }
+
+    pub fn retained_count(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    pub fn part_count(&self, tick: u32) -> Option<u8> {
+        if !self.has_any || tick < self.oldest_tick || tick > self.newest_tick {
+            return None;
+        }
+        let slot = self.slots.get((tick as usize) % MAX_HISTORY_TICKS)?;
+        let entry = slot.as_ref()?;
+        if entry.tick == tick {
+            Some(entry.parts.len() as u8)
+        } else {
+            None
+        }
+    }
+
+    pub fn record_tick(&mut self, tick: u32, mut parts: Vec<Vec<u8>>) {
+        if self.slots.is_empty() {
+            self.slots.resize_with(MAX_HISTORY_TICKS, || None);
+        }
+        if parts.len() > MAX_PARTS_PER_TICK {
+            parts.truncate(MAX_PARTS_PER_TICK);
+        }
+
+        if !self.has_any {
+            self.has_any = true;
+            self.oldest_tick = tick;
+            self.newest_tick = tick;
+        } else if tick > self.newest_tick {
+            self.newest_tick = tick;
+            let min_retained = self.newest_tick.saturating_sub((MAX_HISTORY_TICKS - 1) as u32);
+            for slot in &mut self.slots {
+                if let Some(entry) = slot {
+                    if entry.tick < min_retained {
+                        *slot = None;
+                    }
+                }
+            }
+        } else if tick < self.newest_tick.saturating_sub((MAX_HISTORY_TICKS - 1) as u32) {
+            return;
+        }
+
+        let idx = (tick as usize) % MAX_HISTORY_TICKS;
+        self.slots[idx] = Some(TickPublication { tick, parts });
+        self.recompute_oldest();
+    }
+
+    fn recompute_oldest(&mut self) {
+        let mut min_tick = u32::MAX;
+        for entry in self.slots.iter().flatten() {
+            if entry.tick < min_tick {
+                min_tick = entry.tick;
+            }
+        }
+        if min_tick != u32::MAX {
+            self.oldest_tick = min_tick;
+        }
+    }
+
+    pub fn request(&self, tick: u32, missing_parts_mask: u64) -> RepairOutcome {
+        if !self.has_any || tick < self.oldest_tick {
+            return RepairOutcome::ExpiredNeedsKeyframe {
+                oldest_retained: self.oldest_tick,
+            };
+        }
+        if tick > self.newest_tick {
+            return RepairOutcome::Parts(Vec::new());
+        }
+        let idx = (tick as usize) % MAX_HISTORY_TICKS;
+        let Some(entry) = self.slots.get(idx).and_then(|s| s.as_ref()) else {
+            return RepairOutcome::ExpiredNeedsKeyframe {
+                oldest_retained: self.oldest_tick,
+            };
+        };
+        if entry.tick != tick {
+            return RepairOutcome::ExpiredNeedsKeyframe {
+                oldest_retained: self.oldest_tick,
+            };
+        }
+
+        let mut out = Vec::new();
+        for (i, part) in entry.parts.iter().enumerate() {
+            if ((missing_parts_mask >> i) & 1) != 0 {
+                out.push(part.clone());
+            }
+        }
+        RepairOutcome::Parts(out)
+    }
+
+    pub fn request_from_received(&self, tick: u32, received_parts_mask: u64) -> RepairOutcome {
+        let Some(count) = self.part_count(tick) else {
+            return self.request(tick, 0);
+        };
+        let missing = DownlinkRepairHeader::missing_parts_mask(count, received_parts_mask);
+        self.request(tick, missing)
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TapCounters32(pub u32);
+
+impl TapCounters32 {
+    pub const MAX_SLOTS: usize = 8;
+
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    pub const fn get(self, slot: usize) -> u8 {
+        if slot >= Self::MAX_SLOTS {
+            return 0;
+        }
+        ((self.0 >> (slot * 4)) & 0x0f) as u8
+    }
+
+    #[inline]
+    pub fn increment_tap(&mut self, slot: usize) {
+        if slot >= Self::MAX_SLOTS {
+            return;
+        }
+        let shift = slot * 4;
+        let current = ((self.0 >> shift) & 0x0f) as u8;
+        let next = (current.wrapping_add(1)) & 0x0f;
+        self.0 = (self.0 & !(0x0fu32 << shift)) | (u32::from(next) << shift);
+    }
+
+    #[inline]
+    pub const fn delta_slot(self, prev: Self, slot: usize) -> u8 {
+        self.get(slot).wrapping_sub(prev.get(slot)) & 0x0f
+    }
+
+    pub const fn delta_since(self, prev: Self) -> [u8; Self::MAX_SLOTS] {
+        [
+            self.delta_slot(prev, 0),
+            self.delta_slot(prev, 1),
+            self.delta_slot(prev, 2),
+            self.delta_slot(prev, 3),
+            self.delta_slot(prev, 4),
+            self.delta_slot(prev, 5),
+            self.delta_slot(prev, 6),
+            self.delta_slot(prev, 7),
+        ]
+    }
+
+    pub const fn to_le_bytes(self) -> [u8; 4] {
+        self.0.to_le_bytes()
+    }
+
+    pub const fn from_le_bytes(bytes: [u8; 4]) -> Self {
+        Self(u32::from_le_bytes(bytes))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct GilbertElliottChannel {
@@ -110,24 +438,127 @@ pub struct GilbertElliottChannel {
     pub rng: Pcg32,
 }
 
+impl GilbertElliottChannel {
+    pub fn new(p: f32, r: f32, h: f32, k: f32, seed: u64) -> Self {
+        Self {
+            p: p.clamp(0.0, 1.0),
+            r: r.clamp(0.0, 1.0),
+            h: h.clamp(0.0, 1.0),
+            k: k.clamp(0.0, 1.0),
+            in_bad: false,
+            rng: Pcg32::from_seed(seed),
+        }
+    }
+
+    pub fn burst_2pct(seed: u64) -> Self {
+        Self::new(0.0068, 1.0 / 3.0, 0.0, 1.0, seed)
+    }
+
+    pub fn step_drop(&mut self) -> bool {
+        let transition_roll = self.rng.next_f32();
+        if self.in_bad {
+            if transition_roll < self.r {
+                self.in_bad = false;
+            }
+        } else if transition_roll < self.p {
+            self.in_bad = true;
+        }
+        let deliver_prob = if self.in_bad { self.h } else { self.k };
+        self.rng.next_f32() >= deliver_prob
+    }
+}
+
+#[inline]
+pub fn build_v2_nonce(dir: NonceDirection, pn: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[0..4].copy_from_slice(&(dir as u32).to_le_bytes());
+    nonce[4..12].copy_from_slice(&pn.to_le_bytes());
+    nonce
+}
+
+fn parse_raw_header(datagram: &[u8]) -> Result<(V2PacketKind, u32, u32), WireV2Error> {
+    if datagram.len() < V2_HEADER_LEN {
+        return Err(WireV2Error::Truncated);
+    }
+    let version = datagram[0] >> 4;
+    if version != WIRE_V2_VERSION {
+        return Err(WireV2Error::BadVersion(version));
+    }
+    let kind = V2PacketKind::from_u8(datagram[0] & 0x0f)?;
+    let conn_id = u32::from_le_bytes([datagram[1], datagram[2], datagram[3], datagram[4]]);
+    let pn24 = u32::from_le_bytes([datagram[5], datagram[6], datagram[7], 0]);
+    Ok((kind, conn_id, pn24))
+}
+
+pub fn peek_v2_conn_id(datagram: &[u8]) -> Result<(V2PacketKind, u32), WireV2Error> {
+    let (kind, conn_id, _) = parse_raw_header(datagram)?;
+    Ok((kind, conn_id))
+}
+
 pub fn seal_v2_datagram(
-    _kind: V2PacketKind,
-    _conn_id: u32,
-    _pn: u64,
-    _dir: NonceDirection,
-    _key: &[u8; 32],
-    _plaintext: &[u8],
-    _out: &mut Vec<u8>,
+    kind: V2PacketKind,
+    conn_id: u32,
+    pn: u64,
+    dir: NonceDirection,
+    key: &[u8; 32],
+    plaintext: &[u8],
+    out: &mut Vec<u8>,
 ) -> Result<(), WireV2Error> {
-    Err(WireV2Error::PayloadTooLarge)
+    if plaintext.len() > V2_MAX_PLAINTEXT_LEN {
+        return Err(WireV2Error::PayloadTooLarge);
+    }
+
+    let mut header = [0u8; V2_HEADER_LEN];
+    header[0] = (WIRE_V2_VERSION << 4) | (kind as u8);
+    header[1..5].copy_from_slice(&conn_id.to_le_bytes());
+    header[5] = (pn & 0xff) as u8;
+    header[6] = ((pn >> 8) & 0xff) as u8;
+    header[7] = ((pn >> 16) & 0xff) as u8;
+
+    out.clear();
+    out.reserve(V2_ENVELOPE_OVERHEAD + plaintext.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(plaintext);
+
+    let nonce = build_v2_nonce(dir, pn);
+    let tag = aead_seal_in_place(key, &nonce, &header, &mut out[V2_HEADER_LEN..]);
+    out.extend_from_slice(&tag);
+    Ok(())
 }
 
 pub fn open_v2_datagram(
-    _datagram: &[u8],
-    _dir: NonceDirection,
-    _key: &[u8; 32],
-    _window: &mut PacketNumberWindow,
-    _plaintext_out: &mut Vec<u8>,
+    datagram: &[u8],
+    dir: NonceDirection,
+    key: &[u8; 32],
+    window: &mut PacketNumberWindow,
+    plaintext_out: &mut Vec<u8>,
 ) -> Result<V2Header, WireV2Error> {
-    Err(WireV2Error::AuthFailed)
+    if datagram.len() < V2_ENVELOPE_OVERHEAD {
+        return Err(WireV2Error::Truncated);
+    }
+    let payload_len = datagram.len() - V2_ENVELOPE_OVERHEAD;
+    if payload_len > V2_MAX_PLAINTEXT_LEN {
+        return Err(WireV2Error::PayloadTooLarge);
+    }
+
+    let (kind, conn_id, pn24) = parse_raw_header(datagram)?;
+    let pn = window.expand_pn24(pn24);
+    window.check(pn)?;
+
+    let aad = &datagram[..V2_HEADER_LEN];
+    let ciphertext = &datagram[V2_HEADER_LEN..V2_HEADER_LEN + payload_len];
+    let mut tag = [0u8; TAG_LEN];
+    tag.copy_from_slice(&datagram[datagram.len() - TAG_LEN..]);
+
+    plaintext_out.clear();
+    plaintext_out.extend_from_slice(ciphertext);
+
+    let nonce = build_v2_nonce(dir, pn);
+    if aead_open_in_place(key, &nonce, aad, plaintext_out, &tag).is_err() {
+        plaintext_out.clear();
+        return Err(WireV2Error::AuthFailed);
+    }
+
+    window.commit(pn);
+    Ok(V2Header { kind, conn_id, pn })
 }
