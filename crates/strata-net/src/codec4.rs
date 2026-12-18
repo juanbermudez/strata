@@ -4,7 +4,7 @@ use core::f32::consts::{FRAC_PI_2, PI, TAU};
 use strata_core::math::{abs_f32, clamp_f32, floor_f32, round_f32, sqrt_f32};
 use strata_core::{Bitboard64, Planar8x8};
 
-use crate::wire_v2::V2_MAX_PLAINTEXT_LEN;
+use crate::wire_v2::{DownlinkRepairHeader, V2_MAX_PLAINTEXT_LEN};
 
 pub const STRACE1_MAGIC: [u8; 8] = *b"STRACE1\0";
 pub const STRACE1_HEADER_LEN: usize = 16;
@@ -19,17 +19,25 @@ pub const CODEC4_DIRTY_HEAT: u8 = 1 << 2;
 pub const CODEC4_DIRTY_PARTS: u8 = 1 << 3;
 pub const CODEC4_FLAG_GROUNDED: u8 = 1 << 4;
 pub const CODEC4_FLAG_ESCAPE: u8 = 1 << 5;
-pub const CODEC4_FLAG_WIDE_HEAT: u8 = 1 << 6;
+pub const CODEC4_LAYER_SHIFT: u8 = 6;
+pub const CODEC4_LAYER_MASK: u8 = 0xC0;
 
 pub const CODEC4_AIM_EPSILON_RAD: f32 = 0.002;
+pub const CODEC4_JERK_ESCAPE_MPS3: f32 = 40.0;
+pub const CODEC4_OCCUPANCY_ABS_LEN: usize = 10;
 pub const SIMULCAST_HEADER_LEN: usize = 6;
-pub const SIMULCAST_RECORD_LEN: usize = 13;
+pub const SIMULCAST_RECORD_LEN: usize = 15;
+pub const SIMULCAST_L0_RECORD_LEN: usize = 19;
 
 const POSE_DELTA_QUANTUM_M: f32 = 0.005;
 const POSE_ESCAPE_XZ_QUANTUM_M: f32 = 0.002;
+const POSE_ESCAPE_XZ_BIAS: i32 = 524_288;
 const POSE_Y_QUANTUM_M: f32 = 0.005;
 const POSE_Y_BIAS: i32 = 16_384;
 const VEL_QUANTUM_MPS: f32 = 0.02;
+const ESCAPE_VEL_QUANTUM_MPS: f32 = 0.16;
+const MAX_PREDICTOR_ACCEL_MPS2: f32 = 40.0;
+const MAX_PENDING_TICKS: usize = 128;
 
 const BURST_FLAG_WIDE_SEED: u64 = 1u64 << 60;
 const BURST_FLAG_WIDE_META: u64 = 1u64 << 61;
@@ -351,6 +359,23 @@ pub fn epsilon_m(distance_m: f32) -> f32 {
     clamp_f32(distance_m * 0.0005, 0.005, 0.120)
 }
 
+pub fn pack_part_damage(states: [u8; 13], seq: u8) -> u32 {
+    let mut word = 0u32;
+    for (idx, &state) in states.iter().enumerate() {
+        word |= u32::from(state & 0x03) << (idx * 2);
+    }
+    word | (u32::from(seq & 0x3f) << 26)
+}
+
+pub fn unpack_part_damage(word: u32) -> ([u8; 13], u8) {
+    let mut states = [0u8; 13];
+    for (idx, slot) in states.iter_mut().enumerate() {
+        *slot = ((word >> (idx * 2)) & 0x03) as u8;
+    }
+    let seq = ((word >> 26) & 0x3f) as u8;
+    (states, seq)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BodyStateSample {
     pub x: f32,
@@ -399,6 +424,110 @@ impl BodyPredictorState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PredictorKinematics {
+    sample: BodyStateSample,
+    ax: f32,
+    az: f32,
+    anchor_vx: f32,
+    anchor_vz: f32,
+    last_pose_tick: u32,
+}
+
+impl PredictorKinematics {
+    fn step_one_tick(&mut self, dt_s: f32) {
+        let half_dt2 = 0.5 * dt_s * dt_s;
+        self.sample.x += self.sample.vx * dt_s + self.ax * half_dt2;
+        self.sample.z += self.sample.vz * dt_s + self.az * half_dt2;
+        self.sample.vx += self.ax * dt_s;
+        self.sample.vz += self.az * dt_s;
+    }
+
+    fn step_n_ticks(&self, steps: u32, dt_s: f32) -> Self {
+        let mut out = *self;
+        for _ in 0..steps {
+            out.step_one_tick(dt_s);
+        }
+        out
+    }
+
+    fn apply_grounded_delta(
+        &self,
+        tick: u32,
+        dt_s: f32,
+        bytes: &[u8; 6],
+        grounded: bool,
+    ) -> Self {
+        let decoded = decode_grounded_delta_pose(&self.sample, bytes, grounded);
+        let elapsed_ticks = tick.saturating_sub(self.last_pose_tick);
+        let (ax, az) = if elapsed_ticks > 0 && dt_s > 0.0 {
+            let dt_elapsed = (elapsed_ticks as f32) * dt_s;
+            (
+                clamp_f32(
+                    (decoded.vx - self.anchor_vx) / dt_elapsed,
+                    -MAX_PREDICTOR_ACCEL_MPS2,
+                    MAX_PREDICTOR_ACCEL_MPS2,
+                ),
+                clamp_f32(
+                    (decoded.vz - self.anchor_vz) / dt_elapsed,
+                    -MAX_PREDICTOR_ACCEL_MPS2,
+                    MAX_PREDICTOR_ACCEL_MPS2,
+                ),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        Self {
+            sample: decoded,
+            ax,
+            az,
+            anchor_vx: decoded.vx,
+            anchor_vz: decoded.vz,
+            last_pose_tick: tick,
+        }
+    }
+
+    fn from_escape(tick: u32, decoded: BodyStateSample, prior_aim: Option<(f32, f32)>) -> Self {
+        let mut sample = decoded;
+        if let Some((yaw, pitch)) = prior_aim {
+            sample.yaw = yaw;
+            sample.pitch = pitch;
+        }
+        Self {
+            sample,
+            ax: 0.0,
+            az: 0.0,
+            anchor_vx: sample.vx,
+            anchor_vz: sample.vz,
+            last_pose_tick: tick,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TrueMotionSample {
+    tick: u32,
+    vx: f32,
+    vz: f32,
+    ax: f32,
+    az: f32,
+    has_accel: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PendingBodyUpdate {
+    pose: Option<(PredictorKinematics, bool)>,
+    aim: Option<(f32, f32)>,
+    heat: Option<[u8; 4]>,
+    parts: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PendingTickSnapshot {
+    bodies: BTreeMap<u16, PendingBodyUpdate>,
+    occupancy: Vec<(u16, Bitboard64<Planar8x8>)>,
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimulcastLayerKind {
@@ -416,6 +545,23 @@ impl SimulcastLayerKind {
         }
     }
 
+    pub const fn record_len(self) -> usize {
+        match self {
+            Self::L0 => SIMULCAST_L0_RECORD_LEN,
+            Self::L1 | Self::L2 => SIMULCAST_RECORD_LEN,
+        }
+    }
+
+    pub fn for_distance(distance_m: f32) -> Self {
+        if distance_m <= 60.0 {
+            Self::L2
+        } else if distance_m <= 240.0 {
+            Self::L1
+        } else {
+            Self::L0
+        }
+    }
+
     pub const fn from_u8(raw: u8) -> Result<Self, Codec4Error> {
         match raw {
             0 => Ok(Self::L0),
@@ -426,7 +572,7 @@ impl SimulcastLayerKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimulcastLayerRecord {
     pub layer: SimulcastLayerKind,
     pub body_id: u16,
@@ -435,7 +581,8 @@ pub struct SimulcastLayerRecord {
     pub y_q: u16,
     pub yaw_q: u8,
     pub pitch_q: i8,
-    pub part_seq_summary: u16,
+    pub part_damage: u32,
+    pub relevance_mask: u32,
 }
 
 impl SimulcastLayerRecord {
@@ -443,7 +590,8 @@ impl SimulcastLayerRecord {
         layer: SimulcastLayerKind,
         body_id: u16,
         body: &BodyStateSample,
-        part_seq_summary: u16,
+        part_damage: u32,
+        relevance_mask: u32,
     ) -> Self {
         let q = layer.quantum_m();
         let x_q = quantize_signed_clamped(body.x / q, 20);
@@ -459,7 +607,12 @@ impl SimulcastLayerRecord {
             y_q,
             yaw_q,
             pitch_q,
-            part_seq_summary,
+            part_damage,
+            relevance_mask: if layer == SimulcastLayerKind::L0 {
+                relevance_mask
+            } else {
+                0
+            },
         }
     }
 
@@ -477,19 +630,23 @@ impl SimulcastLayerRecord {
         }
     }
 
-    pub fn encode_into(&self, out: &mut [u8; SIMULCAST_RECORD_LEN]) {
-        out[0..2].copy_from_slice(&self.body_id.to_le_bytes());
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.body_id.to_le_bytes());
         let xz = pack_signed(self.x_q, 20) | (pack_signed(self.z_q, 20) << 20);
         let xz_bytes = xz.to_le_bytes();
-        out[2..7].copy_from_slice(&xz_bytes[0..5]);
-        out[7..9].copy_from_slice(&self.y_q.to_le_bytes());
-        out[9] = self.yaw_q;
-        out[10] = self.pitch_q as u8;
-        out[11..13].copy_from_slice(&self.part_seq_summary.to_le_bytes());
+        out.extend_from_slice(&xz_bytes[0..5]);
+        out.extend_from_slice(&self.y_q.to_le_bytes());
+        out.push(self.yaw_q);
+        out.push(self.pitch_q as u8);
+        out.extend_from_slice(&self.part_damage.to_le_bytes());
+        if self.layer == SimulcastLayerKind::L0 {
+            out.extend_from_slice(&self.relevance_mask.to_le_bytes());
+        }
     }
 
     pub fn decode_from(layer: SimulcastLayerKind, bytes: &[u8]) -> Result<Self, Codec4Error> {
-        if bytes.len() < SIMULCAST_RECORD_LEN {
+        let rec_len = layer.record_len();
+        if bytes.len() < rec_len {
             return Err(Codec4Error::Truncated);
         }
         let body_id = u16::from_le_bytes([bytes[0], bytes[1]]);
@@ -499,7 +656,12 @@ impl SimulcastLayerRecord {
         let y_q = u16::from_le_bytes([bytes[7], bytes[8]]);
         let yaw_q = bytes[9];
         let pitch_q = bytes[10] as i8;
-        let part_seq_summary = u16::from_le_bytes([bytes[11], bytes[12]]);
+        let part_damage = u32::from_le_bytes([bytes[11], bytes[12], bytes[13], bytes[14]]);
+        let relevance_mask = if layer == SimulcastLayerKind::L0 {
+            u32::from_le_bytes([bytes[15], bytes[16], bytes[17], bytes[18]])
+        } else {
+            0
+        };
         Ok(Self {
             layer,
             body_id,
@@ -508,7 +670,8 @@ impl SimulcastLayerRecord {
             y_q,
             yaw_q,
             pitch_q,
-            part_seq_summary,
+            part_damage,
+            relevance_mask,
         })
     }
 }
@@ -522,7 +685,8 @@ pub fn encode_simulcast_slice(
     if records.len() > usize::from(u8::MAX) {
         return Err(Codec4Error::BufferTooSmall);
     }
-    let total_len = SIMULCAST_HEADER_LEN + records.len() * SIMULCAST_RECORD_LEN;
+    let rec_len = layer.record_len();
+    let total_len = SIMULCAST_HEADER_LEN + records.len() * rec_len;
     if total_len > V2_MAX_PLAINTEXT_LEN {
         return Err(Codec4Error::BufferTooSmall);
     }
@@ -532,13 +696,11 @@ pub fn encode_simulcast_slice(
     out.push(records.len() as u8);
     out.extend_from_slice(&tick.to_le_bytes());
 
-    let mut rec_buf = [0u8; SIMULCAST_RECORD_LEN];
     for rec in records {
         if rec.layer != layer {
             return Err(Codec4Error::InvalidField);
         }
-        rec.encode_into(&mut rec_buf);
-        out.extend_from_slice(&rec_buf);
+        rec.encode_into(out);
     }
     Ok(total_len)
 }
@@ -552,7 +714,8 @@ pub fn decode_simulcast_slice(
     let layer = SimulcastLayerKind::from_u8(bytes[0])?;
     let count = usize::from(bytes[1]);
     let tick = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
-    let expected = SIMULCAST_HEADER_LEN + count * SIMULCAST_RECORD_LEN;
+    let rec_len = layer.record_len();
+    let expected = SIMULCAST_HEADER_LEN + count * rec_len;
     if bytes.len() < expected {
         return Err(Codec4Error::Truncated);
     }
@@ -561,10 +724,10 @@ pub fn decode_simulcast_slice(
     }
     let mut records = Vec::with_capacity(count);
     for i in 0..count {
-        let start = SIMULCAST_HEADER_LEN + i * SIMULCAST_RECORD_LEN;
+        let start = SIMULCAST_HEADER_LEN + i * rec_len;
         records.push(SimulcastLayerRecord::decode_from(
             layer,
-            &bytes[start..start + SIMULCAST_RECORD_LEN],
+            &bytes[start..start + rec_len],
         )?);
     }
     Ok((layer, tick, records))
@@ -581,7 +744,7 @@ impl Codec4Datagram {
         let body_count = u16::try_from(self.bodies.len()).map_err(|_| Codec4Error::BufferTooSmall)?;
         let occ_count =
             u16::try_from(self.occupancy.len()).map_err(|_| Codec4Error::BufferTooSmall)?;
-        let total = 4 + self.bodies.len() * 16 + self.occupancy.len() * 10;
+        let total = 4 + self.bodies.len() * 16 + self.occupancy.len() * CODEC4_OCCUPANCY_ABS_LEN;
         if total > V2_MAX_PLAINTEXT_LEN {
             return Err(Codec4Error::BufferTooSmall);
         }
@@ -598,8 +761,7 @@ impl Codec4Datagram {
             out.extend_from_slice(&aim);
         }
         for &(structure_id, bb) in &self.occupancy {
-            out.extend_from_slice(&structure_id.to_le_bytes());
-            out.extend_from_slice(&bb.bits.to_le_bytes());
+            encode_occupancy_abs(structure_id, bb, out);
         }
         Ok(())
     }
@@ -608,7 +770,7 @@ impl Codec4Datagram {
         let mut cur = Cursor::new(bytes);
         let body_count = usize::from(cur.read_u16()?);
         let occ_count = usize::from(cur.read_u16()?);
-        let expected = 4 + body_count * 16 + occ_count * 10;
+        let expected = 4 + body_count * 16 + occ_count * CODEC4_OCCUPANCY_ABS_LEN;
         if bytes.len() < expected {
             return Err(Codec4Error::Truncated);
         }
@@ -634,9 +796,9 @@ impl Codec4Datagram {
         }
         let mut occupancy = Vec::with_capacity(occ_count);
         for _ in 0..occ_count {
-            let structure_id = cur.read_u16()?;
-            let bits = cur.read_u64()?;
-            occupancy.push((structure_id, Bitboard64::<Planar8x8>::from_bits(bits)));
+            let (structure_id, bb, consumed) = decode_occupancy_abs(&cur.bytes[cur.pos..])?;
+            cur.pos += consumed;
+            occupancy.push((structure_id, bb));
         }
         Ok(Self { bodies, occupancy })
     }
@@ -662,7 +824,7 @@ pub struct Codec4DecodedFrame {
     pub heat_updates: Vec<(u16, [u8; 4])>,
     pub part_updates: Vec<(u16, u32)>,
     pub bursts: Vec<StraceBurst>,
-    pub occupancy_deltas: Vec<(u16, Bitboard64<Planar8x8>)>,
+    pub occupancy: Vec<(u16, Bitboard64<Planar8x8>)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -671,16 +833,158 @@ pub struct Codec4Session {
     pub occupancy: BTreeMap<u16, Bitboard64<Planar8x8>>,
     pub last_sent_tick: BTreeMap<u16, u32>,
     pub heartbeat_ticks: u32,
+    acked_kinematics: BTreeMap<u16, PredictorKinematics>,
+    acked_escape_tick: BTreeMap<u16, u32>,
+    acked_aim: BTreeMap<u16, (f32, f32)>,
+    acked_heat: BTreeMap<u16, [u8; 4]>,
+    acked_parts: BTreeMap<u16, u32>,
+    acked_occupancy: BTreeMap<u16, Bitboard64<Planar8x8>>,
+    latest_heat: BTreeMap<u16, [u8; 4]>,
+    latest_parts: BTreeMap<u16, u32>,
+    latest_sent_kinematics: BTreeMap<u16, PredictorKinematics>,
+    true_motion: BTreeMap<u16, TrueMotionSample>,
+    pending_sent: BTreeMap<u32, PendingTickSnapshot>,
+    highest_ack_tick: u32,
+    has_ack: bool,
+    rx_kinematics: BTreeMap<u16, PredictorKinematics>,
+    last_decoded_tick: Option<u32>,
+    pub grounded_delta_count: u64,
+    pub escape_pose_count: u64,
 }
 
 impl Codec4Session {
     pub fn new(heartbeat_ticks: u32) -> Self {
         Self {
-            predictors: BTreeMap::new(),
-            occupancy: BTreeMap::new(),
-            last_sent_tick: BTreeMap::new(),
             heartbeat_ticks,
+            ..Self::default()
         }
+    }
+
+    pub fn on_ack(&mut self, ack_tick: u32, ack_mask: u32) {
+        let ack_hdr = DownlinkRepairHeader {
+            ack_tick,
+            ack_mask,
+            parts_mask: u64::MAX,
+        };
+        if !self.has_ack || ack_tick > self.highest_ack_tick {
+            self.highest_ack_tick = ack_tick;
+            self.has_ack = true;
+        }
+
+        let mut confirmed_ticks = Vec::new();
+        let mut dropped_ticks = Vec::new();
+        for &sent_tick in self.pending_sent.keys() {
+            if ack_hdr.acks_tick(sent_tick) {
+                confirmed_ticks.push(sent_tick);
+            } else if sent_tick < self.highest_ack_tick {
+                dropped_ticks.push(sent_tick);
+            }
+        }
+
+        for sent_tick in confirmed_ticks {
+            if let Some(snap) = self.pending_sent.remove(&sent_tick) {
+                for (body_id, upd) in snap.bodies {
+                    if let Some((kin, was_escape)) = upd.pose {
+                        let advance = self
+                            .acked_kinematics
+                            .get(&body_id)
+                            .is_none_or(|cur| kin.last_pose_tick >= cur.last_pose_tick);
+                        if advance {
+                            self.acked_kinematics.insert(body_id, kin);
+                        }
+                        if was_escape
+                            && self
+                                .acked_escape_tick
+                                .get(&body_id)
+                                .is_none_or(|&prev| sent_tick >= prev)
+                        {
+                            self.acked_escape_tick.insert(body_id, sent_tick);
+                        }
+                    }
+                    if let Some(aim) = upd.aim {
+                        self.acked_aim.insert(body_id, aim);
+                    }
+                    if let Some(heat) = upd.heat {
+                        self.acked_heat.insert(body_id, heat);
+                    }
+                    if let Some(parts) = upd.parts {
+                        self.acked_parts.insert(body_id, parts);
+                    }
+                }
+                for (structure_id, bb) in snap.occupancy {
+                    self.acked_occupancy.insert(structure_id, bb);
+                }
+            }
+        }
+
+        for dropped in dropped_ticks {
+            self.pending_sent.remove(&dropped);
+        }
+    }
+
+    fn has_in_flight_pose(&self, body_id: u16) -> bool {
+        let acked_pose_tick = self
+            .acked_kinematics
+            .get(&body_id)
+            .map(|k| k.last_pose_tick)
+            .unwrap_or(0);
+        self.pending_sent.iter().any(|(&sent_tick, snap)| {
+            sent_tick > acked_pose_tick
+                && snap.bodies.get(&body_id).is_some_and(|u| u.pose.is_some())
+        })
+    }
+
+    fn update_true_motion_jerk(
+        &mut self,
+        body_id: u16,
+        tick: u32,
+        dt_s: f32,
+        target: &BodyStateSample,
+    ) -> bool {
+        let Some(prev) = self.true_motion.get(&body_id).copied() else {
+            self.true_motion.insert(
+                body_id,
+                TrueMotionSample {
+                    tick,
+                    vx: target.vx,
+                    vz: target.vz,
+                    ax: 0.0,
+                    az: 0.0,
+                    has_accel: false,
+                },
+            );
+            return false;
+        };
+        let elapsed_ticks = tick.saturating_sub(prev.tick);
+        if elapsed_ticks == 0 || dt_s <= 0.0 {
+            return false;
+        }
+        let dt_elapsed = (elapsed_ticks as f32) * dt_s;
+        let ax_now = (target.vx - prev.vx) / dt_elapsed;
+        let az_now = (target.vz - prev.vz) / dt_elapsed;
+        let high_jerk = if prev.has_accel {
+            let jx = (ax_now - prev.ax) / dt_elapsed;
+            let jz = (az_now - prev.az) / dt_elapsed;
+            sqrt_f32(jx * jx + jz * jz) > CODEC4_JERK_ESCAPE_MPS3
+        } else {
+            let dv = sqrt_f32(
+                (target.vx - prev.vx) * (target.vx - prev.vx)
+                    + (target.vz - prev.vz) * (target.vz - prev.vz),
+            );
+            (dv / (dt_elapsed * dt_elapsed)) > CODEC4_JERK_ESCAPE_MPS3
+        };
+        self.true_motion.insert(
+            body_id,
+            TrueMotionSample {
+                tick,
+                vx: target.vx,
+                vz: target.vz,
+                ax: ax_now,
+                az: az_now,
+                has_accel: true,
+            },
+        );
+        high_jerk
     }
 
     pub fn encode_tick(
@@ -688,78 +992,147 @@ impl Codec4Session {
         input: &Codec4TickInput<'_>,
         out: &mut Vec<u8>,
     ) -> Result<usize, Codec4Error> {
-        let mut heat_map = BTreeMap::new();
         for &(id, bins) in input.heat_updates {
-            heat_map.insert(id, bins);
+            let clamped = [
+                bins[0].min(15),
+                bins[1].min(15),
+                bins[2].min(15),
+                bins[3].min(15),
+            ];
+            self.latest_heat.insert(id, clamped);
         }
-        let mut part_map = BTreeMap::new();
         for &(id, mask) in input.part_updates {
-            part_map.insert(id, mask);
+            self.latest_parts.insert(id, mask);
+        }
+        for &(structure_id, next_bb) in input.occupancy {
+            self.occupancy.insert(structure_id, next_bb);
         }
 
         let mut body_records = Vec::new();
         let mut body_count: u16 = 0;
+        let mut pending_snap = PendingTickSnapshot::default();
 
         for &(body_id, target) in input.bodies {
-            let is_new = !self.predictors.contains_key(&body_id);
-            let state = self.predictors.entry(body_id).or_default();
-            let pred = if is_new { target } else { state.predict(input.dt_s) };
+            let high_jerk =
+                self.update_true_motion_jerk(body_id, input.tick, input.dt_s, &target);
+
+            let acked_anchor = self.acked_kinematics.get(&body_id).copied();
+            let has_acked_anchor = acked_anchor.is_some();
+            let in_flight_pose = self.has_in_flight_pose(body_id);
+
+            let pred_acked = acked_anchor.map(|anchor| {
+                let steps = input.tick.saturating_sub(anchor.last_pose_tick);
+                anchor.step_n_ticks(steps, input.dt_s)
+            });
+            let pred_latest = self.latest_sent_kinematics.get(&body_id).map(|k| {
+                let steps = input.tick.saturating_sub(k.last_pose_tick);
+                k.step_n_ticks(steps, input.dt_s)
+            });
 
             let dist = target.distance_to_point(input.observer_pos);
             let eps = epsilon_m(dist);
-            let pos_err = target.position_error_m(&pred);
-            let yaw_err = angle_error_rad(target.yaw, pred.yaw);
-            let pitch_err = angle_error_rad(target.pitch, pred.pitch);
-            let grounded_changed = target.grounded != pred.grounded;
+            let layer = SimulcastLayerKind::for_distance(dist);
+
+            let err_acked = pred_acked
+                .map(|p| target.position_error_m(&p.sample))
+                .unwrap_or(f32::INFINITY);
+            let err_latest = pred_latest
+                .map(|p| target.position_error_m(&p.sample))
+                .unwrap_or(err_acked);
+            let worst_pos_err = if in_flight_pose {
+                err_acked.max(err_latest)
+            } else {
+                err_acked
+            };
+
+            let grounded_changed = pred_acked.is_none_or(|p| target.grounded != p.sample.grounded);
 
             let heartbeat_due = self.heartbeat_ticks > 0
                 && self
-                    .last_sent_tick
+                    .acked_escape_tick
                     .get(&body_id)
                     .is_none_or(|&t| input.tick.saturating_sub(t) >= self.heartbeat_ticks);
 
-            let want_pose = is_new
+            let want_pose = !has_acked_anchor
                 || input.force_resync
                 || heartbeat_due
+                || high_jerk
                 || grounded_changed
-                || pos_err > eps;
-            let want_aim = is_new
-                || input.force_resync
-                || yaw_err > CODEC4_AIM_EPSILON_RAD
-                || pitch_err > CODEC4_AIM_EPSILON_RAD;
+                || worst_pos_err > eps;
 
-            let new_heat = heat_map.get(&body_id).copied();
-            let want_heat = new_heat.is_some_and(|bins| bins != state.heat_bins || input.force_resync);
-            let new_parts = part_map.get(&body_id).copied();
-            let want_parts =
-                new_parts.is_some_and(|mask| mask != state.part_mask || input.force_resync);
+            let acked_aim = self.acked_aim.get(&body_id).copied();
+            let want_aim = match acked_aim {
+                None => true,
+                Some((ay, ap)) => {
+                    input.force_resync
+                        || angle_error_rad(target.yaw, ay) > CODEC4_AIM_EPSILON_RAD
+                        || angle_error_rad(target.pitch, ap) > CODEC4_AIM_EPSILON_RAD
+                }
+            };
+
+            let desired_heat = self.latest_heat.get(&body_id).copied();
+            let want_heat = desired_heat.is_some_and(|bins| {
+                input.force_resync || self.acked_heat.get(&body_id).copied() != Some(bins)
+            });
+
+            let desired_parts = self.latest_parts.get(&body_id).copied();
+            let want_parts = desired_parts.is_some_and(|mask| {
+                input.force_resync || self.acked_parts.get(&body_id).copied() != Some(mask)
+            });
 
             if !(want_pose || want_aim || want_heat || want_parts) {
-                state.last = pred;
+                if let Some(p) = pred_acked {
+                    let state = self.predictors.entry(body_id).or_default();
+                    state.last = p.sample;
+                    if let Some((ay, ap)) = acked_aim {
+                        state.last.yaw = ay;
+                        state.last.pitch = ap;
+                    }
+                }
                 continue;
             }
 
-            let mut header = 0u8;
+            let mut header = ((layer as u8) & 0x03) << CODEC4_LAYER_SHIFT;
             if target.grounded {
                 header |= CODEC4_FLAG_GROUNDED;
             }
 
             let mut use_escape = false;
+            let mut grounded_bytes = [0u8; 6];
+            let mut grounded_kin = PredictorKinematics::default();
+
             if want_pose {
                 header |= CODEC4_DIRTY_POSE;
-                let dx = target.x - pred.x;
-                let dz = target.z - pred.z;
-                let dy = abs_f32(target.y - pred.y);
-                let delta_fits = !is_new
+                let can_try_delta = has_acked_anchor
+                    && !in_flight_pose
                     && !input.force_resync
+                    && !heartbeat_due
+                    && !high_jerk
                     && target.grounded
-                    && pred.grounded
-                    && dy <= eps
-                    && abs_f32(dx) <= 20.0
-                    && abs_f32(dz) <= 20.0
-                    && abs_f32(target.vx) <= 20.4
-                    && abs_f32(target.vz) <= 20.4;
-                if !delta_fits {
+                    && pred_acked.is_some_and(|p| p.sample.grounded);
+
+                let mut delta_ok = false;
+                if can_try_delta {
+                    if let Some(pred_k) = pred_acked {
+                        let dx = target.x - pred_k.sample.x;
+                        let dz = target.z - pred_k.sample.z;
+                        if abs_f32(dx) <= 20.47
+                            && abs_f32(dz) <= 20.47
+                            && abs_f32(target.vx) <= 20.46
+                            && abs_f32(target.vz) <= 20.46
+                        {
+                            let bytes = encode_grounded_delta_pose(&pred_k.sample, &target);
+                            let cand_kin =
+                                pred_k.apply_grounded_delta(input.tick, input.dt_s, &bytes, true);
+                            if target.position_error_m(&cand_kin.sample) <= eps {
+                                grounded_bytes = bytes;
+                                grounded_kin = cand_kin;
+                                delta_ok = true;
+                            }
+                        }
+                    }
+                }
+                if !delta_ok {
                     use_escape = true;
                     header |= CODEC4_FLAG_ESCAPE;
                 }
@@ -767,12 +1140,8 @@ impl Codec4Session {
             if want_aim {
                 header |= CODEC4_DIRTY_AIM;
             }
-            let wide_heat = new_heat.is_some_and(|bins| bins.iter().any(|&v| v > 15));
             if want_heat {
                 header |= CODEC4_DIRTY_HEAT;
-                if wide_heat {
-                    header |= CODEC4_FLAG_WIDE_HEAT;
-                }
             }
             if want_parts {
                 header |= CODEC4_DIRTY_PARTS;
@@ -782,7 +1151,12 @@ impl Codec4Session {
             rec.extend_from_slice(&body_id.to_le_bytes());
             rec.push(header);
 
-            let mut updated_sample = pred;
+            let mut body_pending = PendingBodyUpdate::default();
+            let mut updated_sample = pred_acked.map(|p| p.sample).unwrap_or(target);
+            if let Some((ay, ap)) = acked_aim {
+                updated_sample.yaw = ay;
+                updated_sample.pitch = ap;
+            }
             updated_sample.grounded = target.grounded;
 
             if want_pose {
@@ -790,20 +1164,22 @@ impl Codec4Session {
                     let bytes = encode_escape_pose(&target);
                     rec.extend_from_slice(&bytes);
                     let decoded = decode_escape_pose(&bytes, target.grounded);
-                    updated_sample.x = decoded.x;
-                    updated_sample.y = decoded.y;
-                    updated_sample.z = decoded.z;
-                    updated_sample.vx = decoded.vx;
-                    updated_sample.vz = decoded.vz;
+                    let prior_aim = if want_aim { None } else { acked_aim };
+                    let kin = PredictorKinematics::from_escape(input.tick, decoded, prior_aim);
+                    updated_sample = kin.sample;
+                    self.latest_sent_kinematics.insert(body_id, kin);
+                    body_pending.pose = Some((kin, true));
+                    self.escape_pose_count += 1;
                 } else {
-                    let bytes = encode_grounded_delta_pose(&pred, &target);
-                    rec.extend_from_slice(&bytes);
-                    let decoded = decode_grounded_delta_pose(&pred, &bytes, target.grounded);
-                    updated_sample.x = decoded.x;
-                    updated_sample.y = decoded.y;
-                    updated_sample.z = decoded.z;
-                    updated_sample.vx = decoded.vx;
-                    updated_sample.vz = decoded.vz;
+                    rec.extend_from_slice(&grounded_bytes);
+                    updated_sample = grounded_kin.sample;
+                    if let Some((ay, ap)) = acked_aim {
+                        updated_sample.yaw = ay;
+                        updated_sample.pitch = ap;
+                    }
+                    self.latest_sent_kinematics.insert(body_id, grounded_kin);
+                    body_pending.pose = Some((grounded_kin, false));
+                    self.grounded_delta_count += 1;
                 }
             }
 
@@ -813,24 +1189,33 @@ impl Codec4Session {
                 let (yaw, pitch) = decode_aim_3b(bytes);
                 updated_sample.yaw = yaw;
                 updated_sample.pitch = pitch;
-            }
-
-            if let Some(bins) = new_heat.filter(|_| want_heat) {
-                if wide_heat {
-                    rec.extend_from_slice(&bins);
-                } else {
-                    rec.extend_from_slice(&pack_heat_bins_16(bins));
+                body_pending.aim = Some((yaw, pitch));
+                if let Some((ref mut kin, _)) = body_pending.pose {
+                    kin.sample.yaw = yaw;
+                    kin.sample.pitch = pitch;
                 }
-                state.heat_bins = bins;
+                if let Some(kin) = self.latest_sent_kinematics.get_mut(&body_id) {
+                    kin.sample.yaw = yaw;
+                    kin.sample.pitch = pitch;
+                }
             }
 
-            if let Some(mask) = new_parts.filter(|_| want_parts) {
+            let state = self.predictors.entry(body_id).or_default();
+            if let Some(bins) = desired_heat.filter(|_| want_heat) {
+                rec.extend_from_slice(&pack_heat_bins_16(bins));
+                state.heat_bins = bins;
+                body_pending.heat = Some(bins);
+            }
+
+            if let Some(mask) = desired_parts.filter(|_| want_parts) {
                 rec.extend_from_slice(&mask.to_le_bytes());
                 state.part_mask = mask;
+                body_pending.parts = Some(mask);
             }
 
             state.last = updated_sample;
             self.last_sent_tick.insert(body_id, input.tick);
+            pending_snap.bodies.insert(body_id, body_pending);
             body_records.extend_from_slice(&rec);
             body_count = body_count.checked_add(1).ok_or(Codec4Error::BufferTooSmall)?;
         }
@@ -844,15 +1229,12 @@ impl Codec4Session {
 
         let mut occ_bytes = Vec::new();
         let mut occ_count: u16 = 0;
-        for &(structure_id, next_bb) in input.occupancy {
-            let prev_bb = self
-                .occupancy
-                .get(&structure_id)
-                .copied()
-                .unwrap_or_else(Bitboard64::empty);
-            if prev_bb != next_bb || input.force_resync {
-                encode_occupancy_delta(structure_id, prev_bb, next_bb, &mut occ_bytes);
-                self.occupancy.insert(structure_id, next_bb);
+        for (&structure_id, &truth_bb) in &self.occupancy {
+            let needs_send = input.force_resync
+                || self.acked_occupancy.get(&structure_id).copied() != Some(truth_bb);
+            if needs_send {
+                encode_occupancy_abs(structure_id, truth_bb, &mut occ_bytes);
+                pending_snap.occupancy.push((structure_id, truth_bb));
                 occ_count = occ_count.checked_add(1).ok_or(Codec4Error::BufferTooSmall)?;
             }
         }
@@ -871,6 +1253,18 @@ impl Codec4Session {
         out.extend_from_slice(&body_records);
         out.extend_from_slice(&burst_bytes);
         out.extend_from_slice(&occ_bytes);
+
+        if !pending_snap.bodies.is_empty() || !pending_snap.occupancy.is_empty() {
+            self.pending_sent.insert(input.tick, pending_snap);
+            while self.pending_sent.len() > MAX_PENDING_TICKS {
+                if let Some(&oldest) = self.pending_sent.keys().next() {
+                    self.pending_sent.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+
         Ok(total_len)
     }
 
@@ -885,8 +1279,17 @@ impl Codec4Session {
         let burst_count = usize::from(cur.read_u16()?);
         let occ_count = usize::from(cur.read_u16()?);
 
-        for state in self.predictors.values_mut() {
-            state.advance_unobserved(dt_s);
+        let step_ticks = match self.last_decoded_tick {
+            Some(prev) if tick > prev => tick - prev,
+            _ => 0,
+        };
+        if step_ticks > 0 {
+            for (&body_id, kin) in &mut self.rx_kinematics {
+                *kin = kin.step_n_ticks(step_ticks, dt_s);
+                if let Some(state) = self.predictors.get_mut(&body_id) {
+                    state.last = kin.sample;
+                }
+            }
         }
 
         let mut bodies = Vec::with_capacity(body_count);
@@ -896,11 +1299,11 @@ impl Codec4Session {
         for _ in 0..body_count {
             let body_id = cur.read_u16()?;
             let header = cur.read_u8()?;
+            let _layer = SimulcastLayerKind::from_u8((header & CODEC4_LAYER_MASK) >> CODEC4_LAYER_SHIFT)?;
             let grounded = (header & CODEC4_FLAG_GROUNDED) != 0;
-            let state = self.predictors.entry(body_id).or_default();
-            let pred = state.last;
-            let mut sample = pred;
-            sample.grounded = grounded;
+            let existed = self.rx_kinematics.contains_key(&body_id);
+            let mut kin = self.rx_kinematics.get(&body_id).copied().unwrap_or_default();
+            kin.sample.grounded = grounded;
 
             if (header & CODEC4_DIRTY_POSE) != 0 {
                 if (header & CODEC4_FLAG_ESCAPE) != 0 {
@@ -908,39 +1311,34 @@ impl Codec4Session {
                     let mut arr = [0u8; 10];
                     arr.copy_from_slice(s);
                     let decoded = decode_escape_pose(&arr, grounded);
-                    sample.x = decoded.x;
-                    sample.y = decoded.y;
-                    sample.z = decoded.z;
-                    sample.vx = decoded.vx;
-                    sample.vz = decoded.vz;
+                    let prior_aim = if existed && (header & CODEC4_DIRTY_AIM) == 0 {
+                        Some((kin.sample.yaw, kin.sample.pitch))
+                    } else {
+                        None
+                    };
+                    kin = PredictorKinematics::from_escape(tick, decoded, prior_aim);
                 } else {
+                    if !existed {
+                        return Err(Codec4Error::InvalidField);
+                    }
                     let s = cur.take(6)?;
                     let mut arr = [0u8; 6];
                     arr.copy_from_slice(s);
-                    let decoded = decode_grounded_delta_pose(&pred, &arr, grounded);
-                    sample.x = decoded.x;
-                    sample.y = decoded.y;
-                    sample.z = decoded.z;
-                    sample.vx = decoded.vx;
-                    sample.vz = decoded.vz;
+                    kin = kin.apply_grounded_delta(tick, dt_s, &arr, grounded);
                 }
             }
 
             if (header & CODEC4_DIRTY_AIM) != 0 {
                 let s = cur.take(3)?;
                 let (yaw, pitch) = decode_aim_3b([s[0], s[1], s[2]]);
-                sample.yaw = yaw;
-                sample.pitch = pitch;
+                kin.sample.yaw = yaw;
+                kin.sample.pitch = pitch;
             }
 
+            let state = self.predictors.entry(body_id).or_default();
             if (header & CODEC4_DIRTY_HEAT) != 0 {
-                let bins = if (header & CODEC4_FLAG_WIDE_HEAT) != 0 {
-                    let s = cur.take(4)?;
-                    [s[0], s[1], s[2], s[3]]
-                } else {
-                    let s = cur.take(2)?;
-                    unpack_heat_bins_16([s[0], s[1]])
-                };
+                let s = cur.take(2)?;
+                let bins = unpack_heat_bins_16([s[0], s[1]]);
                 state.heat_bins = bins;
                 heat_updates.push((body_id, bins));
             }
@@ -951,8 +1349,9 @@ impl Codec4Session {
                 part_updates.push((body_id, mask));
             }
 
-            state.last = sample;
-            bodies.push((body_id, sample));
+            state.last = kin.sample;
+            self.rx_kinematics.insert(body_id, kin);
+            bodies.push((body_id, kin.sample));
         }
 
         let mut bursts = Vec::with_capacity(burst_count);
@@ -962,23 +1361,20 @@ impl Codec4Session {
             bursts.push(burst);
         }
 
-        let mut occupancy_deltas = Vec::with_capacity(occ_count);
+        let mut occupancy = Vec::with_capacity(occ_count);
         for _ in 0..occ_count {
-            if cur.remaining() < 3 {
-                return Err(Codec4Error::Truncated);
-            }
-            let structure_id = u16::from_le_bytes([cur.bytes[cur.pos], cur.bytes[cur.pos + 1]]);
-            let entry = self
-                .occupancy
-                .entry(structure_id)
-                .or_insert_with(Bitboard64::empty);
-            let (decoded_id, consumed) = decode_occupancy_delta(&cur.bytes[cur.pos..], entry)?;
+            let (structure_id, bb, consumed) = decode_occupancy_abs(&cur.bytes[cur.pos..])?;
             cur.pos += consumed;
-            occupancy_deltas.push((decoded_id, *entry));
+            self.occupancy.insert(structure_id, bb);
+            occupancy.push((structure_id, bb));
         }
 
         if cur.remaining() != 0 {
             return Err(Codec4Error::InvalidField);
+        }
+
+        if self.last_decoded_tick.is_none_or(|prev| tick > prev) {
+            self.last_decoded_tick = Some(tick);
         }
 
         Ok(Codec4DecodedFrame {
@@ -987,7 +1383,7 @@ impl Codec4Session {
             heat_updates,
             part_updates,
             bursts,
-            occupancy_deltas,
+            occupancy,
         })
     }
 }
@@ -1005,25 +1401,6 @@ pub fn unpack_heat_bins_16(bytes: [u8; 2]) -> [u8; 4] {
         (bytes[0] >> 4) & 0x0f,
         bytes[1] & 0x0f,
         (bytes[1] >> 4) & 0x0f,
-    ]
-}
-
-pub fn pack_heat_bins_20(bins: [u8; 4]) -> [u8; 3] {
-    let packed = u32::from(bins[0] & 0x1f)
-        | (u32::from(bins[1] & 0x1f) << 5)
-        | (u32::from(bins[2] & 0x1f) << 10)
-        | (u32::from(bins[3] & 0x1f) << 15);
-    let b = packed.to_le_bytes();
-    [b[0], b[1], b[2]]
-}
-
-pub fn unpack_heat_bins_20(bytes: [u8; 3]) -> [u8; 4] {
-    let packed = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
-    [
-        (packed & 0x1f) as u8,
-        ((packed >> 5) & 0x1f) as u8,
-        ((packed >> 10) & 0x1f) as u8,
-        ((packed >> 15) & 0x1f) as u8,
     ]
 }
 
@@ -1108,64 +1485,30 @@ pub fn decode_burst(bytes: &[u8]) -> Result<(StraceBurst, usize), Codec4Error> {
     Ok((burst, pos))
 }
 
-pub fn encode_occupancy_delta(
+pub fn encode_occupancy_abs(
     structure_id: u16,
-    prev: Bitboard64<Planar8x8>,
-    next: Bitboard64<Planar8x8>,
+    bits: Bitboard64<Planar8x8>,
     out: &mut Vec<u8>,
 ) {
-    let delta = prev.bits ^ next.bits;
     out.extend_from_slice(&structure_id.to_le_bytes());
-    let flips = delta.count_ones();
-    if flips <= 7 {
-        out.push(flips as u8);
-        let mut rem = delta;
-        while rem != 0 {
-            let bit = rem.trailing_zeros() as u8;
-            out.push(bit);
-            rem &= rem - 1;
-        }
-    } else {
-        out.push(0x80);
-        out.extend_from_slice(&delta.to_le_bytes());
-    }
+    out.extend_from_slice(&bits.bits.to_le_bytes());
 }
 
-pub fn decode_occupancy_delta(
+pub fn decode_occupancy_abs(
     bytes: &[u8],
-    current: &mut Bitboard64<Planar8x8>,
-) -> Result<(u16, usize), Codec4Error> {
-    if bytes.len() < 3 {
+) -> Result<(u16, Bitboard64<Planar8x8>, usize), Codec4Error> {
+    if bytes.len() < CODEC4_OCCUPANCY_ABS_LEN {
         return Err(Codec4Error::Truncated);
     }
     let structure_id = u16::from_le_bytes([bytes[0], bytes[1]]);
-    let mode = bytes[2];
-    if mode == 0x80 {
-        if bytes.len() < 11 {
-            return Err(Codec4Error::Truncated);
-        }
-        let delta = u64::from_le_bytes([
-            bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10],
-        ]);
-        current.bits ^= delta;
-        Ok((structure_id, 11))
-    } else if mode <= 7 {
-        let count = usize::from(mode);
-        if bytes.len() < 3 + count {
-            return Err(Codec4Error::Truncated);
-        }
-        let mut delta = 0u64;
-        for &bit in &bytes[3..3 + count] {
-            if bit >= 64 {
-                return Err(Codec4Error::InvalidField);
-            }
-            delta |= 1u64 << bit;
-        }
-        current.bits ^= delta;
-        Ok((structure_id, 3 + count))
-    } else {
-        Err(Codec4Error::InvalidField)
-    }
+    let bits = u64::from_le_bytes([
+        bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],
+    ]);
+    Ok((
+        structure_id,
+        Bitboard64::<Planar8x8>::from_bits(bits),
+        CODEC4_OCCUPANCY_ABS_LEN,
+    ))
 }
 
 fn encode_grounded_delta_pose(pred: &BodyStateSample, target: &BodyStateSample) -> [u8; 6] {
@@ -1205,38 +1548,47 @@ fn decode_grounded_delta_pose(
     }
 }
 
-fn encode_escape_pose(target: &BodyStateSample) -> [u8; 10] {
-    let x_q = quantize_signed_clamped(target.x / POSE_ESCAPE_XZ_QUANTUM_M, 20);
-    let z_q = quantize_signed_clamped(target.z / POSE_ESCAPE_XZ_QUANTUM_M, 20);
-    let y_q = quantize_y_u16(target.y);
-    let vx_q = quantize_signed_clamped(target.vx / VEL_QUANTUM_MPS, 12);
-    let vz_q = quantize_signed_clamped(target.vz / VEL_QUANTUM_MPS, 12);
+pub fn encode_escape_pose(target: &BodyStateSample) -> [u8; 10] {
+    let x_u20 = quantize_escape_xz_u20(target.x);
+    let z_u20 = quantize_escape_xz_u20(target.z);
+    let y_u16 = quantize_y_u16(target.y);
+    let yaw_u8 = quantize_yaw_u8(target.yaw);
+    let vx_q8 = quantize_escape_vel_i8(target.vx);
+    let vz_q8 = quantize_escape_vel_i8(target.vz);
 
-    let xz = (pack_signed(x_q, 20) | (pack_signed(z_q, 20) << 20)).to_le_bytes();
-    let y_bytes = y_q.to_le_bytes();
-    let vel = (pack_signed(vx_q, 12) | (pack_signed(vz_q, 12) << 12)).to_le_bytes();
+    let xz = (u64::from(x_u20) | (u64::from(z_u20) << 20)).to_le_bytes();
+    let y_bytes = y_u16.to_le_bytes();
 
     [
-        xz[0], xz[1], xz[2], xz[3], xz[4], y_bytes[0], y_bytes[1], vel[0], vel[1], vel[2],
+        xz[0],
+        xz[1],
+        xz[2],
+        xz[3],
+        xz[4],
+        y_bytes[0],
+        y_bytes[1],
+        yaw_u8,
+        vx_q8 as u8,
+        vz_q8 as u8,
     ]
 }
 
-fn decode_escape_pose(bytes: &[u8; 10], grounded: bool) -> BodyStateSample {
+pub fn decode_escape_pose(bytes: &[u8; 10], grounded: bool) -> BodyStateSample {
     let xz = u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], 0, 0, 0]);
-    let x_q = unpack_signed(xz, 20);
-    let z_q = unpack_signed(xz >> 20, 20);
-    let y_q = u16::from_le_bytes([bytes[5], bytes[6]]);
-    let vel = u64::from_le_bytes([bytes[7], bytes[8], bytes[9], 0, 0, 0, 0, 0]);
-    let vx_q = unpack_signed(vel, 12);
-    let vz_q = unpack_signed(vel >> 12, 12);
+    let x_u20 = (xz & 0x000f_ffff) as u32;
+    let z_u20 = ((xz >> 20) & 0x000f_ffff) as u32;
+    let y_u16 = u16::from_le_bytes([bytes[5], bytes[6]]);
+    let yaw_u8 = bytes[7];
+    let vx_q8 = bytes[8] as i8;
+    let vz_q8 = bytes[9] as i8;
 
     BodyStateSample {
-        x: (x_q as f32) * POSE_ESCAPE_XZ_QUANTUM_M,
-        y: dequantize_y_u16(y_q),
-        z: (z_q as f32) * POSE_ESCAPE_XZ_QUANTUM_M,
-        vx: (vx_q as f32) * VEL_QUANTUM_MPS,
-        vz: (vz_q as f32) * VEL_QUANTUM_MPS,
-        yaw: 0.0,
+        x: dequantize_escape_xz_u20(x_u20),
+        y: dequantize_y_u16(y_u16),
+        z: dequantize_escape_xz_u20(z_u20),
+        vx: dequantize_escape_vel_i8(vx_q8),
+        vz: dequantize_escape_vel_i8(vz_q8),
+        yaw: dequantize_yaw_u8(yaw_u8),
         pitch: 0.0,
         grounded,
     }
@@ -1310,6 +1662,29 @@ fn quantize_pitch_i8(pitch: f32) -> i8 {
 #[inline]
 fn dequantize_pitch_i8(q: i8) -> f32 {
     (f32::from(q) / 127.0) * FRAC_PI_2
+}
+
+#[inline]
+fn quantize_escape_xz_u20(coord_m: f32) -> u32 {
+    let q = (round_f32(coord_m / POSE_ESCAPE_XZ_QUANTUM_M) as i64)
+        .saturating_add(i64::from(POSE_ESCAPE_XZ_BIAS));
+    q.clamp(0, 0x000f_ffff) as u32
+}
+
+#[inline]
+fn dequantize_escape_xz_u20(q: u32) -> f32 {
+    (((q & 0x000f_ffff) as i32) - POSE_ESCAPE_XZ_BIAS) as f32 * POSE_ESCAPE_XZ_QUANTUM_M
+}
+
+#[inline]
+fn quantize_escape_vel_i8(vel_mps: f32) -> i8 {
+    let q = round_f32(vel_mps / ESCAPE_VEL_QUANTUM_MPS) as i32;
+    q.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8
+}
+
+#[inline]
+fn dequantize_escape_vel_i8(q: i8) -> f32 {
+    f32::from(q) * ESCAPE_VEL_QUANTUM_MPS
 }
 
 #[inline]

@@ -1,37 +1,40 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use strata_net::wire_v2::{
     open_v2_datagram, peek_v2_conn_id, seal_v2_datagram, DownlinkRepairHeader,
     GilbertElliottChannel, NonceDirection, PacketNumberWindow, PublicationHistory128,
-    RepairOutcome, SessionKeys, TapCounters32, V2Header, V2PacketKind, WireV2Error,
-    DOWNLINK_REPAIR_HEADER_LEN, MAX_HISTORY_TICKS, V2_ENVELOPE_OVERHEAD, V2_MAX_PLAINTEXT_LEN,
+    RepairDataPayload, RepairOutcome, RepairReqEntry, RepairReqPayload, SessionKeys, TapCounters32,
+    V2Header, V2PacketKind, WireV2Error, DOWNLINK_REPAIR_HEADER_LEN, MAX_HISTORY_TICKS,
+    MAX_REPAIR_REQ_ENTRIES, REPAIR_DATA_MAX_BODY_LEN, V2_ENVELOPE_OVERHEAD, V2_MAX_PLAINTEXT_LEN,
 };
 
 #[test]
-fn nat_migration_rebinds_only_on_authenticated_conn_id() {
+fn conn_id_key_separation_and_replay_window_immutability_before_auth() {
     let psk = [0x3au8; 32];
     let salt = [0x91u8; 16];
-    let conn_id = 0x51a7_c0de;
-    let keys = SessionKeys::from_psk(&psk, &salt, conn_id);
+    let conn_id_a = 0x51a7_c0de;
+    let conn_id_b = 0x51a7_c0df;
+    let keys_a = SessionKeys::from_psk(&psk, &salt, conn_id_a);
+    let keys_b = SessionKeys::from_psk(&psk, &salt, conn_id_b);
 
-    assert_ne!(keys.c2s, keys.s2c);
-    assert_ne!(keys.c2s, keys.e2h);
-    assert_ne!(keys.c2s, keys.h2e);
-    assert_ne!(keys.s2c, keys.e2h);
-    assert_ne!(keys.s2c, keys.h2e);
-    assert_ne!(keys.e2h, keys.h2e);
+    assert_ne!(keys_a.c2s, keys_a.s2c);
+    assert_ne!(keys_a.c2s, keys_a.e2h);
+    assert_ne!(keys_a.c2s, keys_a.h2e);
+    assert_ne!(keys_a.s2c, keys_a.e2h);
+    assert_ne!(keys_a.s2c, keys_a.h2e);
+    assert_ne!(keys_a.e2h, keys_a.h2e);
+    assert_ne!(keys_a.c2s, keys_b.c2s);
+    assert_ne!(keys_a.s2c, keys_b.s2c);
 
-    let mut bound_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 40001);
     let mut rx_win = PacketNumberWindow::new();
 
     let mut wire = Vec::new();
     seal_v2_datagram(
         V2PacketKind::Input,
-        conn_id,
+        conn_id_a,
         1,
         NonceDirection::ClientToServer,
-        &keys.c2s,
+        &keys_a.c2s,
         b"tick-1",
         &mut wire,
     )
@@ -40,13 +43,13 @@ fn nat_migration_rebinds_only_on_authenticated_conn_id() {
 
     let (peek_kind, peek_conn) = peek_v2_conn_id(&wire).unwrap();
     assert_eq!(peek_kind, V2PacketKind::Input);
-    assert_eq!(peek_conn, conn_id);
+    assert_eq!(peek_conn, conn_id_a);
 
     let mut plain = Vec::new();
     let hdr = open_v2_datagram(
         &wire,
         NonceDirection::ClientToServer,
-        &keys.c2s,
+        &keys_a.c2s,
         &mut rx_win,
         &mut plain,
     )
@@ -55,68 +58,77 @@ fn nat_migration_rebinds_only_on_authenticated_conn_id() {
         hdr,
         V2Header {
             kind: V2PacketKind::Input,
-            conn_id,
+            conn_id: conn_id_a,
             pn: 1
         }
     );
     assert_eq!(plain, b"tick-1");
 
-    let attacker_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)), 55555);
-    let mut forged = Vec::new();
+    let mut forged_wrong_dir = Vec::new();
     seal_v2_datagram(
         V2PacketKind::Input,
-        conn_id,
+        conn_id_a,
         2,
         NonceDirection::ClientToServer,
-        &keys.s2c,
-        b"forged",
-        &mut forged,
+        &keys_a.s2c,
+        b"forged-dir",
+        &mut forged_wrong_dir,
+    )
+    .unwrap();
+
+    let mut forged_wrong_conn = Vec::new();
+    seal_v2_datagram(
+        V2PacketKind::Input,
+        conn_id_a,
+        2,
+        NonceDirection::ClientToServer,
+        &keys_b.c2s,
+        b"forged-conn",
+        &mut forged_wrong_conn,
     )
     .unwrap();
 
     let win_before = rx_win.clone();
-    assert_eq!(
-        open_v2_datagram(
-            &forged,
-            NonceDirection::ClientToServer,
-            &keys.c2s,
-            &mut rx_win,
-            &mut plain,
-        ),
-        Err(WireV2Error::AuthFailed)
-    );
-    assert!(plain.is_empty());
-    assert_eq!(rx_win, win_before);
-    assert_ne!(bound_addr, attacker_addr);
+    for bad_wire in [&forged_wrong_dir, &forged_wrong_conn] {
+        assert_eq!(
+            open_v2_datagram(
+                bad_wire,
+                NonceDirection::ClientToServer,
+                &keys_a.c2s,
+                &mut rx_win,
+                &mut plain,
+            ),
+            Err(WireV2Error::AuthFailed)
+        );
+        assert!(plain.is_empty());
+        assert_eq!(rx_win, win_before);
+    }
 
-    let migrated_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 52123);
-    let mut migrated_wire = Vec::new();
+    let mut valid_pn2 = Vec::new();
     seal_v2_datagram(
         V2PacketKind::Input,
-        conn_id,
+        conn_id_a,
         2,
         NonceDirection::ClientToServer,
-        &keys.c2s,
-        b"after-nat-rebind",
-        &mut migrated_wire,
+        &keys_a.c2s,
+        b"valid-pn2",
+        &mut valid_pn2,
     )
     .unwrap();
 
-    let (_, routed_conn) = peek_v2_conn_id(&migrated_wire).unwrap();
-    assert_eq!(routed_conn, conn_id);
-    let migrated_hdr = open_v2_datagram(
-        &migrated_wire,
+    let (_, routed_conn) = peek_v2_conn_id(&valid_pn2).unwrap();
+    assert_eq!(routed_conn, conn_id_a);
+    let hdr_pn2 = open_v2_datagram(
+        &valid_pn2,
         NonceDirection::ClientToServer,
-        &keys.c2s,
+        &keys_a.c2s,
         &mut rx_win,
         &mut plain,
     )
     .unwrap();
-    assert_eq!(migrated_hdr.conn_id, conn_id);
-    assert_eq!(migrated_hdr.pn, 2);
-    assert_eq!(plain, b"after-nat-rebind");
-    bound_addr = migrated_addr;
-    assert_eq!(bound_addr.port(), 52123);
+    assert_eq!(hdr_pn2.conn_id, conn_id_a);
+    assert_eq!(hdr_pn2.pn, 2);
+    assert_eq!(plain, b"valid-pn2");
 }
 
 #[test]
@@ -333,10 +345,134 @@ fn tap_counters_survive_four_packet_drop_burst_and_nibble_wrap() {
     }
 }
 
+#[test]
+fn downlink_repair_header_and_payloads_self_describing_resolution() {
+    let hdr_next = DownlinkRepairHeader {
+        ack_tick: 10,
+        ack_mask: u32::MAX,
+        parts_mask: 0b0101,
+    };
+    assert_eq!(hdr_next.oldest_incomplete_tick(), Some(11));
+
+    let hdr_complete = DownlinkRepairHeader {
+        ack_tick: 10,
+        ack_mask: u32::MAX,
+        parts_mask: u64::MAX,
+    };
+    assert_eq!(hdr_complete.oldest_incomplete_tick(), None);
+
+    let hdr_zero = DownlinkRepairHeader {
+        ack_tick: 0,
+        ack_mask: u32::MAX,
+        parts_mask: 0,
+    };
+    assert_eq!(hdr_zero.oldest_incomplete_tick(), Some(1));
+
+    let ack_mask_gaps = DownlinkRepairHeader::ack_mask_from_predicate(12, 1, |t| t != 7 && t != 10);
+    let hdr_gaps = DownlinkRepairHeader {
+        ack_tick: 12,
+        ack_mask: ack_mask_gaps,
+        parts_mask: 0b0010,
+    };
+    assert!(hdr_gaps.acks_tick(12));
+    assert!(hdr_gaps.acks_tick(11));
+    assert!(!hdr_gaps.acks_tick(10));
+    assert!(hdr_gaps.acks_tick(9));
+    assert!(!hdr_gaps.acks_tick(7));
+    assert_eq!(hdr_gaps.oldest_incomplete_tick(), Some(7));
+
+    let mut history = PublicationHistory128::new();
+    let p0 = b"t7-p0".to_vec();
+    let p1 = b"t7-p1".to_vec();
+    let p2 = b"t7-p2".to_vec();
+    history.record_tick(7, vec![p0.clone(), p1.clone(), p2.clone()]);
+    assert_eq!(
+        history.request_from_header(&hdr_gaps),
+        Some((7, RepairOutcome::Parts(vec![p0, p2])))
+    );
+
+    let req = RepairReqPayload {
+        entries: vec![
+            RepairReqEntry {
+                tick: 7,
+                held_parts_mask: 0b0010,
+            },
+            RepairReqEntry {
+                tick: 10,
+                held_parts_mask: 0,
+            },
+        ],
+    };
+    let mut buf = Vec::new();
+    req.encode(&mut buf).unwrap();
+    assert_eq!(RepairReqPayload::decode(&buf).unwrap(), req);
+    assert_eq!(RepairReqPayload::decode(&[]), Err(WireV2Error::Truncated));
+    assert_eq!(
+        RepairReqPayload::decode(&buf[..buf.len() - 1]),
+        Err(WireV2Error::Truncated)
+    );
+    let mut trailing = buf.clone();
+    trailing.push(0);
+    assert_eq!(
+        RepairReqPayload::decode(&trailing),
+        Err(WireV2Error::PayloadTooLarge)
+    );
+    let too_many_req = RepairReqPayload {
+        entries: vec![
+            RepairReqEntry {
+                tick: 1,
+                held_parts_mask: 0,
+            };
+            MAX_REPAIR_REQ_ENTRIES + 1
+        ],
+    };
+    assert_eq!(
+        too_many_req.encode(&mut buf),
+        Err(WireV2Error::PayloadTooLarge)
+    );
+
+    let data_msg = RepairDataPayload {
+        tick: 42,
+        part_idx: 2,
+        total_parts: 3,
+        data: b"part-body".to_vec(),
+    };
+    data_msg.encode(&mut buf).unwrap();
+    assert_eq!(RepairDataPayload::decode(&buf).unwrap(), data_msg);
+    assert_eq!(
+        RepairDataPayload::decode(&buf[..5]),
+        Err(WireV2Error::Truncated)
+    );
+    let bad_idx = RepairDataPayload {
+        tick: 42,
+        part_idx: 3,
+        total_parts: 3,
+        data: Vec::new(),
+    };
+    assert_eq!(bad_idx.encode(&mut buf), Err(WireV2Error::BadKind(3)));
+    let oversize_data = RepairDataPayload {
+        tick: 42,
+        part_idx: 0,
+        total_parts: 1,
+        data: vec![0u8; REPAIR_DATA_MAX_BODY_LEN + 1],
+    };
+    assert_eq!(
+        oversize_data.encode(&mut buf),
+        Err(WireV2Error::PayloadTooLarge)
+    );
+}
+
 struct TickReceiveState {
     expected_parts: u8,
     received_mask: u64,
     parts: Vec<Option<Vec<u8>>>,
+}
+
+impl TickReceiveState {
+    fn is_complete(&self) -> bool {
+        let full = DownlinkRepairHeader::missing_parts_mask(self.expected_parts, 0);
+        self.expected_parts > 0 && self.received_mask == full
+    }
 }
 
 #[test]
@@ -355,53 +491,59 @@ fn downlink_repair_10k_ticks_under_2pct_gilbert_elliott_loss_and_expiry() {
     let mut client_win = PacketNumberWindow::new();
     let mut server_win = PacketNumberWindow::new();
 
-    let mut expected_parts_by_tick: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut expected_shapes_by_tick: BTreeMap<u32, Vec<RepairDataPayload>> = BTreeMap::new();
     let mut received_parts: BTreeMap<u32, TickReceiveState> = BTreeMap::new();
-    let mut complete_ticks = 0u32;
-    let mut highest_complete_tick = 0u32;
+    let mut highest_complete_contiguous = 0u32;
+    let mut highest_complete_any = 0u32;
+    let mut highest_seen_tick = 0u32;
 
     let mut total_downlink_sent = 0u64;
     let mut total_downlink_dropped = 0u64;
     let mut current_burst = 0u32;
     let mut max_burst = 0u32;
-    let mut repair_requests_sent = 0u64;
+    let mut ack_repairs_served = 0u64;
+    let mut req_repairs_served = 0u64;
     let mut repaired_parts_received = 0u64;
 
-    let mut in_flight_repair_reqs: VecDeque<(u32, Vec<u8>)> = VecDeque::new();
+    let mut uplink_wire_queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut downlink_wire_queue: VecDeque<Vec<u8>> = VecDeque::new();
     let mut wire = Vec::new();
     let mut plain = Vec::new();
 
     const TOTAL_TICKS: u32 = 10_000;
-    const DRAIN_TICKS: u32 = 32;
+    const DRAIN_TICKS: u32 = 48;
 
     for tick in 1..=(TOTAL_TICKS + DRAIN_TICKS) {
         if tick <= TOTAL_TICKS {
-            let part_count: u8 = ((tick % 3) + 1) as u8;
-            let mut parts = Vec::with_capacity(usize::from(part_count));
-            for part_idx in 0..part_count {
-                let mut payload = Vec::with_capacity(12);
-                payload.extend_from_slice(&tick.to_le_bytes());
-                payload.push(part_idx);
-                payload.push(part_count);
-                payload.extend_from_slice(&(tick ^ (u32::from(part_idx) * 31)).to_le_bytes());
-                parts.push(payload);
+            let total_parts: u8 = ((tick % 3) + 1) as u8;
+            let mut shapes = Vec::with_capacity(usize::from(total_parts));
+            let mut encoded_parts = Vec::with_capacity(usize::from(total_parts));
+            for part_idx in 0..total_parts {
+                let mut body = Vec::with_capacity(8);
+                body.extend_from_slice(&(tick ^ (u32::from(part_idx) * 31)).to_le_bytes());
+                body.extend_from_slice(&((tick.wrapping_mul(17)) ^ u32::from(total_parts)).to_le_bytes());
+                let shape = RepairDataPayload {
+                    tick,
+                    part_idx,
+                    total_parts,
+                    data: body,
+                };
+                let mut part_wire = Vec::new();
+                shape.encode(&mut part_wire).unwrap();
+                shapes.push(shape);
+                encoded_parts.push(part_wire);
             }
-            history.record_tick(tick, parts.clone());
-            expected_parts_by_tick.insert(tick, parts.clone());
-            received_parts.entry(tick).or_insert_with(|| TickReceiveState {
-                expected_parts: part_count,
-                received_mask: 0u64,
-                parts: vec![None; usize::from(part_count)],
-            });
+            history.record_tick(tick, encoded_parts.clone());
+            expected_shapes_by_tick.insert(tick, shapes);
 
-            for part_payload in &parts {
+            for part_wire in &encoded_parts {
                 seal_v2_datagram(
                     V2PacketKind::Bundle,
                     conn_id,
                     server_pn,
                     NonceDirection::ServerToClient,
                     &keys.s2c,
-                    part_payload,
+                    part_wire,
                     &mut wire,
                 )
                 .unwrap();
@@ -416,129 +558,208 @@ fn downlink_repair_10k_ticks_under_2pct_gilbert_elliott_loss_and_expiry() {
                     }
                 } else {
                     current_burst = 0;
-                    open_v2_datagram(
-                        &wire,
-                        NonceDirection::ServerToClient,
-                        &keys.s2c,
-                        &mut client_win,
-                        &mut plain,
-                    )
-                    .unwrap();
-                    ingest_part(&plain, &mut received_parts);
+                    downlink_wire_queue.push_back(wire.clone());
                 }
             }
         }
 
-        while let Some((req_tick, req_wire)) = in_flight_repair_reqs.pop_front() {
-            if !uplink_ch.step_drop() {
-                open_v2_datagram(
-                    &req_wire,
-                    NonceDirection::ClientToServer,
-                    &keys.c2s,
-                    &mut server_win,
-                    &mut plain,
-                )
-                .unwrap();
-                let repair_hdr = DownlinkRepairHeader::from_bytes(&plain).unwrap();
-                let outcome = history.request(req_tick, repair_hdr.parts_mask);
-                match outcome {
-                    RepairOutcome::Parts(repair_parts) => {
-                        for part_payload in repair_parts {
-                            seal_v2_datagram(
-                                V2PacketKind::RepairData,
-                                conn_id,
-                                server_pn,
-                                NonceDirection::ServerToClient,
-                                &keys.s2c,
-                                &part_payload,
-                                &mut wire,
-                            )
-                            .unwrap();
-                            server_pn += 1;
-                            if !downlink_ch.step_drop() {
-                                open_v2_datagram(
-                                    &wire,
-                                    NonceDirection::ServerToClient,
-                                    &keys.s2c,
-                                    &mut client_win,
-                                    &mut plain,
-                                )
-                                .unwrap();
-                                if ingest_part(&plain, &mut received_parts) {
-                                    repaired_parts_received += 1;
+        while let Some(req_wire) = uplink_wire_queue.pop_front() {
+            if uplink_ch.step_drop() {
+                continue;
+            }
+            let hdr = open_v2_datagram(
+                &req_wire,
+                NonceDirection::ClientToServer,
+                &keys.c2s,
+                &mut server_win,
+                &mut plain,
+            )
+            .unwrap();
+            assert_eq!(hdr.conn_id, conn_id);
+
+            match hdr.kind {
+                V2PacketKind::Ack => {
+                    let repair_hdr = DownlinkRepairHeader::from_bytes(&plain).unwrap();
+                    if let Some((req_tick, outcome)) = history.request_from_header(&repair_hdr) {
+                        match outcome {
+                            RepairOutcome::Parts(repair_parts) => {
+                                for part_wire in repair_parts {
+                                    ack_repairs_served += 1;
+                                    seal_v2_datagram(
+                                        V2PacketKind::RepairData,
+                                        conn_id,
+                                        server_pn,
+                                        NonceDirection::ServerToClient,
+                                        &keys.s2c,
+                                        &part_wire,
+                                        &mut wire,
+                                    )
+                                    .unwrap();
+                                    server_pn += 1;
+                                    if !downlink_ch.step_drop() {
+                                        downlink_wire_queue.push_back(wire.clone());
+                                    }
                                 }
+                            }
+                            RepairOutcome::ExpiredNeedsKeyframe { oldest_retained } => {
+                                panic!(
+                                    "unexpected expiry for ack-derived tick {req_tick} (oldest {oldest_retained})"
+                                );
                             }
                         }
                     }
-                    RepairOutcome::ExpiredNeedsKeyframe { oldest_retained } => {
-                        panic!("unexpected expiry for tick {req_tick} (oldest {oldest_retained})");
+                }
+                V2PacketKind::RepairReq => {
+                    let req = RepairReqPayload::decode(&plain).unwrap();
+                    for entry in req.entries {
+                        match history.request_from_received(entry.tick, entry.held_parts_mask) {
+                            RepairOutcome::Parts(repair_parts) => {
+                                for part_wire in repair_parts {
+                                    req_repairs_served += 1;
+                                    seal_v2_datagram(
+                                        V2PacketKind::RepairData,
+                                        conn_id,
+                                        server_pn,
+                                        NonceDirection::ServerToClient,
+                                        &keys.s2c,
+                                        &part_wire,
+                                        &mut wire,
+                                    )
+                                    .unwrap();
+                                    server_pn += 1;
+                                    if !downlink_ch.step_drop() {
+                                        downlink_wire_queue.push_back(wire.clone());
+                                    }
+                                }
+                            }
+                            RepairOutcome::ExpiredNeedsKeyframe { oldest_retained } => {
+                                panic!(
+                                    "unexpected expiry for req tick {} (oldest {oldest_retained})",
+                                    entry.tick
+                                );
+                            }
+                        }
                     }
                 }
+                other => panic!("unexpected uplink packet kind {other:?}"),
             }
         }
 
-        while let Some(state) = received_parts.get(&(highest_complete_tick + 1)) {
-            let full = DownlinkRepairHeader::missing_parts_mask(state.expected_parts, 0);
-            if state.received_mask == full {
-                highest_complete_tick += 1;
-                complete_ticks += 1;
+        while let Some(pkt_wire) = downlink_wire_queue.pop_front() {
+            let hdr = open_v2_datagram(
+                &pkt_wire,
+                NonceDirection::ServerToClient,
+                &keys.s2c,
+                &mut client_win,
+                &mut plain,
+            )
+            .unwrap();
+            assert_eq!(hdr.conn_id, conn_id);
+            let decoded_part = RepairDataPayload::decode(&plain).unwrap();
+            if decoded_part.tick > highest_seen_tick {
+                highest_seen_tick = decoded_part.tick;
+            }
+            let newly_inserted = ingest_repair_part(&decoded_part, &mut received_parts);
+            if hdr.kind == V2PacketKind::RepairData && newly_inserted {
+                repaired_parts_received += 1;
+            }
+            if received_parts
+                .get(&decoded_part.tick)
+                .is_some_and(TickReceiveState::is_complete)
+                && decoded_part.tick > highest_complete_any
+            {
+                highest_complete_any = decoded_part.tick;
+            }
+        }
+
+        while received_parts
+            .get(&(highest_complete_contiguous + 1))
+            .is_some_and(TickReceiveState::is_complete)
+        {
+            highest_complete_contiguous += 1;
+        }
+
+        let incomplete_ticks: Vec<(u32, u64)> = ((highest_complete_contiguous + 1)
+            ..=highest_seen_tick)
+            .filter_map(|t| match received_parts.get(&t) {
+                Some(state) if state.is_complete() => None,
+                Some(state) => Some((t, state.received_mask)),
+                None => Some((t, 0u64)),
+            })
+            .collect();
+
+        let ack_mask = DownlinkRepairHeader::ack_mask_from_predicate(
+            highest_complete_any,
+            1,
+            |t| received_parts.get(&t).is_some_and(TickReceiveState::is_complete),
+        );
+
+        let parts_mask = if let Some(&(oldest_gap, held_mask)) = incomplete_ticks.first() {
+            let probe = DownlinkRepairHeader {
+                ack_tick: highest_complete_any,
+                ack_mask,
+                parts_mask: held_mask,
+            };
+            if probe.oldest_incomplete_tick() == Some(oldest_gap) {
+                held_mask
             } else {
-                break;
+                u64::MAX
             }
+        } else if tick > TOTAL_TICKS && highest_complete_contiguous < TOTAL_TICKS {
+            0u64
+        } else {
+            u64::MAX
+        };
+
+        let ack_hdr = DownlinkRepairHeader {
+            ack_tick: highest_complete_any,
+            ack_mask,
+            parts_mask,
+        };
+        if ack_hdr.oldest_incomplete_tick().is_some() {
+            let mut ack_payload = [0u8; DOWNLINK_REPAIR_HEADER_LEN];
+            ack_hdr.encode(&mut ack_payload).unwrap();
+            let mut ack_wire = Vec::new();
+            seal_v2_datagram(
+                V2PacketKind::Ack,
+                conn_id,
+                client_pn,
+                NonceDirection::ClientToServer,
+                &keys.c2s,
+                &ack_payload,
+                &mut ack_wire,
+            )
+            .unwrap();
+            client_pn += 1;
+            uplink_wire_queue.push_back(ack_wire);
         }
 
-        let latest_published = tick.min(TOTAL_TICKS);
-        let mut ack_mask = 0u32;
-        for k in 0..32u32 {
-            if let Some(check_tick) = highest_complete_tick.checked_sub(1 + k) {
-                if check_tick >= 1 {
-                    ack_mask |= 1u32 << k;
-                }
-            }
-        }
-
-        let mut queued = 0usize;
-        for target_tick in (highest_complete_tick + 1)..=latest_published {
-            if let Some(state) = received_parts.get(&target_tick) {
-                let missing = DownlinkRepairHeader::missing_parts_mask(
-                    state.expected_parts,
-                    state.received_mask,
-                );
-                if missing != 0 {
-                    let repair_hdr = DownlinkRepairHeader {
-                        ack_tick: highest_complete_tick,
-                        ack_mask,
-                        parts_mask: missing,
-                    };
-                    let mut req_payload = [0u8; DOWNLINK_REPAIR_HEADER_LEN];
-                    repair_hdr.encode(&mut req_payload).unwrap();
-                    let decoded_hdr = DownlinkRepairHeader::from_bytes(&req_payload).unwrap();
-                    assert_eq!(decoded_hdr, repair_hdr);
-                    if highest_complete_tick > 1 {
-                        assert!(decoded_hdr.acks_tick(highest_complete_tick));
-                        assert!(decoded_hdr.acks_tick(highest_complete_tick - 1));
-                    }
-
-                    let mut req_wire = Vec::new();
-                    seal_v2_datagram(
-                        V2PacketKind::RepairReq,
-                        conn_id,
-                        client_pn,
-                        NonceDirection::ClientToServer,
-                        &keys.c2s,
-                        &req_payload,
-                        &mut req_wire,
-                    )
-                    .unwrap();
-                    client_pn += 1;
-                    in_flight_repair_reqs.push_back((target_tick, req_wire));
-                    repair_requests_sent += 1;
-                    queued += 1;
-                    if queued >= 4 {
-                        break;
-                    }
-                }
-            }
+        if incomplete_ticks.len() > 1 {
+            let entries: Vec<RepairReqEntry> = incomplete_ticks
+                .iter()
+                .skip(1)
+                .take(4)
+                .map(|&(t, held)| RepairReqEntry {
+                    tick: t,
+                    held_parts_mask: held,
+                })
+                .collect();
+            let req = RepairReqPayload { entries };
+            let mut req_payload = Vec::new();
+            req.encode(&mut req_payload).unwrap();
+            let mut req_wire = Vec::new();
+            seal_v2_datagram(
+                V2PacketKind::RepairReq,
+                conn_id,
+                client_pn,
+                NonceDirection::ClientToServer,
+                &keys.c2s,
+                &req_payload,
+                &mut req_wire,
+            )
+            .unwrap();
+            client_pn += 1;
+            uplink_wire_queue.push_back(req_wire);
         }
     }
 
@@ -549,56 +770,113 @@ fn downlink_repair_10k_ticks_under_2pct_gilbert_elliott_loss_and_expiry() {
         loss_rate
     );
     assert!(max_burst >= 2, "expected burst drops >= 2, got {max_burst}");
-    assert!(repair_requests_sent > 0);
+    assert!(ack_repairs_served > 0);
+    assert!(req_repairs_served > 0);
     assert!(repaired_parts_received > 0);
-    assert_eq!(complete_ticks, TOTAL_TICKS);
-    assert_eq!(highest_complete_tick, TOTAL_TICKS);
+    assert_eq!(highest_complete_contiguous, TOTAL_TICKS);
 
-    for (tick, expected) in &expected_parts_by_tick {
-        let state = &received_parts[tick];
-        let assembled: Vec<Vec<u8>> = state
-            .parts
-            .iter()
-            .map(|p| p.clone().expect("every part must be recovered"))
-            .collect();
-        assert_eq!(&assembled, expected);
+    for (tick, expected_shapes) in &expected_shapes_by_tick {
+        let state = received_parts
+            .get(tick)
+            .expect("every tick must be present");
+        assert_eq!(state.expected_parts as usize, expected_shapes.len());
+        for (idx, expected) in expected_shapes.iter().enumerate() {
+            let actual_bytes = state.parts[idx]
+                .as_ref()
+                .expect("every part must be recovered");
+            let actual = RepairDataPayload::decode(actual_bytes).unwrap();
+            assert_eq!(&actual, expected);
+        }
     }
 
     assert_eq!(history.retained_count(), MAX_HISTORY_TICKS);
     let expected_oldest = TOTAL_TICKS - (MAX_HISTORY_TICKS as u32) + 1;
     assert_eq!(history.oldest_tick, expected_oldest);
 
+    let expired_req = RepairReqPayload {
+        entries: vec![
+            RepairReqEntry {
+                tick: expected_oldest - 1,
+                held_parts_mask: 0,
+            },
+            RepairReqEntry {
+                tick: 1,
+                held_parts_mask: 0,
+            },
+            RepairReqEntry {
+                tick: expected_oldest,
+                held_parts_mask: 0,
+            },
+        ],
+    };
+    let mut expired_plain = Vec::new();
+    expired_req.encode(&mut expired_plain).unwrap();
+    let mut expired_wire = Vec::new();
+    seal_v2_datagram(
+        V2PacketKind::RepairReq,
+        conn_id,
+        client_pn,
+        NonceDirection::ClientToServer,
+        &keys.c2s,
+        &expired_plain,
+        &mut expired_wire,
+    )
+    .unwrap();
+    let open_hdr = open_v2_datagram(
+        &expired_wire,
+        NonceDirection::ClientToServer,
+        &keys.c2s,
+        &mut server_win,
+        &mut plain,
+    )
+    .unwrap();
+    assert_eq!(open_hdr.kind, V2PacketKind::RepairReq);
+    let decoded_expired = RepairReqPayload::decode(&plain).unwrap();
     assert_eq!(
-        history.request(expected_oldest - 1, 1),
+        history.request_from_received(
+            decoded_expired.entries[0].tick,
+            decoded_expired.entries[0].held_parts_mask
+        ),
         RepairOutcome::ExpiredNeedsKeyframe {
             oldest_retained: expected_oldest
         }
     );
     assert_eq!(
-        history.request(1, 1),
+        history.request_from_received(
+            decoded_expired.entries[1].tick,
+            decoded_expired.entries[1].held_parts_mask
+        ),
         RepairOutcome::ExpiredNeedsKeyframe {
             oldest_retained: expected_oldest
         }
     );
-    match history.request(expected_oldest, 1) {
-        RepairOutcome::Parts(parts) => assert_eq!(parts.len(), 1),
+    match history.request_from_received(
+        decoded_expired.entries[2].tick,
+        decoded_expired.entries[2].held_parts_mask,
+    ) {
+        RepairOutcome::Parts(parts) => {
+            assert_eq!(parts.len(), expected_shapes_by_tick[&expected_oldest].len());
+        }
         other => panic!("expected oldest retained tick to be served, got {other:?}"),
     }
 }
 
-fn ingest_part(payload: &[u8], received: &mut BTreeMap<u32, TickReceiveState>) -> bool {
-    let tick = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-    let part_idx = payload[4];
-    let part_count = payload[5];
-    let entry = received.entry(tick).or_insert_with(|| TickReceiveState {
-        expected_parts: part_count,
+fn ingest_repair_part(
+    part: &RepairDataPayload,
+    received: &mut BTreeMap<u32, TickReceiveState>,
+) -> bool {
+    let entry = received.entry(part.tick).or_insert_with(|| TickReceiveState {
+        expected_parts: part.total_parts,
         received_mask: 0u64,
-        parts: vec![None; usize::from(part_count)],
+        parts: vec![None; usize::from(part.total_parts)],
     });
-    let bit = 1u64 << part_idx;
+    assert_eq!(entry.expected_parts, part.total_parts);
+    let bit = 1u64 << part.part_idx;
     if (entry.received_mask & bit) == 0 {
+        let mut encoded = Vec::new();
+        part.encode(&mut encoded).unwrap();
         entry.received_mask |= bit;
-        entry.parts[usize::from(part_idx)] = Some(payload.to_vec());
+        entry.parts[usize::from(part.part_idx)] = Some(encoded);
         true
     } else {
         false

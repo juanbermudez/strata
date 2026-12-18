@@ -9,6 +9,10 @@ pub const V2_ENVELOPE_OVERHEAD: usize = 24;
 pub const V2_MAX_PLAINTEXT_LEN: usize = 1176;
 pub const MAX_HISTORY_TICKS: usize = 128;
 pub const DOWNLINK_REPAIR_HEADER_LEN: usize = 16;
+pub const REPAIR_REQ_ENTRY_LEN: usize = 12;
+pub const MAX_REPAIR_REQ_ENTRIES: usize = (V2_MAX_PLAINTEXT_LEN - 1) / REPAIR_REQ_ENTRY_LEN;
+pub const REPAIR_DATA_HEADER_LEN: usize = 6;
+pub const REPAIR_DATA_MAX_BODY_LEN: usize = V2_MAX_PLAINTEXT_LEN - REPAIR_DATA_HEADER_LEN;
 
 const PN24_WINDOW: u64 = 1u64 << 24;
 const PN24_HALF_WINDOW: u64 = 1u64 << 23;
@@ -238,6 +242,165 @@ impl DownlinkRepairHeader {
         };
         full & !received_mask
     }
+
+    pub fn ack_mask_from_predicate<F: Fn(u32) -> bool>(
+        ack_tick: u32,
+        min_tick: u32,
+        is_complete: F,
+    ) -> u32 {
+        let mut mask = u32::MAX;
+        for k in 0..32u32 {
+            let Some(t) = ack_tick.checked_sub(1 + k) else {
+                break;
+            };
+            if t < min_tick {
+                break;
+            }
+            if !is_complete(t) {
+                mask &= !(1u32 << k);
+            }
+        }
+        mask
+    }
+
+    pub fn oldest_incomplete_tick(&self) -> Option<u32> {
+        for k in (0..32u32).rev() {
+            let Some(t) = self.ack_tick.checked_sub(1 + k) else {
+                continue;
+            };
+            if ((self.ack_mask >> k) & 1) == 0 {
+                return Some(t);
+            }
+        }
+        if self.parts_mask != u64::MAX {
+            self.ack_tick.checked_add(1)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepairReqEntry {
+    pub tick: u32,
+    pub held_parts_mask: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepairReqPayload {
+    pub entries: Vec<RepairReqEntry>,
+}
+
+impl RepairReqPayload {
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), WireV2Error> {
+        if self.entries.len() > MAX_REPAIR_REQ_ENTRIES {
+            return Err(WireV2Error::PayloadTooLarge);
+        }
+        let total = 1 + self.entries.len() * REPAIR_REQ_ENTRY_LEN;
+        out.clear();
+        out.reserve(total);
+        out.push(self.entries.len() as u8);
+        for entry in &self.entries {
+            out.extend_from_slice(&entry.tick.to_le_bytes());
+            out.extend_from_slice(&entry.held_parts_mask.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireV2Error> {
+        if bytes.is_empty() {
+            return Err(WireV2Error::Truncated);
+        }
+        let count = usize::from(bytes[0]);
+        if count > MAX_REPAIR_REQ_ENTRIES {
+            return Err(WireV2Error::PayloadTooLarge);
+        }
+        let expected = 1 + count * REPAIR_REQ_ENTRY_LEN;
+        if bytes.len() < expected {
+            return Err(WireV2Error::Truncated);
+        }
+        if bytes.len() > expected {
+            return Err(WireV2Error::PayloadTooLarge);
+        }
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = 1 + i * REPAIR_REQ_ENTRY_LEN;
+            let tick = u32::from_le_bytes([
+                bytes[base],
+                bytes[base + 1],
+                bytes[base + 2],
+                bytes[base + 3],
+            ]);
+            let held_parts_mask = u64::from_le_bytes([
+                bytes[base + 4],
+                bytes[base + 5],
+                bytes[base + 6],
+                bytes[base + 7],
+                bytes[base + 8],
+                bytes[base + 9],
+                bytes[base + 10],
+                bytes[base + 11],
+            ]);
+            entries.push(RepairReqEntry {
+                tick,
+                held_parts_mask,
+            });
+        }
+        Ok(Self { entries })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepairDataPayload {
+    pub tick: u32,
+    pub part_idx: u8,
+    pub total_parts: u8,
+    pub data: Vec<u8>,
+}
+
+impl RepairDataPayload {
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), WireV2Error> {
+        if self.total_parts == 0
+            || usize::from(self.total_parts) > MAX_PARTS_PER_TICK
+            || self.part_idx >= self.total_parts
+        {
+            return Err(WireV2Error::BadKind(self.part_idx));
+        }
+        if self.data.len() > REPAIR_DATA_MAX_BODY_LEN {
+            return Err(WireV2Error::PayloadTooLarge);
+        }
+        out.clear();
+        out.reserve(REPAIR_DATA_HEADER_LEN + self.data.len());
+        out.extend_from_slice(&self.tick.to_le_bytes());
+        out.push(self.part_idx);
+        out.push(self.total_parts);
+        out.extend_from_slice(&self.data);
+        Ok(())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireV2Error> {
+        if bytes.len() < REPAIR_DATA_HEADER_LEN {
+            return Err(WireV2Error::Truncated);
+        }
+        if bytes.len() > V2_MAX_PLAINTEXT_LEN {
+            return Err(WireV2Error::PayloadTooLarge);
+        }
+        let tick = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let part_idx = bytes[4];
+        let total_parts = bytes[5];
+        if total_parts == 0
+            || usize::from(total_parts) > MAX_PARTS_PER_TICK
+            || part_idx >= total_parts
+        {
+            return Err(WireV2Error::BadKind(part_idx));
+        }
+        Ok(Self {
+            tick,
+            part_idx,
+            total_parts,
+            data: bytes[REPAIR_DATA_HEADER_LEN..].to_vec(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -369,6 +532,14 @@ impl PublicationHistory128 {
         };
         let missing = DownlinkRepairHeader::missing_parts_mask(count, received_parts_mask);
         self.request(tick, missing)
+    }
+
+    pub fn request_from_header(
+        &self,
+        header: &DownlinkRepairHeader,
+    ) -> Option<(u32, RepairOutcome)> {
+        let tick = header.oldest_incomplete_tick()?;
+        Some((tick, self.request_from_received(tick, header.parts_mask)))
     }
 }
 
