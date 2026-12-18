@@ -1650,3 +1650,126 @@ fn codec4_session_query_helpers_and_step_unobserved_tick() {
     rx_step.step_unobserved_tick(3, dt_s);
     assert_eq!(rx_step.predictors[&0].last, at_t5);
 }
+
+#[test]
+fn quantized_velocity_jitter_does_not_trigger_dash_escape() {
+    let dt_s = 1.0 / 30.0;
+    let observer = [0.0f32, 0.0, 0.0];
+    let mut sender = Codec4Session::new(300);
+    let mut receiver = Codec4Session::new(300);
+    let mut wire = Vec::new();
+
+    let mut x = 50.0f32;
+    let z = 0.0f32;
+    let base_vx = 3.0f32;
+
+    for tick in 1..=20u32 {
+        let vx = if tick % 2 == 0 {
+            base_vx + 0.06
+        } else {
+            base_vx
+        };
+        if tick > 1 {
+            x += vx * dt_s;
+        }
+        let sample = BodyStateSample {
+            x,
+            y: 1.0,
+            z,
+            vx,
+            vz: 0.0,
+            yaw: 0.5,
+            pitch: 0.0,
+            grounded: true,
+        };
+        sender
+            .encode_tick(
+                &Codec4TickInput {
+                    tick,
+                    dt_s,
+                    observer_pos: observer,
+                    bodies: &[(0, sample)],
+                    heat_updates: &[],
+                    part_updates: &[],
+                    bursts: &[],
+                    occupancy: &[],
+                    force_resync: false,
+                },
+                &mut wire,
+            )
+            .unwrap();
+        receiver.decode_tick(dt_s, &wire).unwrap();
+        sender.on_ack(tick, u32::MAX);
+
+        if tick == 1 {
+            assert_eq!(sender.escape_pose_count, 1);
+        } else {
+            assert_eq!(sender.escape_pose_count, 1);
+            assert!(
+                sender.last_encoded_body_bytes < 13,
+                "tick {tick} unexpectedly sent {} body bytes",
+                sender.last_encoded_body_bytes
+            );
+        }
+        let rx_pose = receiver.predictors[&0].last;
+        let eps = epsilon_m(sample.distance_to_point(observer));
+        assert!(sample.position_error_m(&rx_pose) <= eps);
+    }
+}
+
+#[test]
+fn genuine_dash_impulse_triggers_high_jerk_escape() {
+    let dt_s = 1.0 / 30.0;
+    let observer = [0.0f32, 0.0, 0.0];
+    let mut sender = Codec4Session::new(300);
+    let mut receiver = Codec4Session::new(300);
+    let mut wire = Vec::new();
+
+    let mut x = 50.0f32;
+    for tick in 1..=5u32 {
+        let vx = if tick < 5 { 3.0 } else { 3.75 };
+        if tick > 1 {
+            x += vx * dt_s;
+        }
+        let sample = BodyStateSample {
+            x,
+            y: 1.0,
+            z: 0.0,
+            vx,
+            vz: 0.0,
+            yaw: 0.5,
+            pitch: 0.0,
+            grounded: true,
+        };
+        sender
+            .encode_tick(
+                &Codec4TickInput {
+                    tick,
+                    dt_s,
+                    observer_pos: observer,
+                    bodies: &[(0, sample)],
+                    heat_updates: &[],
+                    part_updates: &[],
+                    bursts: &[],
+                    occupancy: &[],
+                    force_resync: false,
+                },
+                &mut wire,
+            )
+            .unwrap();
+        receiver.decode_tick(dt_s, &wire).unwrap();
+        sender.on_ack(tick, u32::MAX);
+
+        if tick < 5 {
+            assert_eq!(sender.escape_pose_count, 1);
+        } else {
+            assert_eq!(sender.escape_pose_count, 2);
+            assert_ne!(wire[12] & CODEC4_DIRTY_POSE, 0);
+            assert_ne!(wire[12] & CODEC4_FLAG_ESCAPE, 0);
+            assert_eq!(sender.last_encoded_body_bytes, 2 + 1 + 10);
+        }
+        let rx_pose = receiver.predictors[&0].last;
+        let eps = epsilon_m(sample.distance_to_point(observer));
+        assert!(sample.position_error_m(&rx_pose) <= eps);
+    }
+}
