@@ -13,6 +13,7 @@ use crate::hit::{expand_hit_rect, resolve_hit_rects};
 use crate::tokens::UiThemeTokens;
 use crate::{
     ControlVariant, ResolvedUiNode, StateAttr, SurfaceRole, UiDrawCmd, UiDrawList, UiRect,
+    UiStateMask,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -334,11 +335,20 @@ pub fn push_slot_tile(
 
     if let Some(sub) = props.subtitle {
         if !sub.is_empty() {
+            let subtitle_rgba = if matches!(
+                props.variant,
+                ControlVariant::Primary | ControlVariant::Danger
+            ) || states.contains(UiStateMask::DISABLED)
+            {
+                colors.ink
+            } else {
+                style.palette.ink_muted
+            };
             out.commands.push(UiDrawCmd::TextRun {
                 origin: [text_x, draw_rect.y + 6.0 + style.text_md_px + 3.0],
                 size_px: style.text_sm_px,
                 tabular_nums: true,
-                rgba: style.palette.ink_muted,
+                rgba: subtitle_rgba,
                 text: String::from(sub),
                 clip: props.clip.or(Some(draw_rect)),
             });
@@ -356,6 +366,11 @@ pub fn push_slot_tile(
                 badge_w,
                 badge_h,
             );
+            let badge_ink = if states.contains(UiStateMask::DISABLED) {
+                style.palette.disabled_ink
+            } else {
+                style.palette.ink_primary
+            };
             out.commands.push(UiDrawCmd::Quad {
                 rect: badge_rect,
                 radius_px: style.radius_sm,
@@ -368,7 +383,7 @@ pub fn push_slot_tile(
                 origin: [badge_rect.x + 5.0, badge_rect.y + 3.0],
                 size_px: style.text_sm_px,
                 tabular_nums: true,
-                rgba: colors.ink,
+                rgba: badge_ink,
                 text: String::from(badge),
                 clip: Some(badge_rect),
             });

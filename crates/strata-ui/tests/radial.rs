@@ -1027,8 +1027,20 @@ fn component_palette_dark_and_light_meet_wcag_contrast_floors() {
         let accent = wcag_composite_over(p.accent_bg, canvas);
         let telemetry = wcag_composite_over(p.telemetry_fill, canvas);
         let ghost_on_panel = wcag_composite_over(p.ghost_fill, panel);
+        let selected_row = wcag_composite_over(
+            [p.selected_accent[0], p.selected_accent[1], p.selected_accent[2], 0.24],
+            panel,
+        );
+        let slot_drag_bg = wcag_composite_over(
+            [p.selected_accent[0], p.selected_accent[1], p.selected_accent[2], 0.22],
+            panel,
+        );
+        let slot_snap_bg = wcag_composite_over(
+            [p.success_accent[0], p.success_accent[1], p.success_accent[2], 0.20],
+            panel,
+        );
 
-        let ink_pairs: [(&str, [f32; 4], [f32; 4]); 16] = [
+        let ink_pairs: [(&str, [f32; 4], [f32; 4]); 24] = [
             ("primary_ink/primary_fill", p.primary_ink, p.primary_fill),
             ("secondary_ink/secondary_fill", p.secondary_ink, p.secondary_fill),
             ("danger_ink/danger_fill", p.danger_ink, p.danger_fill),
@@ -1045,6 +1057,14 @@ fn component_palette_dark_and_light_meet_wcag_contrast_floors() {
             ("ink_muted/elevated", p.ink_muted, elevated),
             ("ink_muted/modal", p.ink_muted, modal),
             ("ink_muted/inset", p.ink_muted, inset),
+            ("error_accent/telemetry_fill", p.error_accent, telemetry),
+            ("warning_accent/telemetry_fill", p.warning_accent, telemetry),
+            ("success_accent/telemetry_fill", p.success_accent, telemetry),
+            ("selected_accent/telemetry_fill", p.selected_accent, telemetry),
+            ("ink_muted/telemetry_fill", p.ink_muted, telemetry),
+            ("ink_muted/selected_row", p.ink_muted, selected_row),
+            ("ink_muted/slot_drag_bg", p.ink_muted, slot_drag_bg),
+            ("ink_muted/slot_snap_bg", p.ink_muted, slot_snap_bg),
         ];
 
         for (pair_name, fg, bg) in ink_pairs {
@@ -1074,6 +1094,94 @@ fn component_palette_dark_and_light_meet_wcag_contrast_floors() {
             );
         }
     }
+}
+
+#[test]
+fn slot_tile_primary_and_disabled_subtitle_and_badge_ink_match_surface() {
+    let tokens = UiThemeTokens::default();
+    let style = ComponentStyle::dark();
+    let rect = UiRect::new(20.0, 20.0, 180.0, 52.0);
+
+    let behavior = SlotTileBehavior::new(UiNodeId(70), 0);
+    let mut props = SlotTileProps::new("Primary Slot");
+    props.variant = ControlVariant::Primary;
+    props.subtitle = Some("14.2 kg");
+    props.badge = Some("+8");
+
+    let mut primary_out = UiDrawList::default();
+    push_slot_tile(rect, &behavior, &props, &tokens, &style, &mut primary_out);
+
+    let subtitle_rgba = primary_out
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            UiDrawCmd::TextRun { text, rgba, .. } if text == "14.2 kg" => Some(*rgba),
+            _ => None,
+        })
+        .expect("primary slot subtitle");
+    let badge_rgba = primary_out
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            UiDrawCmd::TextRun { text, rgba, .. } if text == "+8" => Some(*rgba),
+            _ => None,
+        })
+        .expect("primary slot badge");
+    assert_eq!(subtitle_rgba, ComponentPalette::dark().primary_ink);
+    assert_eq!(badge_rgba, ComponentPalette::dark().ink_primary);
+
+    let mut danger_props = props;
+    danger_props.variant = ControlVariant::Danger;
+    let mut danger_out = UiDrawList::default();
+    push_slot_tile(rect, &behavior, &danger_props, &tokens, &style, &mut danger_out);
+    let danger_subtitle = danger_out
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            UiDrawCmd::TextRun { text, rgba, .. } if text == "14.2 kg" => Some(*rgba),
+            _ => None,
+        })
+        .expect("danger slot subtitle");
+    let danger_badge = danger_out
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            UiDrawCmd::TextRun { text, rgba, .. } if text == "+8" => Some(*rgba),
+            _ => None,
+        })
+        .expect("danger slot badge");
+    assert_eq!(danger_subtitle, ComponentPalette::dark().danger_ink);
+    assert_eq!(danger_badge, ComponentPalette::dark().ink_primary);
+
+    let mut disabled_behavior = behavior;
+    disabled_behavior.disabled = true;
+    let mut disabled_out = UiDrawList::default();
+    push_slot_tile(
+        rect,
+        &disabled_behavior,
+        &props,
+        &tokens,
+        &style,
+        &mut disabled_out,
+    );
+    let disabled_subtitle = disabled_out
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            UiDrawCmd::TextRun { text, rgba, .. } if text == "14.2 kg" => Some(*rgba),
+            _ => None,
+        })
+        .expect("disabled slot subtitle");
+    let disabled_badge = disabled_out
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            UiDrawCmd::TextRun { text, rgba, .. } if text == "+8" => Some(*rgba),
+            _ => None,
+        })
+        .expect("disabled slot badge");
+    assert_eq!(disabled_subtitle, ComponentPalette::dark().disabled_ink);
+    assert_eq!(disabled_badge, ComponentPalette::dark().disabled_ink);
 }
 
 #[test]
