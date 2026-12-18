@@ -16,6 +16,8 @@ const MAX_POOL_WORKERS: usize = 8;
 const AOI_NEAR_MAX_M: f32 = 120.0;
 const AOI_MID_MAX_M: f32 = 350.0;
 const AOI_FAR_MAX_M: f32 = 1200.0;
+const AOI_FAR_MAX_SQ_M2: f32 = AOI_FAR_MAX_M * AOI_FAR_MAX_M;
+const PRIORITY_FLAT_CAP: usize = 1024;
 const AOI_NEAR_COUNT: usize = 12;
 const AOI_MID_COUNT: usize = 24;
 const AOI_NEAR_RATE: f32 = 4.0 / 30.0;
@@ -37,6 +39,7 @@ pub struct EncoderRecipient {
     pub next_pn: u64,
     pub codec4: Codec4Session,
     pub priority: BTreeMap<u16, f32>,
+    priority_flat: Vec<f32>,
 }
 
 impl EncoderRecipient {
@@ -49,6 +52,7 @@ impl EncoderRecipient {
             next_pn: 1,
             codec4: Codec4Session::new(300),
             priority: BTreeMap::new(),
+            priority_flat: Vec::new(),
         }
     }
 }
@@ -115,11 +119,39 @@ fn extract_world_bodies(snapshot: &WorldSnapshot) -> Vec<(u16, BodyStateSample)>
     bodies
 }
 
-fn distance_to_observer(sample: &BodyStateSample, obs: [f32; 3]) -> f32 {
+fn distance_sq_to_observer(sample: &BodyStateSample, obs: [f32; 3]) -> f32 {
     let dx = sample.x - obs[0];
     let dy = sample.y - obs[1];
     let dz = sample.z - obs[2];
-    sqrt_f32(dx * dx + dy * dy + dz * dz)
+    dx * dx + dy * dy + dz * dz
+}
+
+fn add_recipient_priority(recipient: &mut EncoderRecipient, body_id: u16, rate: f32) -> f32 {
+    let idx = usize::from(body_id);
+    if idx < PRIORITY_FLAT_CAP && recipient.priority.is_empty() {
+        if recipient.priority_flat.is_empty() {
+            recipient.priority_flat.resize(PRIORITY_FLAT_CAP, 0.0);
+        }
+        let val = recipient.priority_flat[idx] + rate;
+        recipient.priority_flat[idx] = val;
+        return val;
+    }
+    let entry = recipient.priority.entry(body_id).or_insert(0.0);
+    *entry += rate;
+    *entry
+}
+
+fn consume_recipient_priority(recipient: &mut EncoderRecipient, body_id: u16) {
+    let idx = usize::from(body_id);
+    if idx < PRIORITY_FLAT_CAP && recipient.priority.is_empty() {
+        if let Some(slot) = recipient.priority_flat.get_mut(idx) {
+            *slot = (*slot - 1.0).max(0.0);
+        }
+        return;
+    }
+    if let Some(p) = recipient.priority.get_mut(&body_id) {
+        *p = (*p - 1.0).max(0.0);
+    }
 }
 
 fn encode_recipient(
@@ -130,7 +162,14 @@ fn encode_recipient(
 ) -> Option<EncodedRecipientDatagram> {
     let mut ranked: Vec<(f32, u16, BodyStateSample)> = bodies
         .iter()
-        .map(|&(id, sample)| (distance_to_observer(&sample, recipient.observer_pos), id, sample))
+        .filter_map(|&(id, sample)| {
+            let dist_sq = distance_sq_to_observer(&sample, recipient.observer_pos);
+            if dist_sq <= AOI_FAR_MAX_SQ_M2 {
+                Some((sqrt_f32(dist_sq), id, sample))
+            } else {
+                None
+            }
+        })
         .collect();
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 
@@ -139,9 +178,6 @@ fn encode_recipient(
     let mut due: Vec<(f32, f32, u16, BodyStateSample, bool)> = Vec::new();
 
     for &(dist, body_id, mut sample) in &ranked {
-        if dist > AOI_FAR_MAX_M {
-            continue;
-        }
         let rate = if dist < AOI_NEAR_MAX_M && near_used < AOI_NEAR_COUNT {
             near_used += 1;
             AOI_NEAR_RATE
@@ -152,18 +188,17 @@ fn encode_recipient(
             AOI_FAR_RATE
         };
 
-        let entry = recipient.priority.entry(body_id).or_insert(0.0);
-        *entry += rate;
-        let scheduled = *entry >= 1.0;
+        let prio = add_recipient_priority(recipient, body_id, rate);
+        let scheduled = prio >= 1.0;
 
         let eps = strata_net::codec4::epsilon_m(dist);
         let (pred_err, grounded_changed) =
             recipient
                 .codec4
-                .predicted_pose_error_m(tick, dt_s, body_id, &sample);
+                .predicted_pose_error_cached(tick, dt_s, body_id, &sample);
         if grounded_changed || pred_err > eps {
             if !scheduled {
-                if let Some((ay, ap)) = recipient.codec4.acked_or_pending_aim(body_id) {
+                if let Some((ay, ap)) = recipient.codec4.acked_or_pending_aim_cached(body_id) {
                     sample.yaw = ay;
                     sample.pitch = ap;
                 }
@@ -171,7 +206,7 @@ fn encode_recipient(
             let urgency = 10.0 + (pred_err / eps.max(1e-3)).min(1000.0);
             due.push((urgency, dist, body_id, sample, scheduled));
         } else if scheduled {
-            due.push((*entry, dist, body_id, sample, true));
+            due.push((prio, dist, body_id, sample, true));
         }
     }
 
@@ -235,9 +270,7 @@ fn encode_recipient(
 
     for &(body_id, _, scheduled) in selected.iter().take(encoded_count) {
         if scheduled {
-            if let Some(p) = recipient.priority.get_mut(&body_id) {
-                *p = (*p - 1.0).max(0.0);
-            }
+            consume_recipient_priority(recipient, body_id);
         }
     }
 
@@ -607,7 +640,7 @@ mod tests {
 
             if net_tick > BOOTSTRAP_NET_TICKS {
                 for &(body_id, truth) in &truth_bodies {
-                    let dist = distance_to_observer(&truth, observer_pos);
+                    let dist = truth.distance_to_point(observer_pos);
                     if dist > AOI_FAR_MAX_M {
                         continue;
                     }

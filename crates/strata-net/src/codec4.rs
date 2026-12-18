@@ -40,6 +40,7 @@ const VEL_QUANTUM_MPS: f32 = 0.02;
 const ESCAPE_VEL_QUANTUM_MPS: f32 = 0.16;
 const MAX_PREDICTOR_ACCEL_MPS2: f32 = 40.0;
 const MAX_PENDING_TICKS: usize = 128;
+const EVAL_CACHE_CAP: usize = 1024;
 
 const BURST_FLAG_WIDE_SEED: u64 = 1u64 << 60;
 const BURST_FLAG_WIDE_META: u64 = 1u64 << 61;
@@ -585,6 +586,18 @@ struct PendingTickSnapshot {
     occupancy: Vec<(u16, Bitboard64<Planar8x8>)>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct EvalCacheSlot {
+    pose_valid: bool,
+    has_pose: bool,
+    eval_tick: u32,
+    dt_bits: u32,
+    kin: PredictorKinematics,
+    aim_valid: bool,
+    has_aim: bool,
+    aim: (f32, f32),
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimulcastLayerKind {
@@ -900,6 +913,7 @@ pub struct Codec4Session {
     latest_parts: BTreeMap<u16, u32>,
     true_motion: BTreeMap<u16, TrueMotionSample>,
     pending_sent: BTreeMap<u32, PendingTickSnapshot>,
+    eval_cache: Vec<EvalCacheSlot>,
     highest_ack_tick: u32,
     has_ack: bool,
     rx_kinematics: BTreeMap<u16, PredictorKinematics>,
@@ -932,6 +946,22 @@ struct ParsedBodyRecord {
 }
 
 impl Codec4Session {
+    fn invalidate_eval_for_snapshot(eval_cache: &mut [EvalCacheSlot], snap: &PendingTickSnapshot) {
+        if eval_cache.is_empty() {
+            return;
+        }
+        for (&body_id, upd) in &snap.bodies {
+            if let Some(slot) = eval_cache.get_mut(usize::from(body_id)) {
+                if upd.pose.is_some() {
+                    slot.pose_valid = false;
+                }
+                if upd.aim.is_some() {
+                    slot.aim_valid = false;
+                }
+            }
+        }
+    }
+
     pub fn new(heartbeat_ticks: u32) -> Self {
         Self {
             heartbeat_ticks,
@@ -962,6 +992,7 @@ impl Codec4Session {
 
         for sent_tick in confirmed_ticks {
             if let Some(snap) = self.pending_sent.remove(&sent_tick) {
+                Self::invalidate_eval_for_snapshot(&mut self.eval_cache, &snap);
                 for (body_id, upd) in snap.bodies {
                     if let Some((kin, was_escape)) = upd.pose {
                         let advance = self
@@ -1021,7 +1052,9 @@ impl Codec4Session {
         }
 
         for dropped in dropped_ticks {
-            self.pending_sent.remove(&dropped);
+            if let Some(snap) = self.pending_sent.remove(&dropped) {
+                Self::invalidate_eval_for_snapshot(&mut self.eval_cache, &snap);
+            }
         }
     }
 
@@ -1129,19 +1162,20 @@ impl Codec4Session {
             let mut grounded_changed =
                 pred_acked.is_none_or(|p| target.grounded != p.sample.grounded);
 
-            for (&sent_tick, snap) in &self.pending_sent {
-                if acked_pose_tick.is_none_or(|t| sent_tick > t) {
-                    if let Some((kin, _)) = snap.bodies.get(&body_id).and_then(|u| u.pose) {
-                        in_flight_pose = true;
-                        let steps = input.tick.saturating_sub(kin.last_pose_tick);
-                        let pred = kin.step_n_ticks(steps, input.dt_s);
-                        let err = target.position_error_m(&pred.sample);
-                        if err > worst_pos_err {
-                            worst_pos_err = err;
-                        }
-                        if target.grounded != pred.sample.grounded {
-                            grounded_changed = true;
-                        }
+            for (&sent_tick, snap) in self.pending_sent.iter().rev() {
+                if acked_pose_tick.is_some_and(|t| sent_tick <= t) {
+                    break;
+                }
+                if let Some((kin, _)) = snap.bodies.get(&body_id).and_then(|u| u.pose) {
+                    in_flight_pose = true;
+                    let steps = input.tick.saturating_sub(kin.last_pose_tick);
+                    let pred = kin.step_n_ticks(steps, input.dt_s);
+                    let err = target.position_error_m(&pred.sample);
+                    if err > worst_pos_err {
+                        worst_pos_err = err;
+                    }
+                    if target.grounded != pred.sample.grounded {
+                        grounded_changed = true;
                     }
                 }
             }
@@ -1171,15 +1205,16 @@ impl Codec4Session {
                 }
             };
             if !want_aim {
-                for (&sent_tick, snap) in &self.pending_sent {
-                    if acked_aim_tick.is_none_or(|t| sent_tick > t) {
-                        if let Some((iy, ip)) = snap.bodies.get(&body_id).and_then(|u| u.aim) {
-                            if angle_error_rad(target.yaw, iy) > CODEC4_AIM_EPSILON_RAD
-                                || angle_error_rad(target.pitch, ip) > CODEC4_AIM_EPSILON_RAD
-                            {
-                                want_aim = true;
-                                break;
-                            }
+                for (&sent_tick, snap) in self.pending_sent.iter().rev() {
+                    if acked_aim_tick.is_some_and(|t| sent_tick <= t) {
+                        break;
+                    }
+                    if let Some((iy, ip)) = snap.bodies.get(&body_id).and_then(|u| u.aim) {
+                        if angle_error_rad(target.yaw, iy) > CODEC4_AIM_EPSILON_RAD
+                            || angle_error_rad(target.pitch, ip) > CODEC4_AIM_EPSILON_RAD
+                        {
+                            want_aim = true;
+                            break;
                         }
                     }
                 }
@@ -1284,9 +1319,9 @@ impl Codec4Session {
                 header |= CODEC4_DIRTY_PARTS;
             }
 
-            let mut rec = Vec::with_capacity(24);
-            rec.extend_from_slice(&body_id.to_le_bytes());
-            rec.push(header);
+            body_records.reserve(24);
+            body_records.extend_from_slice(&body_id.to_le_bytes());
+            body_records.push(header);
 
             let mut body_pending = PendingBodyUpdate::default();
             let mut updated_sample = pred_acked.map(|p| p.sample).unwrap_or(target);
@@ -1299,7 +1334,7 @@ impl Codec4Session {
             if want_pose {
                 if use_escape {
                     let bytes = encode_escape_pose(&target);
-                    rec.extend_from_slice(&bytes);
+                    body_records.extend_from_slice(&bytes);
                     let decoded = decode_escape_pose(&bytes, target.grounded);
                     let prior_aim = if want_aim { None } else { acked_aim };
                     let kin = PredictorKinematics::from_escape(input.tick, decoded, prior_aim);
@@ -1307,7 +1342,7 @@ impl Codec4Session {
                     body_pending.pose = Some((kin, true));
                     self.escape_pose_count += 1;
                 } else {
-                    rec.extend_from_slice(&grounded_bytes);
+                    body_records.extend_from_slice(&grounded_bytes);
                     updated_sample = grounded_kin.sample;
                     if let Some((ay, ap)) = acked_aim {
                         updated_sample.yaw = ay;
@@ -1320,7 +1355,7 @@ impl Codec4Session {
 
             if want_aim {
                 let bytes = encode_aim_3b(target.yaw, target.pitch);
-                rec.extend_from_slice(&bytes);
+                body_records.extend_from_slice(&bytes);
                 let (yaw, pitch) = decode_aim_3b(bytes);
                 updated_sample.yaw = yaw;
                 updated_sample.pitch = pitch;
@@ -1333,13 +1368,13 @@ impl Codec4Session {
 
             let state = self.predictors.entry(body_id).or_default();
             if let Some(bins) = desired_heat.filter(|_| want_heat) {
-                rec.extend_from_slice(&pack_heat_bins_16(bins));
+                body_records.extend_from_slice(&pack_heat_bins_16(bins));
                 state.heat_bins = bins;
                 body_pending.heat = Some(bins);
             }
 
             if let Some(mask) = desired_parts.filter(|_| want_parts) {
-                rec.extend_from_slice(&mask.to_le_bytes());
+                body_records.extend_from_slice(&mask.to_le_bytes());
                 state.part_mask = mask;
                 body_pending.parts = Some(mask);
             }
@@ -1347,7 +1382,6 @@ impl Codec4Session {
             state.last = updated_sample;
             self.last_sent_tick.insert(body_id, input.tick);
             pending_snap.bodies.insert(body_id, body_pending);
-            body_records.extend_from_slice(&rec);
             body_count = body_count.checked_add(1).ok_or(Codec4Error::BufferTooSmall)?;
         }
 
@@ -1396,10 +1430,15 @@ impl Codec4Session {
         out.extend_from_slice(&occ_bytes);
 
         if !pending_snap.bodies.is_empty() || !pending_snap.occupancy.is_empty() {
-            self.pending_sent.insert(input.tick, pending_snap);
+            Self::invalidate_eval_for_snapshot(&mut self.eval_cache, &pending_snap);
+            if let Some(prev) = self.pending_sent.insert(input.tick, pending_snap) {
+                Self::invalidate_eval_for_snapshot(&mut self.eval_cache, &prev);
+            }
             while self.pending_sent.len() > MAX_PENDING_TICKS {
                 if let Some(&oldest) = self.pending_sent.keys().next() {
-                    self.pending_sent.remove(&oldest);
+                    if let Some(evicted) = self.pending_sent.remove(&oldest) {
+                        Self::invalidate_eval_for_snapshot(&mut self.eval_cache, &evicted);
+                    }
                 } else {
                     break;
                 }
@@ -1632,6 +1671,28 @@ impl Codec4Session {
         acked.map(|(_, aim)| aim)
     }
 
+    pub fn acked_or_pending_aim_cached(&mut self, body_id: u16) -> Option<(f32, f32)> {
+        let idx = usize::from(body_id);
+        if idx < EVAL_CACHE_CAP {
+            if self.eval_cache.is_empty() {
+                self.eval_cache.resize(EVAL_CACHE_CAP, EvalCacheSlot::default());
+            }
+            let slot = self.eval_cache[idx];
+            if slot.aim_valid {
+                return if slot.has_aim { Some(slot.aim) } else { None };
+            }
+        }
+        let res = self.acked_or_pending_aim(body_id);
+        if let Some(slot) = self.eval_cache.get_mut(idx) {
+            slot.aim_valid = true;
+            slot.has_aim = res.is_some();
+            if let Some(aim) = res {
+                slot.aim = aim;
+            }
+        }
+        res
+    }
+
     pub fn predicted_pose_error_m(
         &self,
         tick: u32,
@@ -1655,6 +1716,77 @@ impl Codec4Session {
             return (f32::INFINITY, true);
         };
         let pred = kin.step_n_ticks(tick.saturating_sub(kin.last_pose_tick), dt_s);
+        (
+            target.position_error_m(&pred.sample),
+            target.grounded != pred.sample.grounded,
+        )
+    }
+
+    pub fn predicted_pose_error_cached(
+        &mut self,
+        tick: u32,
+        dt_s: f32,
+        body_id: u16,
+        target: &BodyStateSample,
+    ) -> (f32, bool) {
+        let idx = usize::from(body_id);
+        let dt_bits = dt_s.to_bits();
+        if idx < EVAL_CACHE_CAP {
+            if self.eval_cache.is_empty() {
+                self.eval_cache.resize(EVAL_CACHE_CAP, EvalCacheSlot::default());
+            }
+            let slot = self.eval_cache[idx];
+            if slot.pose_valid {
+                if !slot.has_pose {
+                    return (f32::INFINITY, true);
+                }
+                if slot.dt_bits == dt_bits && tick >= slot.eval_tick {
+                    let delta_steps = tick - slot.eval_tick;
+                    let pred = if delta_steps == 0 {
+                        slot.kin
+                    } else {
+                        let stepped = slot.kin.step_n_ticks(delta_steps, dt_s);
+                        self.eval_cache[idx].kin = stepped;
+                        self.eval_cache[idx].eval_tick = tick;
+                        stepped
+                    };
+                    return (
+                        target.position_error_m(&pred.sample),
+                        target.grounded != pred.sample.grounded,
+                    );
+                }
+            }
+        }
+
+        let acked = self.acked_kinematics.get(&body_id).copied();
+        let acked_pose_tick = acked.map(|k| k.last_pose_tick);
+        let mut newest = acked;
+        for (&sent_tick, snap) in self.pending_sent.iter().rev() {
+            if acked_pose_tick.is_some_and(|t| sent_tick <= t) {
+                break;
+            }
+            if let Some((kin, _)) = snap.bodies.get(&body_id).and_then(|u| u.pose) {
+                newest = Some(kin);
+                break;
+            }
+        }
+        let Some(kin) = newest else {
+            if let Some(slot) = self.eval_cache.get_mut(idx) {
+                slot.pose_valid = true;
+                slot.has_pose = false;
+            }
+            return (f32::INFINITY, true);
+        };
+        let pred = kin.step_n_ticks(tick.saturating_sub(kin.last_pose_tick), dt_s);
+        if let Some(slot) = self.eval_cache.get_mut(idx) {
+            if tick >= kin.last_pose_tick {
+                slot.pose_valid = true;
+                slot.has_pose = true;
+                slot.eval_tick = tick;
+                slot.dt_bits = dt_bits;
+                slot.kin = pred;
+            }
+        }
         (
             target.position_error_m(&pred.sample),
             target.grounded != pred.sample.grounded,
