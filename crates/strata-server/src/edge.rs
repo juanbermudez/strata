@@ -1,17 +1,24 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 
-use strata_core::math::sqrt_f32;
 use strata_net::codec4::{
-    decode_simulcast_slice, SimulcastLayerKind, SimulcastLayerRecord,
+    decode_simulcast_slice, SimulcastLayerKind, SimulcastLayerRecord, SIMULCAST_L0_RECORD_LEN,
+    SIMULCAST_RECORD_LEN,
 };
 use strata_net::crypto::{blake2s_256, ct_tag_eq, poly1305_mac, TAG_LEN};
 use strata_net::wire::{CompactInput8B, MAX_DATAGRAM_LEN};
-use strata_net::wire_v2::{seal_v2_datagram, NonceDirection, V2PacketKind, V2_MAX_PLAINTEXT_LEN};
+use strata_net::wire_v2::{
+    seal_v2_datagram, NonceDirection, V2PacketKind, V2_ENVELOPE_OVERHEAD, V2_MAX_PLAINTEXT_LEN,
+};
 
 const SEALED_BATCH_DOMAIN: &[u8] = b"strata-edge-input-batch-v1";
 const SEALED_BATCH_ENTRY_LEN: usize = 10;
 const EDGE_FANOUT_HEADER_LEN: usize = 6;
-const EDGE_FANOUT_MAX_PARTS: usize = 7;
+const DIRECT_INDEX_CAP: usize = 4096;
+const EMPTY_SLOT: u32 = u32::MAX;
+const L2_WIRE_LEN: usize = 1 + SIMULCAST_RECORD_LEN;
+const L1_WIRE_LEN: usize = 1 + SIMULCAST_RECORD_LEN;
+const L0_WIRE_LEN: usize = 1 + SIMULCAST_L0_RECORD_LEN;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedInputBatch {
@@ -160,24 +167,223 @@ pub struct EdgeFanoutDatagram {
     pub datagram: Vec<u8>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeAoiConfig {
+    pub near_radius_m: f32,
+    pub mid_radius_m: f32,
+    pub max_near: usize,
+    pub max_mid: usize,
+    pub max_far: usize,
+    pub near_period: u32,
+    pub mid_period: u32,
+    pub far_period: u32,
+    pub max_datagram_bytes: usize,
+    pub far_soft_cap_bytes: usize,
+    pub hydrate_first_packet: bool,
+}
+
+impl Default for EdgeAoiConfig {
+    fn default() -> Self {
+        Self {
+            near_radius_m: 120.0,
+            mid_radius_m: 300.0,
+            max_near: 16,
+            max_mid: 32,
+            max_far: 12,
+            near_period: 1,
+            mid_period: 2,
+            far_period: 6,
+            max_datagram_bytes: MAX_DATAGRAM_LEN,
+            far_soft_cap_bytes: 156,
+            hydrate_first_packet: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BodyScanMeta {
+    pos: [f32; 3],
+    relevance_mask: u32,
+    body_id: u16,
+    pos_layer_rank: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BodyWireSlots {
+    layer_mask: u8,
+    l2_wire: [u8; L2_WIRE_LEN],
+    l1_wire: [u8; L1_WIRE_LEN],
+    l0_wire: [u8; L0_WIRE_LEN],
+}
+
+impl BodyWireSlots {
+    const HAS_L0: u8 = 1 << 0;
+    const HAS_L1: u8 = 1 << 1;
+    const HAS_L2: u8 = 1 << 2;
+
+    const fn empty() -> Self {
+        Self {
+            layer_mask: 0,
+            l2_wire: [0; L2_WIRE_LEN],
+            l1_wire: [0; L1_WIRE_LEN],
+            l0_wire: [0; L0_WIRE_LEN],
+        }
+    }
+
+    #[inline]
+    fn select_wire(&self, preferred: SimulcastLayerKind) -> Option<&[u8]> {
+        let mask = self.layer_mask;
+        match preferred {
+            SimulcastLayerKind::L2 => {
+                if (mask & Self::HAS_L2) != 0 {
+                    Some(&self.l2_wire)
+                } else if (mask & Self::HAS_L1) != 0 {
+                    Some(&self.l1_wire)
+                } else if (mask & Self::HAS_L0) != 0 {
+                    Some(&self.l0_wire)
+                } else {
+                    None
+                }
+            }
+            SimulcastLayerKind::L1 => {
+                if (mask & Self::HAS_L1) != 0 {
+                    Some(&self.l1_wire)
+                } else if (mask & Self::HAS_L0) != 0 {
+                    Some(&self.l0_wire)
+                } else if (mask & Self::HAS_L2) != 0 {
+                    Some(&self.l2_wire)
+                } else {
+                    None
+                }
+            }
+            SimulcastLayerKind::L0 => {
+                if (mask & Self::HAS_L0) != 0 {
+                    Some(&self.l0_wire)
+                } else if (mask & Self::HAS_L1) != 0 {
+                    Some(&self.l1_wire)
+                } else if (mask & Self::HAS_L2) != 0 {
+                    Some(&self.l2_wire)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RingCandidate {
+    dist_sq: f32,
+    body_id: u16,
+    slot: u32,
+}
+
+#[derive(Clone, Debug)]
+struct FanoutScratch {
+    near: Vec<RingCandidate>,
+    mid: Vec<RingCandidate>,
+    far: Vec<RingCandidate>,
+    plaintext: Vec<u8>,
+}
+
+impl Default for FanoutScratch {
+    fn default() -> Self {
+        Self {
+            near: Vec::with_capacity(64),
+            mid: Vec::with_capacity(128),
+            far: Vec::with_capacity(128),
+            plaintext: Vec::with_capacity(V2_MAX_PLAINTEXT_LEN),
+        }
+    }
+}
+
+thread_local! {
+    static FANOUT_SCRATCH: RefCell<FanoutScratch> = RefCell::new(FanoutScratch::default());
+}
+
+#[inline]
+fn layer_rank(layer: SimulcastLayerKind) -> u8 {
+    match layer {
+        SimulcastLayerKind::L0 => 1,
+        SimulcastLayerKind::L1 => 2,
+        SimulcastLayerKind::L2 => 3,
+    }
+}
+
+#[inline]
+fn cadence_due(tick: u32, body_id: u16, period: u32) -> bool {
+    if period <= 1 {
+        return true;
+    }
+    tick.wrapping_add(u32::from(body_id)) % period == 0
+}
+
+#[inline]
+fn cmp_candidate(a: &RingCandidate, b: &RingCandidate) -> std::cmp::Ordering {
+    a.dist_sq
+        .total_cmp(&b.dist_sq)
+        .then_with(|| a.body_id.cmp(&b.body_id))
+}
+
+#[inline]
+fn select_nearest(list: &mut Vec<RingCandidate>, cap: usize) {
+    if cap == 0 {
+        list.clear();
+        return;
+    }
+    if list.len() > cap {
+        list.select_nth_unstable_by(cap, cmp_candidate);
+        list.truncate(cap);
+    }
+    if list.len() > 1 {
+        list.sort_unstable_by(cmp_candidate);
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct EdgeSimulcastSplitter {
     pub max_seats: usize,
     tick: u32,
-    l2: BTreeMap<u16, SimulcastLayerRecord>,
-    l1: BTreeMap<u16, SimulcastLayerRecord>,
-    l0: BTreeMap<u16, SimulcastLayerRecord>,
+    aoi: EdgeAoiConfig,
+    body_meta: Vec<BodyScanMeta>,
+    body_wire: Vec<BodyWireSlots>,
+    direct_slots: Vec<u32>,
+    overflow_slots: BTreeMap<u16, u32>,
+    encode_tmp: Vec<u8>,
+    scratch: FanoutScratch,
+}
+
+impl Default for EdgeSimulcastSplitter {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl EdgeSimulcastSplitter {
     pub fn new(max_seats: usize) -> Self {
+        Self::with_aoi_config(max_seats, EdgeAoiConfig::default())
+    }
+
+    pub fn with_aoi_config(max_seats: usize, aoi: EdgeAoiConfig) -> Self {
         Self {
             max_seats,
             tick: 0,
-            l2: BTreeMap::new(),
-            l1: BTreeMap::new(),
-            l0: BTreeMap::new(),
+            aoi,
+            body_meta: Vec::with_capacity(256),
+            body_wire: Vec::with_capacity(256),
+            direct_slots: vec![EMPTY_SLOT; DIRECT_INDEX_CAP],
+            overflow_slots: BTreeMap::new(),
+            encode_tmp: Vec::with_capacity(L0_WIRE_LEN),
+            scratch: FanoutScratch::default(),
         }
+    }
+
+    pub const fn aoi_config(&self) -> EdgeAoiConfig {
+        self.aoi
+    }
+
+    pub fn set_aoi_config(&mut self, cfg: EdgeAoiConfig) {
+        self.aoi = cfg;
     }
 
     pub const fn baseline_bytes_per_seat(&self) -> usize {
@@ -188,11 +394,57 @@ impl EdgeSimulcastSplitter {
         self.tick
     }
 
+    pub fn body_count(&self) -> usize {
+        self.body_meta.len()
+    }
+
     pub fn begin_tick(&mut self, tick: u32) {
+        for meta in &self.body_meta {
+            let idx = usize::from(meta.body_id);
+            if idx < self.direct_slots.len() {
+                self.direct_slots[idx] = EMPTY_SLOT;
+            }
+        }
+        self.body_meta.clear();
+        self.body_wire.clear();
+        if !self.overflow_slots.is_empty() {
+            self.overflow_slots.clear();
+        }
         self.tick = tick;
-        self.l2.clear();
-        self.l1.clear();
-        self.l0.clear();
+    }
+
+    fn slot_for_body(&mut self, body_id: u16) -> usize {
+        let idx = usize::from(body_id);
+        if idx < self.direct_slots.len() {
+            let existing = self.direct_slots[idx];
+            if existing != EMPTY_SLOT {
+                return existing as usize;
+            }
+            let slot = self.body_meta.len() as u32;
+            self.direct_slots[idx] = slot;
+            self.body_meta.push(BodyScanMeta {
+                pos: [0.0; 3],
+                relevance_mask: 0,
+                body_id,
+                pos_layer_rank: 0,
+            });
+            self.body_wire.push(BodyWireSlots::empty());
+            slot as usize
+        } else {
+            if let Some(&existing) = self.overflow_slots.get(&body_id) {
+                return existing as usize;
+            }
+            let slot = self.body_meta.len() as u32;
+            self.overflow_slots.insert(body_id, slot);
+            self.body_meta.push(BodyScanMeta {
+                pos: [0.0; 3],
+                relevance_mask: 0,
+                body_id,
+                pos_layer_rank: 0,
+            });
+            self.body_wire.push(BodyWireSlots::empty());
+            slot as usize
+        }
     }
 
     pub fn ingest_layer_records(&mut self, tick: u32, records: &[SimulcastLayerRecord]) {
@@ -200,15 +452,34 @@ impl EdgeSimulcastSplitter {
             self.begin_tick(tick);
         }
         for &rec in records {
+            let slot = self.slot_for_body(rec.body_id);
+            let meta = &mut self.body_meta[slot];
+            let rank = layer_rank(rec.layer);
+            if rank >= meta.pos_layer_rank {
+                let sample = rec.to_body();
+                meta.pos = [sample.x, sample.y, sample.z];
+                meta.pos_layer_rank = rank;
+            }
+            if rec.layer == SimulcastLayerKind::L0 {
+                meta.relevance_mask = rec.relevance_mask;
+            }
+
+            self.encode_tmp.clear();
+            self.encode_tmp.push(rec.layer as u8);
+            rec.encode_into(&mut self.encode_tmp);
+            let wire = &mut self.body_wire[slot];
             match rec.layer {
                 SimulcastLayerKind::L2 => {
-                    self.l2.insert(rec.body_id, rec);
+                    wire.l2_wire.copy_from_slice(&self.encode_tmp[..L2_WIRE_LEN]);
+                    wire.layer_mask |= BodyWireSlots::HAS_L2;
                 }
                 SimulcastLayerKind::L1 => {
-                    self.l1.insert(rec.body_id, rec);
+                    wire.l1_wire.copy_from_slice(&self.encode_tmp[..L1_WIRE_LEN]);
+                    wire.layer_mask |= BodyWireSlots::HAS_L1;
                 }
                 SimulcastLayerKind::L0 => {
-                    self.l0.insert(rec.body_id, rec);
+                    wire.l0_wire.copy_from_slice(&self.encode_tmp[..L0_WIRE_LEN]);
+                    wire.layer_mask |= BodyWireSlots::HAS_L0;
                 }
             }
         }
@@ -222,102 +493,121 @@ impl EdgeSimulcastSplitter {
         Ok(count)
     }
 
-    fn select_record_for_distance(
-        &self,
-        body_id: u16,
-        distance_m: f32,
-    ) -> Option<SimulcastLayerRecord> {
-        match SimulcastLayerKind::for_distance(distance_m) {
-            SimulcastLayerKind::L2 => self
-                .l2
-                .get(&body_id)
-                .or_else(|| self.l1.get(&body_id))
-                .or_else(|| self.l0.get(&body_id))
-                .copied(),
-            SimulcastLayerKind::L1 => self
-                .l1
-                .get(&body_id)
-                .or_else(|| self.l0.get(&body_id))
-                .or_else(|| self.l2.get(&body_id))
-                .copied(),
-            SimulcastLayerKind::L0 => self
-                .l0
-                .get(&body_id)
-                .or_else(|| self.l1.get(&body_id))
-                .or_else(|| self.l2.get(&body_id))
-                .copied(),
-        }
-    }
-
-    fn collect_sorted_candidates(&self, seat: &EdgeSeatObserver) -> Vec<SimulcastLayerRecord> {
-        let mut all_ids = BTreeSet::new();
-        for &id in self.l2.keys().chain(self.l1.keys()).chain(self.l0.keys()) {
-            all_ids.insert(id);
-        }
-
-        let mut candidates: Vec<(f32, u16, SimulcastLayerRecord)> = Vec::with_capacity(all_ids.len());
-        for body_id in all_ids {
-            if let Some(l0_rec) = self.l0.get(&body_id) {
-                if seat.relevance_bit != 0
-                    && l0_rec.relevance_mask != 0
-                    && (l0_rec.relevance_mask & seat.relevance_bit) == 0
-                {
-                    continue;
-                }
-            }
-            let Some(ref_rec) = self
-                .l2
-                .get(&body_id)
-                .or_else(|| self.l1.get(&body_id))
-                .or_else(|| self.l0.get(&body_id))
-            else {
-                continue;
-            };
-            let pos = ref_rec.to_body();
-            let dx = pos.x - seat.observer_pos[0];
-            let dy = pos.y - seat.observer_pos[1];
-            let dz = pos.z - seat.observer_pos[2];
-            let dist = sqrt_f32(dx * dx + dy * dy + dz * dz);
-            if let Some(chosen) = self.select_record_for_distance(body_id, dist) {
-                candidates.push((dist, body_id, chosen));
-            }
-        }
-
-        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        candidates.into_iter().map(|(_, _, rec)| rec).collect()
-    }
-
-    fn next_chunk_len(records: &[SimulcastLayerRecord], max_records: usize) -> usize {
-        let mut payload_len = EDGE_FANOUT_HEADER_LEN;
-        let mut count = 0usize;
-        for &rec in records {
-            if count == max_records {
-                break;
-            }
-            let entry_len = 1 + rec.layer.record_len();
-            if payload_len + entry_len > V2_MAX_PLAINTEXT_LEN {
-                break;
-            }
-            payload_len += entry_len;
-            count += 1;
-        }
-        count
-    }
-
-    fn seal_fanout_chunk(
+    fn build_seat_datagram_inner(
         &self,
         seat: &mut EdgeSeatObserver,
-        header_tail: [u8; 2],
-        records: &[SimulcastLayerRecord],
+        cfg: &EdgeAoiConfig,
+        scratch: &mut FanoutScratch,
         out: &mut Vec<u8>,
-    ) -> Result<EdgeFanoutDatagram, EdgeError> {
-        let mut plaintext = Vec::with_capacity(V2_MAX_PLAINTEXT_LEN);
-        plaintext.extend_from_slice(&self.tick.to_le_bytes());
-        plaintext.extend_from_slice(&header_tail);
-        for &rec in records {
-            plaintext.push(rec.layer as u8);
-            rec.encode_into(&mut plaintext);
+    ) -> Result<usize, EdgeError> {
+        let near_r = cfg.near_radius_m.max(0.0);
+        let mid_r = cfg.mid_radius_m.max(near_r);
+        let near_sq = near_r * near_r;
+        let mid_sq = mid_r * mid_r;
+
+        let hydrate = cfg.hydrate_first_packet && seat.next_pn <= 1;
+        let ox = seat.observer_pos[0];
+        let oy = seat.observer_pos[1];
+        let oz = seat.observer_pos[2];
+        let seat_rel = seat.relevance_bit;
+        let tick = self.tick;
+        let far_period = cfg.far_period;
+
+        scratch.near.clear();
+        scratch.mid.clear();
+        scratch.far.clear();
+
+        for (slot_idx, meta) in self.body_meta.iter().enumerate() {
+            if seat_rel != 0 && meta.relevance_mask != 0 && (meta.relevance_mask & seat_rel) == 0 {
+                continue;
+            }
+            let dx = meta.pos[0] - ox;
+            let dy = meta.pos[1] - oy;
+            let dz = meta.pos[2] - oz;
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            let cand = RingCandidate {
+                dist_sq,
+                body_id: meta.body_id,
+                slot: slot_idx as u32,
+            };
+            if dist_sq < near_sq {
+                if hydrate || cadence_due(tick, meta.body_id, cfg.near_period) {
+                    scratch.near.push(cand);
+                }
+            } else if dist_sq < mid_sq {
+                scratch.mid.push(cand);
+            } else if hydrate || cadence_due(tick, meta.body_id, far_period) {
+                scratch.far.push(cand);
+            }
         }
+
+        select_nearest(&mut scratch.near, cfg.max_near);
+        select_nearest(&mut scratch.mid, cfg.max_mid);
+        let far_cap = if hydrate {
+            cfg.max_far
+        } else {
+            cfg.max_far.div_ceil(far_period.max(1) as usize)
+        };
+        select_nearest(&mut scratch.far, far_cap);
+
+        let hard_max_dgram = cfg.max_datagram_bytes.min(MAX_DATAGRAM_LEN);
+        let max_plaintext = V2_MAX_PLAINTEXT_LEN
+            .min(hard_max_dgram.saturating_sub(V2_ENVELOPE_OVERHEAD))
+            .max(EDGE_FANOUT_HEADER_LEN);
+        let far_plaintext_limit = if !hydrate && cfg.far_soft_cap_bytes > 0 {
+            max_plaintext.min(
+                cfg.far_soft_cap_bytes
+                    .saturating_sub(V2_ENVELOPE_OVERHEAD)
+                    .max(EDGE_FANOUT_HEADER_LEN),
+            )
+        } else {
+            max_plaintext
+        };
+
+        scratch.plaintext.clear();
+        scratch.plaintext.extend_from_slice(&tick.to_le_bytes());
+        scratch.plaintext.extend_from_slice(&[0u8, 0u8]);
+
+        let mut count = 0usize;
+        for cand in &scratch.near {
+            if let Some(bytes) = self.body_wire[cand.slot as usize].select_wire(SimulcastLayerKind::L2)
+            {
+                if scratch.plaintext.len() + bytes.len() > max_plaintext {
+                    break;
+                }
+                scratch.plaintext.extend_from_slice(bytes);
+                count += 1;
+            }
+        }
+
+        for cand in &scratch.mid {
+            if !hydrate && !cadence_due(tick, cand.body_id, cfg.mid_period) {
+                continue;
+            }
+            if let Some(bytes) = self.body_wire[cand.slot as usize].select_wire(SimulcastLayerKind::L1)
+            {
+                if scratch.plaintext.len() + bytes.len() > max_plaintext {
+                    break;
+                }
+                scratch.plaintext.extend_from_slice(bytes);
+                count += 1;
+            }
+        }
+
+        for cand in &scratch.far {
+            if let Some(bytes) = self.body_wire[cand.slot as usize].select_wire(SimulcastLayerKind::L0)
+            {
+                if scratch.plaintext.len() + bytes.len() > far_plaintext_limit {
+                    break;
+                }
+                scratch.plaintext.extend_from_slice(bytes);
+                count += 1;
+            }
+        }
+
+        let header_tail = (count as u16).to_le_bytes();
+        scratch.plaintext[4] = header_tail[0];
+        scratch.plaintext[5] = header_tail[1];
 
         seal_v2_datagram(
             V2PacketKind::Layer,
@@ -325,7 +615,7 @@ impl EdgeSimulcastSplitter {
             seat.next_pn,
             NonceDirection::ServerToClient,
             &seat.tx_key,
-            &plaintext,
+            &scratch.plaintext,
             out,
         )
         .map_err(|_| EdgeError::BadFormat)?;
@@ -335,14 +625,19 @@ impl EdgeSimulcastSplitter {
         }
 
         seat.next_pn = seat.next_pn.saturating_add(1);
+        Ok(count)
+    }
 
-        Ok(EdgeFanoutDatagram {
-            seat_id: seat.seat_id,
-            conn_id: seat.conn_id,
-            tick: self.tick,
-            record_count: records.len(),
-            datagram: out.clone(),
-        })
+    pub fn fanout_for_seat_into(
+        &mut self,
+        seat: &mut EdgeSeatObserver,
+        out: &mut Vec<u8>,
+    ) -> Result<usize, EdgeError> {
+        let cfg = self.aoi;
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let res = self.build_seat_datagram_inner(seat, &cfg, &mut scratch, out);
+        self.scratch = scratch;
+        res
     }
 
     pub fn fanout_for_seat(
@@ -350,57 +645,32 @@ impl EdgeSimulcastSplitter {
         seat: &mut EdgeSeatObserver,
         out: &mut Vec<u8>,
     ) -> Result<EdgeFanoutDatagram, EdgeError> {
-        let candidates = self.collect_sorted_candidates(seat);
-        let take_count = Self::next_chunk_len(&candidates, usize::from(u16::MAX));
-        let header_tail = (take_count as u16).to_le_bytes();
-        self.seal_fanout_chunk(seat, header_tail, &candidates[..take_count], out)
+        let count = FANOUT_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            self.build_seat_datagram_inner(seat, &self.aoi, &mut scratch, out)
+        })?;
+        Ok(EdgeFanoutDatagram {
+            seat_id: seat.seat_id,
+            conn_id: seat.conn_id,
+            tick: self.tick,
+            record_count: count,
+            datagram: out.clone(),
+        })
     }
 
     pub fn fanout_datagrams_for_seat(
         &self,
         seat: &mut EdgeSeatObserver,
     ) -> Result<Vec<EdgeFanoutDatagram>, EdgeError> {
-        let candidates = self.collect_sorted_candidates(seat);
-        let mut scratch = Vec::with_capacity(MAX_DATAGRAM_LEN);
-        if candidates.is_empty() {
-            return Ok(vec![self.seal_fanout_chunk(
-                seat,
-                0u16.to_le_bytes(),
-                &[],
-                &mut scratch,
-            )?]);
-        }
-
-        let mut chunks: Vec<&[SimulcastLayerRecord]> = Vec::new();
-        let mut start = 0usize;
-        while start < candidates.len() && chunks.len() < EDGE_FANOUT_MAX_PARTS {
-            let count = Self::next_chunk_len(&candidates[start..], usize::from(u8::MAX));
-            if count == 0 {
-                break;
-            }
-            chunks.push(&candidates[start..start + count]);
-            start += count;
-        }
-
-        let total_parts = chunks.len() as u8;
-        let mut datagrams = Vec::with_capacity(chunks.len());
-        for (part_idx, chunk) in chunks.into_iter().enumerate() {
-            let header_tail = if total_parts <= 1 {
-                (chunk.len() as u16).to_le_bytes()
-            } else {
-                [
-                    chunk.len() as u8,
-                    0x80 | ((total_parts & 0x07) << 4) | ((part_idx as u8) & 0x0f),
-                ]
-            };
-            datagrams.push(self.seal_fanout_chunk(seat, header_tail, chunk, &mut scratch)?);
-        }
-        Ok(datagrams)
+        let mut out = Vec::with_capacity(MAX_DATAGRAM_LEN);
+        let dg = self.fanout_for_seat(seat, &mut out)?;
+        Ok(vec![dg])
     }
 
-    pub fn fanout_all(
+    pub fn fanout_all_with_config(
         &self,
         seats: &mut [EdgeSeatObserver],
+        cfg: &EdgeAoiConfig,
     ) -> Result<Vec<EdgeFanoutDatagram>, EdgeError> {
         let limit = if self.max_seats > 0 {
             seats.len().min(self.max_seats)
@@ -408,11 +678,29 @@ impl EdgeSimulcastSplitter {
             seats.len()
         };
         let mut out = Vec::with_capacity(limit);
-        let mut scratch = Vec::with_capacity(MAX_DATAGRAM_LEN);
-        for seat in &mut seats[..limit] {
-            out.push(self.fanout_for_seat(seat, &mut scratch)?);
-        }
+        let mut buf = Vec::with_capacity(MAX_DATAGRAM_LEN);
+        FANOUT_SCRATCH.with(|cell| -> Result<(), EdgeError> {
+            let mut scratch = cell.borrow_mut();
+            for seat in &mut seats[..limit] {
+                let count = self.build_seat_datagram_inner(seat, cfg, &mut scratch, &mut buf)?;
+                out.push(EdgeFanoutDatagram {
+                    seat_id: seat.seat_id,
+                    conn_id: seat.conn_id,
+                    tick: self.tick,
+                    record_count: count,
+                    datagram: buf.clone(),
+                });
+            }
+            Ok(())
+        })?;
         Ok(out)
+    }
+
+    pub fn fanout_all(
+        &self,
+        seats: &mut [EdgeSeatObserver],
+    ) -> Result<Vec<EdgeFanoutDatagram>, EdgeError> {
+        self.fanout_all_with_config(seats, &self.aoi)
     }
 }
 
@@ -466,6 +754,8 @@ pub fn decode_edge_fanout_payload(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use strata_net::codec4::BodyStateSample;
     use strata_net::wire_v2::{open_v2_datagram, PacketNumberWindow, SessionKeys};
@@ -484,7 +774,7 @@ mod tests {
     }
 
     #[test]
-    fn fanout_datagrams_for_seat_128_bodies_recovers_all_unique_ids() {
+    fn fanout_datagrams_for_seat_128_bodies_fits_single_aoi_datagram() {
         let mut splitter = EdgeSimulcastSplitter::new(128);
         assert_eq!(splitter.baseline_bytes_per_seat(), 0);
 
@@ -525,47 +815,41 @@ mod tests {
         splitter.ingest_layer_records(77, &l0);
 
         let keys = SessionKeys::from_psk(&[0x5Au8; 32], &[0xA5u8; 16], 901);
-        let mut seat = EdgeSeatObserver::new(0, 901, [0.0, 1.5, 0.0], 1, keys.s2c, 1);
+        let mut seat = EdgeSeatObserver::new(0, 901, [0.0, 1.5, 0.0], 1, keys.s2c, 2);
         let datagrams = splitter.fanout_datagrams_for_seat(&mut seat).expect("fanout");
-        assert!(datagrams.len() > 1);
-        assert_eq!(seat.next_pn(), 1 + datagrams.len() as u64);
+        assert_eq!(datagrams.len(), 1);
+        assert_eq!(seat.next_pn(), 3);
+        assert!(datagrams[0].datagram.len() <= MAX_DATAGRAM_LEN);
 
         let mut window = PacketNumberWindow::new();
         let mut plain = Vec::new();
-        let mut seen_ids = BTreeSet::new();
-        let mut seen_parts = BTreeSet::new();
-        let mut total_records = 0usize;
-        let expected_parts = datagrams.len() as u8;
+        let hdr = open_v2_datagram(
+            &datagrams[0].datagram,
+            NonceDirection::ServerToClient,
+            &keys.s2c,
+            &mut window,
+            &mut plain,
+        )
+        .expect("open v2");
+        assert_eq!(hdr.kind, V2PacketKind::Layer);
+        let (tick, part_idx, total_parts, records) =
+            decode_edge_fanout_part(&plain).expect("decode part");
+        assert_eq!((tick, part_idx, total_parts), (77, 0, 1));
+        assert_eq!(records.len(), datagrams[0].record_count);
 
-        for dg in &datagrams {
-            assert!(dg.datagram.len() <= MAX_DATAGRAM_LEN);
-            let hdr = open_v2_datagram(
-                &dg.datagram,
-                NonceDirection::ServerToClient,
-                &keys.s2c,
-                &mut window,
-                &mut plain,
-            )
-            .expect("open v2");
-            assert_eq!(hdr.kind, V2PacketKind::Layer);
-            let (tick, part_idx, total_parts, records) =
-                decode_edge_fanout_part(&plain).expect("decode part");
-            assert_eq!(tick, 77);
-            assert_eq!(total_parts, expected_parts);
-            assert_eq!(records.len(), dg.record_count);
-            assert!(seen_parts.insert(part_idx));
-            total_records += records.len();
-            for rec in records {
-                assert!(seen_ids.insert(rec.body_id));
+        let mut seen_ids = BTreeSet::new();
+        let mut near_count = 0usize;
+        let mut mid_count = 0usize;
+        for rec in &records {
+            assert!(seen_ids.insert(rec.body_id));
+            match rec.layer {
+                SimulcastLayerKind::L2 => near_count += 1,
+                SimulcastLayerKind::L1 => mid_count += 1,
+                SimulcastLayerKind::L0 => {}
             }
         }
-
-        assert_eq!(seen_parts.len(), usize::from(expected_parts));
-        for p in 0..expected_parts {
-            assert!(seen_parts.contains(&p));
-        }
-        assert_eq!(total_records, 128);
-        assert_eq!(seen_ids.len(), 128);
+        assert!(near_count <= splitter.aoi_config().max_near);
+        assert!(mid_count <= splitter.aoi_config().max_mid);
         assert_eq!(splitter.baseline_bytes_per_seat(), 0);
     }
 
