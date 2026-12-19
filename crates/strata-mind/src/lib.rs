@@ -20,8 +20,10 @@ extern crate std;
 
 pub mod coordinator;
 pub mod decision;
+pub mod legality;
 pub mod perception;
 
 pub use coordinator::*;
 pub use decision::*;
+pub use legality::*;
 pub use perception::*;

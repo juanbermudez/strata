@@ -17,11 +17,15 @@ extern crate alloc;
 pub mod builder;
 pub mod error;
 pub mod op;
+pub mod signed;
 pub mod vm;
 pub mod wasm_decode;
 
 pub use builder::{BlockType, Code, WasmBuilder};
 pub use error::{GuestError, GuestTrap};
+pub use signed::{
+    GuestBayManager, ModuleDigest, SignedGuestError, SignedModuleAllowList, MAX_GUEST_BAY_SLOTS,
+};
 pub use vm::{GuestInstance, GuestSnapshot, HostHandler, NoHost, Val};
 pub use wasm_decode::{FuncType, Module, ValType};
 

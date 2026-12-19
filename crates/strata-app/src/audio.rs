@@ -1,5 +1,6 @@
 mod dsp;
 mod output;
+pub mod priority;
 
 use rodio::{
     buffer::SamplesBuffer,
@@ -381,15 +382,13 @@ mod tests {
     }
 
     fn tone_power(stereo: &[f32], hz: f32) -> f32 {
-        let (re, im) =
-            stereo
-                .iter()
-                .step_by(2)
-                .enumerate()
-                .fold((0.0_f32, 0.0_f32), |(i, q), (n, &sample)| {
-                    let (sin, cos) = (TAU * hz * n as f32 / MIX_SAMPLE_RATE as f32).sin_cos();
-                    (i + sample * sin, q + sample * cos)
-                });
+        let (re, im) = stereo.iter().step_by(2).enumerate().fold(
+            (0.0_f32, 0.0_f32),
+            |(i, q), (n, &sample)| {
+                let (sin, cos) = (TAU * hz * n as f32 / MIX_SAMPLE_RATE as f32).sin_cos();
+                (i + sample * sin, q + sample * cos)
+            },
+        );
         re * re + im * im
     }
 
