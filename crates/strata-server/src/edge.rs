@@ -167,6 +167,12 @@ pub struct EdgeFanoutDatagram {
     pub datagram: Vec<u8>,
 }
 
+/// Per-seat AoI ring radii, record limits, and sub-rate cadences at 30 Hz.
+///
+/// Defaults keep `mid_radius_m = 300.0` so bodies at 320 m fall into the L0 far ring
+/// (preserving `udp_v2_loopback`'s L0-at-320m contract) and `far_period = 10` (3 Hz L0 at
+/// 30 Hz, matching the wire plan). Far-ring bytes are reserved independently of near/mid so
+/// dense crowds never starve far updates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeAoiConfig {
     pub near_radius_m: f32,
@@ -178,7 +184,6 @@ pub struct EdgeAoiConfig {
     pub mid_period: u32,
     pub far_period: u32,
     pub max_datagram_bytes: usize,
-    pub far_soft_cap_bytes: usize,
     pub hydrate_first_packet: bool,
 }
 
@@ -192,9 +197,8 @@ impl Default for EdgeAoiConfig {
             max_far: 12,
             near_period: 1,
             mid_period: 2,
-            far_period: 6,
+            far_period: 10,
             max_datagram_bytes: MAX_DATAGRAM_LEN,
-            far_soft_cap_bytes: 156,
             hydrate_first_packet: true,
         }
     }
@@ -536,33 +540,34 @@ impl EdgeSimulcastSplitter {
                 }
             } else if dist_sq < mid_sq {
                 scratch.mid.push(cand);
-            } else if hydrate || cadence_due(tick, meta.body_id, far_period) {
+            } else {
                 scratch.far.push(cand);
             }
         }
 
         select_nearest(&mut scratch.near, cfg.max_near);
         select_nearest(&mut scratch.mid, cfg.max_mid);
-        let far_cap = if hydrate {
-            cfg.max_far
-        } else {
-            cfg.max_far.div_ceil(far_period.max(1) as usize)
-        };
-        select_nearest(&mut scratch.far, far_cap);
+        select_nearest(&mut scratch.far, cfg.max_far);
 
         let hard_max_dgram = cfg.max_datagram_bytes.min(MAX_DATAGRAM_LEN);
         let max_plaintext = V2_MAX_PLAINTEXT_LEN
             .min(hard_max_dgram.saturating_sub(V2_ENVELOPE_OVERHEAD))
             .max(EDGE_FANOUT_HEADER_LEN);
-        let far_plaintext_limit = if !hydrate && cfg.far_soft_cap_bytes > 0 {
-            max_plaintext.min(
-                cfg.far_soft_cap_bytes
-                    .saturating_sub(V2_ENVELOPE_OVERHEAD)
-                    .max(EDGE_FANOUT_HEADER_LEN),
-            )
-        } else {
-            max_plaintext
-        };
+        let avail_payload = max_plaintext.saturating_sub(EDGE_FANOUT_HEADER_LEN);
+        let mut due_far_bytes = 0usize;
+        for cand in &scratch.far {
+            if !hydrate && !cadence_due(tick, cand.body_id, far_period) {
+                continue;
+            }
+            if let Some(bytes) = self.body_wire[cand.slot as usize].select_wire(SimulcastLayerKind::L0)
+            {
+                due_far_bytes = due_far_bytes.saturating_add(bytes.len());
+            }
+        }
+        let far_reserved_bytes = due_far_bytes.min(avail_payload / 2);
+        let near_mid_limit = max_plaintext
+            .saturating_sub(far_reserved_bytes)
+            .max(EDGE_FANOUT_HEADER_LEN);
 
         scratch.plaintext.clear();
         scratch.plaintext.extend_from_slice(&tick.to_le_bytes());
@@ -572,7 +577,7 @@ impl EdgeSimulcastSplitter {
         for cand in &scratch.near {
             if let Some(bytes) = self.body_wire[cand.slot as usize].select_wire(SimulcastLayerKind::L2)
             {
-                if scratch.plaintext.len() + bytes.len() > max_plaintext {
+                if scratch.plaintext.len() + bytes.len() > near_mid_limit {
                     break;
                 }
                 scratch.plaintext.extend_from_slice(bytes);
@@ -586,7 +591,7 @@ impl EdgeSimulcastSplitter {
             }
             if let Some(bytes) = self.body_wire[cand.slot as usize].select_wire(SimulcastLayerKind::L1)
             {
-                if scratch.plaintext.len() + bytes.len() > max_plaintext {
+                if scratch.plaintext.len() + bytes.len() > near_mid_limit {
                     break;
                 }
                 scratch.plaintext.extend_from_slice(bytes);
@@ -595,9 +600,12 @@ impl EdgeSimulcastSplitter {
         }
 
         for cand in &scratch.far {
+            if !hydrate && !cadence_due(tick, cand.body_id, far_period) {
+                continue;
+            }
             if let Some(bytes) = self.body_wire[cand.slot as usize].select_wire(SimulcastLayerKind::L0)
             {
-                if scratch.plaintext.len() + bytes.len() > far_plaintext_limit {
+                if scratch.plaintext.len() + bytes.len() > max_plaintext {
                     break;
                 }
                 scratch.plaintext.extend_from_slice(bytes);

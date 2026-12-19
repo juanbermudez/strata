@@ -127,6 +127,7 @@ pub struct TickEmitStats {
     pub emitted_datagrams: usize,
     pub max_datagram_bytes: usize,
     pub total_bytes: usize,
+    pub direct_send_errors: u64,
     pub captured_keyframe: bool,
     pub mutator_result: Option<Result<Option<i64>, MutatorError>>,
 }
@@ -486,13 +487,14 @@ pub struct ServerShell<A: MatchAdapter> {
     pub adapter: A,
     direct_socket: Option<UdpSocket>,
     direct_peers: BTreeMap<u16, DirectSeatPeer>,
+    used_conn_pns: BTreeMap<(u32, [u8; 32]), u64>,
+    direct_send_errors: u64,
     edge_splitter: EdgeSimulcastSplitter,
     edge_observers: Vec<EdgeSeatObserver>,
     keyframe_tape: Vec<SealedTapeKeyframe>,
     sealed_input_tape: Vec<SealedInputBatch>,
     rollback_snapshots: VecDeque<(u32, Vec<u8>)>,
     rollback_inputs: BTreeMap<u32, Vec<(u16, CompactInput8B)>>,
-    rollback_last_inputs: BTreeMap<u16, CompactInput8B>,
     guest_bays: GuestBayManager,
     mutator_export: Option<String>,
     layer_l2: Vec<SimulcastLayerRecord>,
@@ -510,13 +512,14 @@ impl<A: MatchAdapter> ServerShell<A> {
             adapter,
             direct_socket: None,
             direct_peers: BTreeMap::new(),
+            used_conn_pns: BTreeMap::new(),
+            direct_send_errors: 0,
             edge_splitter: EdgeSimulcastSplitter::new(max_seats),
             edge_observers: Vec::new(),
             keyframe_tape: Vec::new(),
             sealed_input_tape: Vec::new(),
             rollback_snapshots: VecDeque::with_capacity(ROLLBACK_HISTORY_CAP),
             rollback_inputs: BTreeMap::new(),
-            rollback_last_inputs: BTreeMap::new(),
             guest_bays: GuestBayManager::new(),
             mutator_export: None,
             layer_l2: Vec::new(),
@@ -547,6 +550,10 @@ impl<A: MatchAdapter> ServerShell<A> {
         self.edge_splitter.set_aoi_config(cfg);
     }
 
+    pub const fn direct_send_errors(&self) -> u64 {
+        self.direct_send_errors
+    }
+
     pub fn register_seat(
         &mut self,
         seat_id: u16,
@@ -556,12 +563,28 @@ impl<A: MatchAdapter> ServerShell<A> {
         keys: SessionKeys,
         peer_addr: Option<SocketAddr>,
     ) {
+        let preserved_pn = self
+            .direct_peers
+            .get(&seat_id)
+            .filter(|peer| peer.tx_key == keys.s2c || peer.conn_id == conn_id)
+            .map(|peer| peer.next_pn)
+            .unwrap_or(1);
+        let tracked_pn = self
+            .used_conn_pns
+            .get(&(conn_id, keys.s2c))
+            .copied()
+            .unwrap_or(1);
+        let next_pn = preserved_pn.max(tracked_pn).max(1);
+        self.used_conn_pns
+            .entry((conn_id, keys.s2c))
+            .and_modify(|pn| *pn = (*pn).max(next_pn))
+            .or_insert(next_pn);
         self.direct_peers.insert(
             seat_id,
             DirectSeatPeer {
                 conn_id,
                 tx_key: keys.s2c,
-                next_pn: 1,
+                next_pn,
                 addr: peer_addr,
             },
         );
@@ -690,10 +713,11 @@ impl<A: MatchAdapter> ServerShell<A> {
         tick % stride == 0
     }
 
-    fn emit_direct_datagrams(&mut self) -> Result<(usize, usize, usize), String> {
+    fn emit_direct_datagrams(&mut self) -> Result<(usize, usize, usize, u64), String> {
         let mut emitted = 0usize;
         let mut max_bytes = 0usize;
         let mut total_bytes = 0usize;
+        let mut send_errors = 0u64;
         let seat_ids: Vec<u16> = self.direct_peers.keys().copied().collect();
         for seat_id in seat_ids {
             self.adapter
@@ -702,10 +726,19 @@ impl<A: MatchAdapter> ServerShell<A> {
                 .direct_peers
                 .get_mut(&seat_id)
                 .expect("seat exists");
+            let tracked_pn = self
+                .used_conn_pns
+                .get(&(peer.conn_id, peer.tx_key))
+                .copied()
+                .unwrap_or(1);
+            let pn = peer.next_pn.max(tracked_pn).max(1);
+            let next_pn = pn
+                .checked_add(1)
+                .ok_or_else(|| String::from("direct packet number space exhausted"))?;
             seal_v2_datagram(
                 V2PacketKind::Layer,
                 peer.conn_id,
-                peer.next_pn,
+                pn,
                 NonceDirection::ServerToClient,
                 &peer.tx_key,
                 &self.plain_scratch,
@@ -719,9 +752,14 @@ impl<A: MatchAdapter> ServerShell<A> {
                     MAX_DATAGRAM_LEN
                 ));
             }
-            peer.next_pn = peer.next_pn.saturating_add(1);
+            peer.next_pn = next_pn;
+            self.used_conn_pns
+                .insert((peer.conn_id, peer.tx_key), next_pn);
             if let (Some(sock), Some(addr)) = (self.direct_socket.as_ref(), peer.addr) {
-                let _ = sock.send_to(&self.wire_scratch, addr);
+                if sock.send_to(&self.wire_scratch, addr).is_err() {
+                    send_errors = send_errors.saturating_add(1);
+                    self.direct_send_errors = self.direct_send_errors.saturating_add(1);
+                }
             }
             let len = self.wire_scratch.len();
             emitted += 1;
@@ -730,7 +768,7 @@ impl<A: MatchAdapter> ServerShell<A> {
                 max_bytes = len;
             }
         }
-        Ok((emitted, max_bytes, total_bytes))
+        Ok((emitted, max_bytes, total_bytes, send_errors))
     }
 
     fn emit_edge_datagrams(&mut self) -> Result<Vec<EdgeFanoutDatagram>, String> {
@@ -758,9 +796,6 @@ impl<A: MatchAdapter> ServerShell<A> {
         match self.config.authority {
             AuthorityMode::Rollback => {
                 self.save_rollback_snapshot();
-                for &(seat, cmd) in &canonical {
-                    self.rollback_last_inputs.insert(seat, cmd);
-                }
                 self.rollback_inputs.insert(next_tick, canonical.clone());
                 while self.rollback_inputs.len() > ROLLBACK_HISTORY_CAP {
                     if let Some(&oldest) = self.rollback_inputs.keys().next() {
@@ -801,13 +836,15 @@ impl<A: MatchAdapter> ServerShell<A> {
         let mut emitted_datagrams = 0usize;
         let mut max_datagram_bytes = 0usize;
         let mut total_bytes = 0usize;
+        let mut direct_send_errors = 0u64;
         if self.is_net_tick(tick) {
             match self.config.transport {
                 TransportMode::Direct => {
-                    let (em, max_b, tot_b) = self.emit_direct_datagrams()?;
+                    let (em, max_b, tot_b, errs) = self.emit_direct_datagrams()?;
                     emitted_datagrams = em;
                     max_datagram_bytes = max_b;
                     total_bytes = tot_b;
+                    direct_send_errors = errs;
                 }
                 TransportMode::Edge => {
                     let dgrams = self.emit_edge_datagrams()?;
@@ -832,6 +869,7 @@ impl<A: MatchAdapter> ServerShell<A> {
             emitted_datagrams,
             max_datagram_bytes,
             total_bytes,
+            direct_send_errors,
             captured_keyframe,
             mutator_result,
         })
@@ -906,10 +944,13 @@ impl<A: MatchAdapter> ServerShell<A> {
             batch
                 .verify_and_open(edge_key)
                 .map_err(|e| format!("forged sealed input batch at tick {}: {e:?}", batch.tick))?;
-            if batch.tick <= expected_tick {
+            let next_expected = expected_tick
+                .checked_add(1)
+                .ok_or_else(|| format!("failover tick overflow after {expected_tick}"))?;
+            if batch.tick != next_expected {
                 return Err(format!(
-                    "non-monotonic batch tick {} after {}",
-                    batch.tick, expected_tick
+                    "non-contiguous batch tick {}: expected {}",
+                    batch.tick, next_expected
                 ));
             }
             if batch.tick.saturating_sub(keyframe.tick) > MAX_FAILOVER_TAIL_TICKS {
@@ -918,7 +959,7 @@ impl<A: MatchAdapter> ServerShell<A> {
                     batch.tick, MAX_FAILOVER_TAIL_TICKS, keyframe.tick
                 ));
             }
-            expected_tick = batch.tick;
+            expected_tick = next_expected;
         }
 
         self.adapter

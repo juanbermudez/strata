@@ -106,6 +106,89 @@ fn direct_transport_sends_verifiable_wire_v2_udp_datagram() {
     .expect("open wire v2");
     assert_eq!(hdr.conn_id, 404);
     assert!(plain.len() >= 8);
+    assert_eq!(stats.direct_send_errors, 0);
+    assert_eq!(shell.direct_send_errors(), 0);
+}
+
+#[test]
+fn direct_readmit_same_ticket_preserves_monotonic_packet_number() {
+    let secret = [0x5Cu8; 32];
+    let edge_key = [0x63u8; 32];
+    let salt = [0x3Du8; 16];
+    let ticket = SessionTicket::issue(&secret, 77, 5, 8888, 1_000, 1_600, 2, salt, 0x01);
+    let ticket_hex = ticket.encode_hex();
+
+    let client_sock = UdpSocket::bind("127.0.0.1:0").expect("bind client");
+    client_sock
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .expect("read timeout");
+    let client_addr = client_sock.local_addr().expect("client addr");
+
+    let cfg = ShellConfig {
+        authority: AuthorityMode::Server,
+        transport: TransportMode::Direct,
+        bind_addr: String::from("127.0.0.1:0"),
+        sim_hz: 60,
+        net_hz: 60,
+        issuer_secret: secret,
+        ..ShellConfig::default()
+    };
+    let mut shell = ServerShell::new(cfg, DefaultWorldAdapter::default());
+    shell.bind_direct().expect("bind shell");
+
+    let (_, keys1) = shell
+        .admit_seat_ticket(&ticket_hex, 1_100, None, [0.0, 1.0, 0.0], 1, Some(client_addr))
+        .expect("admit ticket first time");
+    let stats1 = shell
+        .step_tick_with_inputs(&deterministic_tick_inputs(1, 6), &edge_key)
+        .expect("step tick 1");
+    assert_eq!(stats1.emitted_datagrams, 1);
+    assert_eq!(stats1.direct_send_errors, 0);
+
+    let mut recv_buf = [0u8; 2048];
+    let (n1, _) = client_sock.recv_from(&mut recv_buf).expect("recv dg1");
+    let mut win = PacketNumberWindow::new();
+    let mut plain1 = Vec::new();
+    let hdr1 = open_v2_datagram(
+        &recv_buf[..n1],
+        NonceDirection::ServerToClient,
+        &keys1.s2c,
+        &mut win,
+        &mut plain1,
+    )
+    .expect("open dg1");
+    assert_eq!(hdr1.conn_id, 8888);
+
+    let (_, keys2) = shell
+        .admit_seat_ticket(&ticket_hex, 1_105, None, [0.0, 1.0, 0.0], 1, Some(client_addr))
+        .expect("re-admit same ticket");
+    assert_eq!(keys1.s2c, keys2.s2c);
+
+    let stats2 = shell
+        .step_tick_with_inputs(&deterministic_tick_inputs(2, 6), &edge_key)
+        .expect("step tick 2");
+    assert_eq!(stats2.emitted_datagrams, 1);
+    assert_eq!(stats2.direct_send_errors, 0);
+
+    let (n2, _) = client_sock.recv_from(&mut recv_buf).expect("recv dg2");
+    let mut plain2 = Vec::new();
+    let hdr2 = open_v2_datagram(
+        &recv_buf[..n2],
+        NonceDirection::ServerToClient,
+        &keys2.s2c,
+        &mut win,
+        &mut plain2,
+    )
+    .expect("open dg2 without nonce reuse");
+    assert_eq!(hdr2.conn_id, 8888);
+    assert!(
+        hdr2.pn > hdr1.pn,
+        "expected pn2 ({}) > pn1 ({})",
+        hdr2.pn,
+        hdr1.pn
+    );
+    assert_ne!(plain1, plain2);
+    assert_eq!(shell.direct_send_errors(), 0);
 }
 
 #[test]
@@ -233,6 +316,87 @@ fn failover_300_tick_tail_matches_primary_within_budget_and_rejects_forged() {
         "failover took {} us (> 1.5 s)",
         report.elapsed_us
     );
+}
+
+fn build_failover_fixture(
+    edge_key: &[u8; 32],
+    tail_len: u32,
+) -> (strata_server_shell::SealedTapeKeyframe, Vec<SealedInputBatch>) {
+    let mut primary = ServerShell::new(
+        ShellConfig {
+            authority: AuthorityMode::Server,
+            transport: TransportMode::Edge,
+            keyframe_interval_ticks: 600,
+            ..ShellConfig::default()
+        },
+        DefaultWorldAdapter::default(),
+    );
+    for tick in 1..=600u32 {
+        let row = deterministic_tick_inputs(tick, 8);
+        primary
+            .step_tick_with_inputs(&row, edge_key)
+            .expect("primary pre-kf");
+    }
+    let kf = primary
+        .keyframe_tape()
+        .last()
+        .cloned()
+        .expect("keyframe at tick 600");
+    let tail_start = primary.sealed_input_tape().len();
+    for tick in 601..=(600 + tail_len) {
+        let row = deterministic_tick_inputs(tick, 8);
+        primary
+            .step_tick_with_inputs(&row, edge_key)
+            .expect("primary tail");
+    }
+    let tail_batches = primary.sealed_input_tape()[tail_start..].to_vec();
+    (kf, tail_batches)
+}
+
+#[test]
+fn failover_rejects_missing_middle_batch() {
+    let edge_key = [0x89u8; 32];
+    let (kf, mut tail_batches) = build_failover_fixture(&edge_key, 100);
+    tail_batches.remove(49);
+
+    let mut standby = ServerShell::new(
+        ShellConfig {
+            authority: AuthorityMode::Server,
+            transport: TransportMode::Edge,
+            ..ShellConfig::default()
+        },
+        DefaultWorldAdapter::default(),
+    );
+    let initial_hash = standby.adapter.state_hash();
+    let err = standby
+        .failover_recover(&kf, &tail_batches, &edge_key)
+        .expect_err("missing middle batch must be rejected");
+    assert!(err.contains("non-contiguous"), "unexpected err: {err}");
+    assert_eq!(standby.adapter.tick(), 0);
+    assert_eq!(standby.adapter.state_hash(), initial_hash);
+}
+
+#[test]
+fn failover_rejects_missing_first_batch() {
+    let edge_key = [0x8Au8; 32];
+    let (kf, mut tail_batches) = build_failover_fixture(&edge_key, 100);
+    tail_batches.remove(0);
+
+    let mut standby = ServerShell::new(
+        ShellConfig {
+            authority: AuthorityMode::Server,
+            transport: TransportMode::Edge,
+            ..ShellConfig::default()
+        },
+        DefaultWorldAdapter::default(),
+    );
+    let initial_hash = standby.adapter.state_hash();
+    let err = standby
+        .failover_recover(&kf, &tail_batches, &edge_key)
+        .expect_err("missing first batch after keyframe must be rejected");
+    assert!(err.contains("non-contiguous"), "unexpected err: {err}");
+    assert_eq!(standby.adapter.tick(), 0);
+    assert_eq!(standby.adapter.state_hash(), initial_hash);
 }
 
 #[test]

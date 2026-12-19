@@ -62,9 +62,10 @@ fn ingest_all_layers(
 fn aoi_ring_limits_and_single_datagram_guarantee() {
     let cfg = EdgeAoiConfig {
         hydrate_first_packet: false,
-        far_soft_cap_bytes: 0,
         ..EdgeAoiConfig::default()
     };
+    assert_eq!(cfg.mid_radius_m, 300.0);
+    assert_eq!(cfg.far_period, 10);
     let mut splitter = EdgeSimulcastSplitter::with_aoi_config(128, cfg);
     assert_eq!(splitter.baseline_bytes_per_seat(), 0);
 
@@ -130,9 +131,11 @@ fn aoi_ring_limits_and_single_datagram_guarantee() {
         assert!((24..56).contains(&id), "mid id {id} outside nearest 32");
         assert_eq!((10 + u32::from(id)) % 2, 0);
     }
-    assert!(far_ids.len() <= 2);
+    assert!(!far_ids.is_empty());
+    assert!(far_ids.len() <= cfg.max_far);
     for &id in &far_ids {
-        assert_eq!((10 + u32::from(id)) % 6, 0);
+        assert!((72..84).contains(&id), "far id {id} outside nearest 12");
+        assert_eq!((10 + u32::from(id)) % cfg.far_period, 0);
     }
     assert_eq!(splitter.baseline_bytes_per_seat(), 0);
 }
@@ -141,7 +144,6 @@ fn aoi_ring_limits_and_single_datagram_guarantee() {
 fn subrate_cadence_staggering_and_relevance_mask() {
     let cfg = EdgeAoiConfig {
         hydrate_first_packet: false,
-        far_soft_cap_bytes: 0,
         ..EdgeAoiConfig::default()
     };
     let mut splitter = EdgeSimulcastSplitter::with_aoi_config(16, cfg);
@@ -162,7 +164,7 @@ fn subrate_cadence_staggering_and_relevance_mask() {
     let mut out = Vec::with_capacity(MAX_DATAGRAM_LEN);
     let mut counts = [0u32; 7];
 
-    for tick in 1..=12u32 {
+    for tick in 1..=20u32 {
         ingest_all_layers(&mut splitter, tick, &bodies);
         let rec_count = splitter
             .fanout_for_seat_into(&mut seat, &mut out)
@@ -184,12 +186,87 @@ fn subrate_cadence_staggering_and_relevance_mask() {
         }
     }
 
-    assert_eq!(counts[1], 12);
-    assert_eq!(counts[2], 6);
-    assert_eq!(counts[3], 6);
+    assert_eq!(counts[1], 20);
+    assert_eq!(counts[2], 10);
+    assert_eq!(counts[3], 10);
     assert_eq!(counts[4], 2);
     assert_eq!(counts[5], 2);
     assert_eq!(counts[6], 0);
+}
+
+#[test]
+fn far_ring_not_starved_by_near_crowd() {
+    let mut splitter = EdgeSimulcastSplitter::new(16);
+    let mut bodies = Vec::new();
+    for id in 0..10u16 {
+        bodies.push((id, body_at(10.0 + f32::from(id) * 5.0, 1.0, 0.0), u32::MAX));
+    }
+    for id in 100..106u16 {
+        bodies.push((
+            id,
+            body_at(580.0 + f32::from(id - 100) * 10.0, 1.0, 0.0),
+            u32::MAX,
+        ));
+    }
+
+    let keys = SessionKeys::from_psk(&[0x91u8; 32], &[0xA2u8; 16], 400);
+    let mut seat = EdgeSeatObserver::new(0, 400, [0.0, 1.0, 0.0], 1, keys.s2c, 1);
+    let mut win = PacketNumberWindow::new();
+    let mut plain = Vec::new();
+    let mut out = Vec::with_capacity(MAX_DATAGRAM_LEN);
+
+    let mut far_records_after_tick1 = 0u32;
+    let mut per_far_body = [0u32; 6];
+    let mut distinct_far = BTreeSet::new();
+    let mut window_far_records = [0u32; 30];
+
+    for tick in 1..=300u32 {
+        ingest_all_layers(&mut splitter, tick, &bodies);
+        splitter
+            .fanout_for_seat_into(&mut seat, &mut out)
+            .expect("fanout into");
+        assert!(out.len() <= MAX_DATAGRAM_LEN);
+        open_v2_datagram(
+            &out,
+            NonceDirection::ServerToClient,
+            &keys.s2c,
+            &mut win,
+            &mut plain,
+        )
+        .expect("open");
+        let (_, _, _, recs) = decode_edge_fanout_part(&plain).expect("decode");
+        if tick >= 2 {
+            let win_idx = ((tick - 1) / 10) as usize;
+            for rec in recs {
+                if rec.layer == SimulcastLayerKind::L0 && (100..106).contains(&rec.body_id) {
+                    far_records_after_tick1 += 1;
+                    per_far_body[usize::from(rec.body_id - 100)] += 1;
+                    distinct_far.insert(rec.body_id);
+                    window_far_records[win_idx] += 1;
+                }
+            }
+        }
+    }
+
+    assert_eq!(distinct_far.len(), 6, "all 6 far bodies must update after tick 1");
+    assert!(
+        far_records_after_tick1 >= 174,
+        "expected continuous 3 Hz L0 updates, got {far_records_after_tick1}"
+    );
+    for (idx, &count) in per_far_body.iter().enumerate() {
+        assert!(
+            count >= 29,
+            "far body {} received only {} updates over 299 ticks",
+            100 + idx,
+            count
+        );
+    }
+    for (win_idx, &wcount) in window_far_records.iter().enumerate() {
+        assert!(
+            wcount > 0,
+            "10-tick window {win_idx} received zero far updates"
+        );
+    }
 }
 
 #[test]
@@ -355,6 +432,63 @@ fn bench_edge_splitter_128_seats_30hz_release() {
             .collect();
     }
 
+    let mut audit_splitter = EdgeSimulcastSplitter::new(SEATS);
+    let mut audit_seats: Vec<(EdgeSeatObserver, PacketNumberWindow)> = (0..SEATS)
+        .map(|i| {
+            let (bx, bz, _, _) = base_positions[i];
+            let keys = SessionKeys::from_psk(&[0x42u8; 32], &[i as u8; 16], 1000 + i as u32);
+            (
+                EdgeSeatObserver::new(i as u16, 1000 + i as u32, [bx, 1.5, bz], 1, keys.s2c, 1),
+                PacketNumberWindow::new(),
+            )
+        })
+        .collect();
+    let mut audit_out = Vec::with_capacity(MAX_DATAGRAM_LEN);
+    let mut audit_plain = Vec::with_capacity(MAX_DATAGRAM_LEN);
+    let mut total_far_records = 0u64;
+    let mut steady_far_records = 0u64;
+    for t_idx in 0..(TICKS as usize) {
+        let tick = (t_idx as u32) + 1;
+        audit_splitter.ingest_layer_records(tick, &l2_ticks[t_idx]);
+        audit_splitter.ingest_layer_records(tick, &l1_ticks[t_idx]);
+        audit_splitter.ingest_layer_records(tick, &l0_ticks[t_idx]);
+        for (seat, win) in &mut audit_seats {
+            match audit_splitter.fanout_for_seat_into(seat, &mut audit_out) {
+                Ok(_) => {
+                    if open_v2_datagram(
+                        &audit_out,
+                        NonceDirection::ServerToClient,
+                        &seat.tx_key,
+                        win,
+                        &mut audit_plain,
+                    )
+                    .is_ok()
+                    {
+                        match decode_edge_fanout_part(&audit_plain) {
+                            Ok((_, _, _, recs)) => {
+                                let far_n = recs
+                                    .iter()
+                                    .filter(|r| r.layer == SimulcastLayerKind::L0)
+                                    .count() as u64;
+                                total_far_records += far_n;
+                                if tick >= 2 {
+                                    steady_far_records += far_n;
+                                }
+                            }
+                            Err(_) => errors += 1,
+                        }
+                    } else {
+                        errors += 1;
+                    }
+                }
+                Err(_) => errors += 1,
+            }
+        }
+    }
+    let far_per_seat_tick_all = (total_far_records as f64) / ((SEATS as f64) * (TICKS as f64));
+    let far_per_seat_tick_steady =
+        (steady_far_records as f64) / ((SEATS as f64) * ((TICKS - 1) as f64));
+
     run_cpu_pct.sort_by(|a, b| a.total_cmp(b));
     last_seat_kbs.sort_by(|a, b| a.total_cmp(b));
     let median_cpu = percentile_f64(&run_cpu_pct, 0.50);
@@ -364,12 +498,24 @@ fn bench_edge_splitter_128_seats_30hz_release() {
     let p99_kbs = percentile_f64(&last_seat_kbs, 0.99);
 
     println!(
-        "summary median_cpu_pct={:.3}% cpu_range=[{:.3}%, {:.3}%] median_downlink_kbs={:.3} p99_downlink_kbs={:.3} max_datagram_bytes={} errors={}",
-        median_cpu, min_cpu, max_cpu, median_kbs, p99_kbs, global_max_dgram, errors
+        "summary median_cpu_pct={:.3}% cpu_range=[{:.3}%, {:.3}%] median_downlink_kbs={:.3} p99_downlink_kbs={:.3} far_records_per_seat_tick={:.3} far_records_steady_per_seat_tick={:.3} max_datagram_bytes={} errors={}",
+        median_cpu,
+        min_cpu,
+        max_cpu,
+        median_kbs,
+        p99_kbs,
+        far_per_seat_tick_all,
+        far_per_seat_tick_steady,
+        global_max_dgram,
+        errors
     );
 
     assert_eq!(errors, 0);
     assert!(global_max_dgram <= MAX_DATAGRAM_LEN);
+    assert!(
+        far_per_seat_tick_steady >= 1.0,
+        "steady far records/seat/tick {far_per_seat_tick_steady:.3} indicates far-ring starvation"
+    );
     assert!(
         median_cpu <= 5.0,
         "median CPU {median_cpu:.3}% exceeded 5.0% gate"
