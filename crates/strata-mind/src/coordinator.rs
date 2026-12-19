@@ -24,8 +24,9 @@ use strata_world::{ExternalEvent, TickInputs, World};
 
 use crate::{
     decode_label, decode_proposal, extract_perception_with_events, validate_proposal_with,
-    DecisionLimits, DecisionSource, MindAgentSpec, MindRejectReason, PerceivedEvent,
-    PerceptionPacket, SpecError, UtilityFallbackPolicy, ValidatedDecision,
+    AllowAllLegalityGate, DecisionLimits, DecisionSource, LegalityRejectionRecord, MindAgentSpec,
+    MindLegalityGate, MindRejectReason, PerceivedEvent, PerceptionPacket, SpecError,
+    UtilityFallbackPolicy, ValidatedDecision,
 };
 
 /// Whether the coordinator may call models.
@@ -229,6 +230,8 @@ pub struct MindStats {
     pub fallback_timeouts: u64,
     pub fallback_offline: u64,
     pub fallback_rejects: u64,
+    /// Decisions rejected by the caller-supplied [`MindLegalityGate`].
+    pub legality_rejections: u64,
     /// Responses for unknown or already settled requests.
     pub stale_responses: u64,
     /// Mind events read back from a recorded tape.
@@ -270,6 +273,8 @@ pub struct MindCoordinator {
     next_request_id: u64,
     stats: MindStats,
     log: Vec<DecisionRecord>,
+    rejections: Vec<LegalityRejectionRecord>,
+    committed_events: Vec<(u64, ExternalEvent)>,
 }
 
 impl MindCoordinator {
@@ -285,6 +290,8 @@ impl MindCoordinator {
             next_request_id: 1,
             stats: MindStats::default(),
             log: Vec::new(),
+            rejections: Vec::new(),
+            committed_events: Vec::new(),
         }
     }
 
@@ -332,23 +339,44 @@ impl MindCoordinator {
         &self.log
     }
 
+    pub fn legality_rejections(&self) -> &[LegalityRejectionRecord] {
+        &self.rejections
+    }
+
+    pub fn committed_events(&self) -> &[(u64, ExternalEvent)] {
+        &self.committed_events
+    }
+
     pub fn pending_requests(&self) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
         self.pending
             .iter()
             .map(|(id, p)| (*id, p.issued_tick, p.due_tick))
     }
 
-    /// Runs one tick boundary. In `Live` mode new decisions are appended to
-    /// `inputs.external` (kept ascending by channel, capture order within a
-    /// channel) and their count is returned. `None` means the model is
-    /// offline: every request falls back on its issue tick.
-    ///
-    /// In `RecordedOnly` mode the provider is never called; mind events
-    /// already in `inputs` are read back into the log and 0 is returned.
+    /// Runs one tick boundary using [`AllowAllLegalityGate`].
     pub fn prepare_tick(
         &mut self,
         world: &World,
         provider: Option<&mut dyn ModelProvider>,
+        inputs: &mut TickInputs,
+    ) -> usize {
+        self.prepare_tick_with_legality(world, provider, &AllowAllLegalityGate, inputs)
+    }
+
+    /// Runs one tick boundary with a caller-supplied [`MindLegalityGate`].
+    ///
+    /// In `Live` mode accepted decisions are stamped with their `8..=16 B`
+    /// compact payload and appended to `inputs.external` (ascending by channel,
+    /// capture order within a channel). Rejected decisions are recorded in
+    /// [`Self::legality_rejections`] and never emitted.
+    ///
+    /// In `RecordedOnly` mode neither `provider` nor `gate` is called; mind
+    /// events already in `inputs` are read back intact and `0` is returned.
+    pub fn prepare_tick_with_legality(
+        &mut self,
+        world: &World,
+        provider: Option<&mut dyn ModelProvider>,
+        gate: &dyn MindLegalityGate,
         inputs: &mut TickInputs,
     ) -> usize {
         let tick = world.tick();
@@ -392,10 +420,18 @@ impl MindCoordinator {
                     Ok(decision) => (Some(decision), None),
                     Err(reason) => (None, Some(FallbackCause::Rejected(reason))),
                 };
-                events.extend(self.settle(tick, id, pending, decision, cause));
+                events.extend(self.settle(world, tick, id, pending, decision, cause, gate));
             } else if self.pending[&id].due_tick <= tick {
                 let pending = self.pending.remove(&id).expect("pending id");
-                events.extend(self.settle(tick, id, pending, None, Some(FallbackCause::Timeout)));
+                events.extend(self.settle(
+                    world,
+                    tick,
+                    id,
+                    pending,
+                    None,
+                    Some(FallbackCause::Timeout),
+                    gate,
+                ));
             }
         }
 
@@ -436,45 +472,67 @@ impl MindCoordinator {
                     self.pending.insert(id, pending);
                 }
                 None => events.extend(self.settle(
+                    world,
                     tick,
                     id,
                     pending,
                     None,
                     Some(FallbackCause::Offline),
+                    gate,
                 )),
             }
         }
 
-        // Canonical tape order: ascending channel, settle order within one.
         events.sort_by(|a, b| a.0.channel.cmp(&b.0.channel));
         let n = events.len();
         for (event, record) in events {
             self.remember(tick, &event);
+            self.committed_events.push((tick, event.clone()));
             self.log.push(record);
             inputs.external.push(event);
         }
-        // Stable: capture order is preserved within a channel.
         inputs.external.sort_by(|a, b| a.channel.cmp(&b.channel));
         n
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn settle(
         &mut self,
+        world: &World,
         tick: u64,
         id: u64,
         pending: Pending,
         decision: Option<ValidatedDecision>,
         cause: Option<FallbackCause>,
+        gate: &dyn MindLegalityGate,
     ) -> Option<(ExternalEvent, DecisionRecord)> {
-        let agent = self.agents.get_mut(&pending.agent_id)?;
-        agent.in_flight = None;
-        agent.next_issue_tick = tick + u64::from(agent.spec.cooldown_ticks);
-        let decision = match decision {
-            Some(decision) => decision,
-            None => agent
-                .fallback
-                .decide(id, &agent.spec, &pending.packet)
-                .ok()?,
+        let (decision, event_base) = {
+            let agent = self.agents.get_mut(&pending.agent_id)?;
+            agent.in_flight = None;
+            agent.next_issue_tick = tick + u64::from(agent.spec.cooldown_ticks);
+            let decision = match decision {
+                Some(decision) => decision,
+                None => agent
+                    .fallback
+                    .decide(id, &agent.spec, &pending.packet)
+                    .ok()?,
+            };
+            let event = decision.to_external_event(&agent.spec);
+            (decision, event)
+        };
+        let payload = match gate.check(world, &pending.agent_id, &decision) {
+            Ok(payload) => payload,
+            Err(reject) => {
+                self.stats.legality_rejections += 1;
+                self.rejections.push(LegalityRejectionRecord {
+                    tick,
+                    agent_id: pending.agent_id,
+                    action: decision.action,
+                    code: reject.code,
+                    reason: reject.reason,
+                });
+                return None;
+            }
         };
         match cause {
             None => self.stats.model_decisions += 1,
@@ -482,7 +540,9 @@ impl MindCoordinator {
             Some(FallbackCause::Offline) => self.stats.fallback_offline += 1,
             Some(FallbackCause::Rejected(_)) => self.stats.fallback_rejects += 1,
         }
-        let event = decision.to_external_event(&agent.spec);
+        let event = event_base
+            .with_compact_payload(payload.as_slice())
+            .expect("compact payload is 8..=16 bytes");
         let record = DecisionRecord {
             tick,
             agent_id: pending.agent_id,
@@ -516,6 +576,7 @@ impl MindCoordinator {
             }
             self.stats.replayed_events += 1;
             self.remember(tick, event);
+            self.committed_events.push((tick, event.clone()));
             self.log.push(DecisionRecord {
                 tick,
                 agent_id: label.agent,

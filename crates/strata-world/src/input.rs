@@ -69,6 +69,11 @@ impl Component for BodyIntent {
     }
 }
 
+/// Minimum length in bytes for a compact binary [`ExternalEvent`] payload.
+pub const MIN_COMPACT_PAYLOAD_LEN: usize = 8;
+/// Maximum length in bytes for a compact binary [`ExternalEvent`] payload.
+pub const MAX_COMPACT_PAYLOAD_LEN: usize = 16;
+
 /// A recorded external decision, for example the output of an in-game AI
 /// model. The host produces it outside the step; the tape records it inside
 /// [`TickInputs`], so a replay never calls a model (`INV-21`).
@@ -82,6 +87,29 @@ pub struct ExternalEvent {
     pub payload_i64: i64,
     #[serde(default)]
     pub label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payload_bytes: Vec<u8>,
+}
+
+impl ExternalEvent {
+    /// Attaches a compact binary payload of `8..=16` bytes, returning `None` if
+    /// the slice length is outside `[MIN_COMPACT_PAYLOAD_LEN, MAX_COMPACT_PAYLOAD_LEN]`.
+    pub fn with_compact_payload(mut self, bytes: &[u8]) -> Option<Self> {
+        if !(MIN_COMPACT_PAYLOAD_LEN..=MAX_COMPACT_PAYLOAD_LEN).contains(&bytes.len()) {
+            return None;
+        }
+        self.payload_bytes = Vec::from(bytes);
+        Some(self)
+    }
+
+    /// Returns the compact binary payload if its length is within `8..=16` bytes.
+    pub fn compact_payload(&self) -> Option<&[u8]> {
+        if (MIN_COMPACT_PAYLOAD_LEN..=MAX_COMPACT_PAYLOAD_LEN).contains(&self.payload_bytes.len()) {
+            Some(&self.payload_bytes)
+        } else {
+            None
+        }
+    }
 }
 
 /// Everything that enters a world during one tick.

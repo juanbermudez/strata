@@ -113,6 +113,7 @@ impl ValidatedDecision {
             target: Some(spec.entity_name.clone()),
             payload_i64: self.value_i64,
             label: serde_json::to_string(&label).unwrap_or_default(),
+            payload_bytes: Vec::new(),
         }
     }
 }

@@ -260,6 +260,7 @@ fn hierarchical_tags_match_dot_prefixes_in_o_log_k_and_block_actions() {
         target: None,
         payload_i64: 0,
         label: String::new(),
+        payload_bytes: Vec::new(),
     }))
     .unwrap();
     // `status.immobilized_free` does not match the `status.immobilized` prefix.

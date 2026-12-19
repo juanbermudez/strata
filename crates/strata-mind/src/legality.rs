@@ -1,10 +1,10 @@
 use alloc::string::String;
-use strata_world::World;
+use strata_world::{input, World};
 
 use crate::ValidatedDecision;
 
-pub const MIN_COMPACT_PAYLOAD_LEN: usize = 8;
-pub const MAX_COMPACT_PAYLOAD_LEN: usize = 16;
+pub const MIN_COMPACT_PAYLOAD_LEN: usize = input::MIN_COMPACT_PAYLOAD_LEN;
+pub const MAX_COMPACT_PAYLOAD_LEN: usize = input::MAX_COMPACT_PAYLOAD_LEN;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactCommandPayload {
@@ -51,6 +51,16 @@ impl LegalityReject {
             reason: reason.into(),
         }
     }
+}
+
+/// Deterministic audit entry recorded when a [`MindLegalityGate`] rejects a decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegalityRejectionRecord {
+    pub tick: u64,
+    pub agent_id: String,
+    pub action: String,
+    pub code: u16,
+    pub reason: String,
 }
 
 pub trait MindLegalityGate {
