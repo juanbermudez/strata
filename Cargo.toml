@@ -24,6 +24,8 @@ strata-anim = { path = "crates/strata-anim" }
 strata-guest = { path = "crates/strata-guest" }
 strata-mind = { path = "crates/strata-mind" }
 strata-ui = { path = "crates/strata-ui" }
+strata-edge-quic = { path = "crates/strata-edge-quic" }
+strata-server-shell = { path = "crates/strata-server-shell" }
 wgpu = "=24.0.5"
 winit = "=0.30.12"
 glam = "=0.30.9"

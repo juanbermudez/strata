@@ -20,6 +20,7 @@ pub mod op;
 pub mod signed;
 pub mod vm;
 pub mod wasm_decode;
+pub mod witness;
 
 pub use builder::{BlockType, Code, WasmBuilder};
 pub use error::{GuestError, GuestTrap};
@@ -28,6 +29,9 @@ pub use signed::{
 };
 pub use vm::{GuestInstance, GuestSnapshot, HostHandler, NoHost, Val};
 pub use wasm_decode::{FuncType, Module, ValType};
+pub use witness::{
+    MatchClaim, MatchWitnessRunner, WitnessError, WitnessReport, WitnessSimulator,
+};
 
 /// WebAssembly page size in bytes.
 pub const PAGE_SIZE: usize = 65_536;

@@ -5,5 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+std = []
+
 [dependencies]
 strata-core.workspace = true
