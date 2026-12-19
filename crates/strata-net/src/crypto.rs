@@ -1,3 +1,6 @@
+#[cfg(feature = "std")]
+use alloc::boxed::Box;
+
 pub const KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 12;
 pub const TAG_LEN: usize = 16;
@@ -32,12 +35,52 @@ const BLAKE2S_SIGMA: [[usize; 16]; 10] = [
 pub enum CryptoError {
     TagMismatch,
     BufferTooSmall,
+    CounterOverflow,
+}
+
+#[inline(never)]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            core::ptr::write_volatile(b, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+fn zeroize_u32s(buf: &mut [u32]) {
+    for w in buf.iter_mut() {
+        unsafe {
+            core::ptr::write_volatile(w, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+fn zeroize_u64s(buf: &mut [u64]) {
+    for w in buf.iter_mut() {
+        unsafe {
+            core::ptr::write_volatile(w, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 #[inline]
 pub fn ct_tag_eq(a: &[u8; 16], b: &[u8; 16]) -> bool {
     let mut diff = 0u8;
     for i in 0..16 {
+        diff |= a[i] ^ b[i];
+    }
+    core::hint::black_box(diff) == 0
+}
+
+#[inline]
+pub fn ct_tag_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
         diff |= a[i] ^ b[i];
     }
     core::hint::black_box(diff) == 0
@@ -73,7 +116,7 @@ fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) 
 }
 
 pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
-    let initial = [
+    let mut initial = [
         CHACHA_CONSTANTS[0],
         CHACHA_CONSTANTS[1],
         CHACHA_CONSTANTS[2],
@@ -110,18 +153,42 @@ pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64
         let base = i * 4;
         out[base..base + 4].copy_from_slice(&word);
     }
+    zeroize_u32s(&mut working);
+    zeroize_u32s(&mut initial);
     out
 }
 
-pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+pub fn chacha20_xor_checked(
+    key: &[u8; 32],
+    counter: u32,
+    nonce: &[u8; 12],
+    data: &mut [u8],
+) -> Result<(), CryptoError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let blocks = ((data.len() as u64) - 1) / 64 + 1;
+    let last_counter = u64::from(counter) + (blocks - 1);
+    if last_counter > u64::from(u32::MAX) {
+        return Err(CryptoError::CounterOverflow);
+    }
     let mut block_counter = counter;
     for chunk in data.chunks_mut(64) {
-        let keystream = chacha20_block(key, block_counter, nonce);
+        let mut keystream = chacha20_block(key, block_counter, nonce);
         for (byte, ks) in chunk.iter_mut().zip(keystream.iter()) {
             *byte ^= *ks;
         }
+        zeroize_bytes(&mut keystream);
         block_counter = block_counter.wrapping_add(1);
     }
+    Ok(())
+}
+
+pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+    assert!(
+        chacha20_xor_checked(key, counter, nonce, data).is_ok(),
+        "chacha20 block counter overflow"
+    );
 }
 
 struct Poly1305 {
@@ -154,11 +221,15 @@ impl Poly1305 {
 
         let mut sb = [0u8; 16];
         sb.copy_from_slice(&one_time_key[16..32]);
+        let pad = u128::from_le_bytes(sb);
+
+        zeroize_bytes(&mut rb);
+        zeroize_bytes(&mut sb);
 
         Self {
             r: [r0, r1, r2, r3, r4],
             s5: [r1 * 5, r2 * 5, r3 * 5, r4 * 5],
-            pad: u128::from_le_bytes(sb),
+            pad,
             h: [0; 5],
             buf: [0; 16],
             buf_len: 0,
@@ -294,7 +365,7 @@ impl Poly1305 {
         g3 &= 0x03ff_ffff;
         let g4 = h4.wrapping_add(carry).wrapping_sub(1 << 26);
 
-        let use_g = (g4 >> 63).wrapping_sub(1);
+        let use_g = core::hint::black_box((g4 >> 63).wrapping_sub(1));
         let keep_h = !use_g;
 
         h0 = (h0 & keep_h) | (g0 & use_g);
@@ -309,7 +380,16 @@ impl Poly1305 {
             .wrapping_add((h3 as u128) << 78)
             .wrapping_add((h4 as u128) << 104);
 
-        acc.wrapping_add(self.pad).to_le_bytes()
+        let tag = acc.wrapping_add(self.pad).to_le_bytes();
+        zeroize_u64s(&mut self.r);
+        zeroize_u64s(&mut self.s5);
+        zeroize_u64s(&mut self.h);
+        zeroize_bytes(&mut self.buf);
+        unsafe {
+            core::ptr::write_volatile(&mut self.pad, 0);
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        tag
     }
 }
 
@@ -320,11 +400,13 @@ pub fn poly1305_mac(one_time_key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
 }
 
 fn poly1305_aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    let block0 = chacha20_block(key, 0, nonce);
+    let mut block0 = chacha20_block(key, 0, nonce);
     let mut otk = [0u8; 32];
     otk.copy_from_slice(&block0[0..32]);
+    zeroize_bytes(&mut block0);
 
     let mut mac = Poly1305::new(&otk);
+    zeroize_bytes(&mut otk);
     mac.update(aad);
     mac.update_pad16(aad.len());
     mac.update(ciphertext);
@@ -334,14 +416,23 @@ fn poly1305_aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &
     mac.finish()
 }
 
+pub fn aead_seal_in_place_checked(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    buffer: &mut [u8],
+) -> Result<[u8; 16], CryptoError> {
+    chacha20_xor_checked(key, 1, nonce, buffer)?;
+    Ok(poly1305_aead_tag(key, nonce, aad, buffer))
+}
+
 pub fn aead_seal_in_place(
     key: &[u8; 32],
     nonce: &[u8; 12],
     aad: &[u8],
     buffer: &mut [u8],
 ) -> [u8; 16] {
-    chacha20_xor(key, 1, nonce, buffer);
-    poly1305_aead_tag(key, nonce, aad, buffer)
+    aead_seal_in_place_checked(key, nonce, aad, buffer).expect("chacha20 block counter overflow")
 }
 
 pub fn aead_open_in_place(
@@ -351,12 +442,120 @@ pub fn aead_open_in_place(
     buffer: &mut [u8],
     tag: &[u8; 16],
 ) -> Result<(), CryptoError> {
+    if !buffer.is_empty() {
+        let blocks = ((buffer.len() as u64) - 1) / 64 + 1;
+        if 1u64 + (blocks - 1) > u64::from(u32::MAX) {
+            return Err(CryptoError::CounterOverflow);
+        }
+    }
     let expected = poly1305_aead_tag(key, nonce, aad, buffer);
     if !ct_tag_eq(&expected, tag) {
         return Err(CryptoError::TagMismatch);
     }
-    chacha20_xor(key, 1, nonce, buffer);
-    Ok(())
+    chacha20_xor_checked(key, 1, nonce, buffer)
+}
+
+pub trait AeadCipher {
+    fn seal_in_place(
+        &self,
+        key: &[u8; KEY_LEN],
+        nonce: &[u8; NONCE_LEN],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<[u8; TAG_LEN], CryptoError>;
+
+    fn open_in_place(
+        &self,
+        key: &[u8; KEY_LEN],
+        nonce: &[u8; NONCE_LEN],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; TAG_LEN],
+    ) -> Result<(), CryptoError>;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChaCha20Poly1305Cipher;
+
+impl AeadCipher for ChaCha20Poly1305Cipher {
+    fn seal_in_place(
+        &self,
+        key: &[u8; KEY_LEN],
+        nonce: &[u8; NONCE_LEN],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<[u8; TAG_LEN], CryptoError> {
+        aead_seal_in_place_checked(key, nonce, aad, buffer)
+    }
+
+    fn open_in_place(
+        &self,
+        key: &[u8; KEY_LEN],
+        nonce: &[u8; NONCE_LEN],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; TAG_LEN],
+    ) -> Result<(), CryptoError> {
+        aead_open_in_place(key, nonce, aad, buffer, tag)
+    }
+}
+
+#[cfg(feature = "std")]
+pub struct StdCheckedAead {
+    provider: Box<dyn AeadCipher + Send + Sync>,
+    provider_name: &'static str,
+}
+
+#[cfg(feature = "std")]
+impl StdCheckedAead {
+    pub fn new() -> Self {
+        Self::with_provider("strata-chacha20poly1305", ChaCha20Poly1305Cipher)
+    }
+
+    pub fn with_provider<P>(provider_name: &'static str, provider: P) -> Self
+    where
+        P: AeadCipher + Send + Sync + 'static,
+    {
+        Self {
+            provider: Box::new(provider),
+            provider_name,
+        }
+    }
+
+    pub fn provider_name(&self) -> &'static str {
+        self.provider_name
+    }
+}
+
+#[cfg(feature = "std")]
+impl Default for StdCheckedAead {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "std")]
+impl AeadCipher for StdCheckedAead {
+    fn seal_in_place(
+        &self,
+        key: &[u8; KEY_LEN],
+        nonce: &[u8; NONCE_LEN],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<[u8; TAG_LEN], CryptoError> {
+        self.provider.seal_in_place(key, nonce, aad, buffer)
+    }
+
+    fn open_in_place(
+        &self,
+        key: &[u8; KEY_LEN],
+        nonce: &[u8; NONCE_LEN],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; TAG_LEN],
+    ) -> Result<(), CryptoError> {
+        self.provider.open_in_place(key, nonce, aad, buffer, tag)
+    }
 }
 
 #[inline]
@@ -432,11 +631,13 @@ pub fn blake2s_256(key: &[u8], data: &[u8]) -> [u8; 32] {
 
     total_len += buf_len as u64;
     blake2s_compress(&mut h, &buf, total_len, true);
+    zeroize_bytes(&mut buf);
 
     let mut out = [0u8; 32];
     for (i, word) in h.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
     }
+    zeroize_u32s(&mut h);
     out
 }
 

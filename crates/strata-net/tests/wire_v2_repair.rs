@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, VecDeque};
 
+use strata_net::keys::MAX_SAFE_PN;
 use strata_net::wire_v2::{
-    open_v2_datagram, peek_v2_conn_id, seal_v2_datagram, DownlinkRepairHeader,
-    GilbertElliottChannel, NonceDirection, PacketNumberWindow, PublicationHistory128,
-    RepairDataPayload, RepairOutcome, RepairReqEntry, RepairReqPayload, SessionKeys, TapCounters32,
-    V2Header, V2PacketKind, WireV2Error, DOWNLINK_REPAIR_HEADER_LEN, MAX_HISTORY_TICKS,
-    MAX_REPAIR_REQ_ENTRIES, REPAIR_DATA_MAX_BODY_LEN, V2_ENVELOPE_OVERHEAD, V2_MAX_PLAINTEXT_LEN,
+    check_v2_pn, next_safe_pn, open_v2_datagram, peek_v2_conn_id, seal_v2_datagram,
+    DownlinkRepairHeader, GilbertElliottChannel, NonceDirection, PacketNumberWindow,
+    PublicationHistory128, RepairDataPayload, RepairOutcome, RepairReqEntry, RepairReqPayload,
+    SessionKeys, TapCounters32, V2Header, V2PacketKind, WireV2Error, DOWNLINK_REPAIR_HEADER_LEN,
+    MAX_HISTORY_TICKS, MAX_REPAIR_REQ_ENTRIES, REPAIR_DATA_MAX_BODY_LEN, V2_ENVELOPE_OVERHEAD,
+    V2_MAX_PLAINTEXT_LEN,
 };
 
 #[test]
@@ -881,4 +883,34 @@ fn ingest_repair_part(
     } else {
         false
     }
+}
+
+#[test]
+fn wire_v2_nonce_exhaustion_guard_rejects_past_max_safe_pn() {
+    let keys = SessionKeys::from_psk(&[0x55u8; 32], &[0x66u8; 16], 9);
+    let mut wire = Vec::new();
+    assert_eq!(check_v2_pn(0), Err(WireV2Error::NonceExhausted));
+    assert_eq!(check_v2_pn(1), Ok(()));
+    assert_eq!(check_v2_pn(MAX_SAFE_PN), Ok(()));
+    assert_eq!(
+        check_v2_pn(MAX_SAFE_PN + 1),
+        Err(WireV2Error::NonceExhausted)
+    );
+
+    let mut pn = MAX_SAFE_PN;
+    assert_eq!(next_safe_pn(&mut pn), Ok(MAX_SAFE_PN));
+    assert_eq!(next_safe_pn(&mut pn), Err(WireV2Error::NonceExhausted));
+
+    assert_eq!(
+        seal_v2_datagram(
+            V2PacketKind::Control,
+            9,
+            MAX_SAFE_PN + 1,
+            NonceDirection::ServerToClient,
+            &keys.s2c,
+            b"exhausted",
+            &mut wire,
+        ),
+        Err(WireV2Error::NonceExhausted)
+    );
 }
