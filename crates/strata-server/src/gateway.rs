@@ -139,6 +139,8 @@ pub fn compute_websocket_accept_key(sec_websocket_key: &str) -> String {
 
 /// Subprotocol advertised for wire v1 payloads.
 pub const WEBSOCKET_SUBPROTOCOL: &str = "strata.wire.v1";
+/// Subprotocol advertised for wire v2 payloads.
+pub const WEBSOCKET_SUBPROTOCOL_V2: &str = "strata.wire.v2";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HandshakeError {
@@ -183,8 +185,10 @@ pub struct UpgradeRequest {
     pub key: String,
     /// The ticket from the `ticket` query parameter.
     pub ticket: Option<String>,
-    /// The client offered [`WEBSOCKET_SUBPROTOCOL`].
+    /// The client offered a supported STRATA wire subprotocol (`v1` or `v2`).
     pub wants_subprotocol: bool,
+    /// Negotiated wire subprotocol (`strata.wire.v2` preferred over `strata.wire.v1`).
+    pub negotiated_subprotocol: Option<&'static str>,
 }
 
 fn header_end(buf: &[u8]) -> Option<usize> {
@@ -225,8 +229,8 @@ pub fn parse_upgrade_request(
     if method != "GET" {
         return Err(HandshakeError::Method);
     }
-    let (mut upgrade, mut connection, mut version, mut key, mut protocol) =
-        (false, false, None, None, false);
+    let (mut upgrade, mut connection, mut version, mut key, mut offers_v1, mut offers_v2) =
+        (false, false, None, None, false, false);
     for line in lines.filter(|l| !l.is_empty()) {
         let (name, value) = line.split_once(':').ok_or(HandshakeError::Malformed)?;
         let value = value.trim();
@@ -235,7 +239,10 @@ pub fn parse_upgrade_request(
             "connection" => connection = has_token(value, "upgrade"),
             "sec-websocket-version" => version = Some(value),
             "sec-websocket-key" => key = Some(value),
-            "sec-websocket-protocol" => protocol = has_token(value, WEBSOCKET_SUBPROTOCOL),
+            "sec-websocket-protocol" => {
+                offers_v1 |= has_token(value, WEBSOCKET_SUBPROTOCOL);
+                offers_v2 |= has_token(value, WEBSOCKET_SUBPROTOCOL_V2);
+            }
             _ => {}
         }
     }
@@ -255,12 +262,20 @@ pub fn parse_upgrade_request(
             .filter(|t| !t.is_empty())
             .map(str::to_owned)
     });
+    let negotiated_subprotocol = if offers_v2 {
+        Some(WEBSOCKET_SUBPROTOCOL_V2)
+    } else if offers_v1 {
+        Some(WEBSOCKET_SUBPROTOCOL)
+    } else {
+        None
+    };
     Ok(Some((
         UpgradeRequest {
             path: path.to_owned(),
             key: key.to_owned(),
             ticket,
-            wants_subprotocol: protocol,
+            wants_subprotocol: negotiated_subprotocol.is_some(),
+            negotiated_subprotocol,
         },
         end,
     )))
@@ -274,9 +289,12 @@ pub fn upgrade_response(request: &UpgradeRequest) -> String {
     out.push_str("Sec-WebSocket-Accept: ");
     out.push_str(&compute_websocket_accept_key(&request.key));
     out.push_str("\r\n");
-    if request.wants_subprotocol {
+    let subprotocol = request
+        .negotiated_subprotocol
+        .or_else(|| request.wants_subprotocol.then_some(WEBSOCKET_SUBPROTOCOL));
+    if let Some(proto) = subprotocol {
         out.push_str("Sec-WebSocket-Protocol: ");
-        out.push_str(WEBSOCKET_SUBPROTOCOL);
+        out.push_str(proto);
         out.push_str("\r\n");
     }
     out.push_str("\r\n");
@@ -835,6 +853,7 @@ pub struct FanoutStats {
 struct Conn {
     state: ConnState,
     framing: Framing,
+    negotiated_subprotocol: Option<&'static str>,
     session: Option<u32>,
     room: RoomId,
     seat: SeatId,
@@ -911,6 +930,11 @@ impl BrowserEdgeGateway {
         self.conn(conn).ok()?.session
     }
 
+    /// The negotiated WebSocket subprotocol of an open connection, if any.
+    pub fn conn_subprotocol(&self, conn: u32) -> Option<&'static str> {
+        self.conn(conn).ok()?.negotiated_subprotocol
+    }
+
     fn conn(&self, conn: u32) -> Result<&Conn, GatewayError> {
         self.conns
             .get(conn as usize)
@@ -930,6 +954,7 @@ impl BrowserEdgeGateway {
         self.conns[id as usize] = Some(Conn {
             state,
             framing,
+            negotiated_subprotocol: None,
             session: None,
             room: RoomId(0),
             seat: SeatId(0),
@@ -1180,6 +1205,9 @@ impl BrowserEdgeGateway {
     fn handshake(&mut self, id: u32, request: &UpgradeRequest) -> Result<(), GatewayError> {
         match self.authorize(id, request.ticket.as_deref()) {
             Ok(()) => {
+                if let Some(c) = self.conns[id as usize].as_mut() {
+                    c.negotiated_subprotocol = request.negotiated_subprotocol;
+                }
                 self.counters.handshakes += 1;
                 self.queue(id, &[upgrade_response(request).as_bytes()])
             }
