@@ -17,6 +17,7 @@ pub const CLOSE_TICKET_EXPIRED: u32 = 0x4002;
 pub const CLOSE_TICKET_BAD_VERSION: u32 = 0x4003;
 pub const CLOSE_TICKET_MALFORMED: u32 = 0x4004;
 pub const CLOSE_SETTINGS_MISSING: u32 = 0x4005;
+pub const CLOSE_ADMISSION_TIMEOUT: u32 = 0x4006;
 
 pub fn varint_len(value: u64) -> Result<usize, EdgeQuicError> {
     match value {
@@ -59,15 +60,16 @@ fn map_read_exact_err(err: quinn::ReadExactError) -> EdgeQuicError {
         quinn::ConnectionError::ApplicationClosed(close),
     )) = &err
     {
-        let code = close.error_code.into_inner() as u32;
-        if matches!(
-            code,
-            CLOSE_TICKET_REJECTED
-                | CLOSE_TICKET_EXPIRED
-                | CLOSE_TICKET_BAD_VERSION
-                | CLOSE_TICKET_MALFORMED
-        ) {
-            return EdgeQuicError::TicketRejected;
+        if let Ok(code) = u32::try_from(close.error_code.into_inner()) {
+            if matches!(
+                code,
+                CLOSE_TICKET_REJECTED
+                    | CLOSE_TICKET_EXPIRED
+                    | CLOSE_TICKET_BAD_VERSION
+                    | CLOSE_TICKET_MALFORMED
+            ) {
+                return EdgeQuicError::TicketRejected;
+            }
         }
     }
     EdgeQuicError::Io(err.to_string())

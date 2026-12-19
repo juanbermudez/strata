@@ -1,13 +1,15 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use quinn::{
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
-    ClientConfig, Connection, ConnectionError, Endpoint, RecvStream, SendDatagramError, SendStream,
-    ServerConfig, TransportConfig, VarInt,
+    ClientConfig, Connection, ConnectionError, Endpoint, Incoming, RecvStream, SendDatagramError,
+    SendStream, ServerConfig, TransportConfig, VarInt,
 };
 use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -15,13 +17,18 @@ use strata_net::{
     keys::{KeyScheduleError, SessionTicket, TICKET_WIRE_LEN},
     wire_v2::SessionKeys,
 };
+use tokio::{
+    sync::{mpsc, watch, Mutex as TokioMutex, Semaphore},
+    task::JoinHandle,
+    time::Instant,
+};
 
 use crate::{
     h3::{
         decode_h3_datagram, encode_h3_datagram, encode_session_frame, quarter_stream_id,
-        read_control_settings_async, read_session_frame_async, H3Settings, CLOSE_SETTINGS_MISSING,
-        CLOSE_TICKET_BAD_VERSION, CLOSE_TICKET_EXPIRED, CLOSE_TICKET_MALFORMED,
-        CLOSE_TICKET_REJECTED, H3_NO_ERROR,
+        read_control_settings_async, read_session_frame_async, H3Settings, CLOSE_ADMISSION_TIMEOUT,
+        CLOSE_SETTINGS_MISSING, CLOSE_TICKET_BAD_VERSION, CLOSE_TICKET_EXPIRED,
+        CLOSE_TICKET_MALFORMED, CLOSE_TICKET_REJECTED, H3_NO_ERROR,
     },
     DEFAULT_MAX_DATAGRAM_LEN, EdgeQuicError, H3_ALPN,
 };
@@ -30,6 +37,9 @@ const MAX_SESSION_OPEN_FRAME_LEN: usize = 512;
 const SESSION_ACK_PAYLOAD: &[u8] = &[0x00, 0xc8];
 const DEFAULT_DATAGRAM_BUF_BYTES: usize = 65_536;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_MAX_PENDING_ADMISSIONS: usize = 256;
+const DEFAULT_MAX_TRACKED_TICKETS: usize = 65_536;
 
 #[allow(deprecated)]
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -84,8 +94,11 @@ fn ticket_close_code(err: KeyScheduleError) -> (u32, &'static [u8]) {
 }
 
 fn is_ticket_rejection_code(code: u64) -> bool {
+    let Ok(code_u32) = u32::try_from(code) else {
+        return false;
+    };
     matches!(
-        code as u32,
+        code_u32,
         CLOSE_TICKET_REJECTED
             | CLOSE_TICKET_EXPIRED
             | CLOSE_TICKET_BAD_VERSION
@@ -147,7 +160,238 @@ async fn recv_and_validate_control_settings(
     Ok(ctrl_recv)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TicketReplayKey {
+    room_id: u64,
+    seat_id: u16,
+    conn_id: u32,
+    salt: [u8; 16],
+}
+
+impl TicketReplayKey {
+    fn from_ticket(ticket: &SessionTicket) -> Self {
+        Self {
+            room_id: ticket.room_id,
+            seat_id: ticket.seat_id,
+            conn_id: ticket.conn_id,
+            salt: ticket.salt,
+        }
+    }
+}
+
+struct TicketReplayGuard {
+    entries: BTreeMap<TicketReplayKey, u64>,
+    by_expiry: BTreeSet<(u64, TicketReplayKey)>,
+    max_entries: usize,
+}
+
+impl TicketReplayGuard {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            by_expiry: BTreeSet::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn prune(&mut self, now_s: u64) {
+        while let Some(&(expires_at_s, key)) = self.by_expiry.first() {
+            if expires_at_s > now_s {
+                break;
+            }
+            self.by_expiry.pop_first();
+            self.entries.remove(&key);
+        }
+    }
+
+    fn check_and_insert(&mut self, ticket: &SessionTicket, now_s: u64) -> bool {
+        self.prune(now_s);
+        let key = TicketReplayKey::from_ticket(ticket);
+        if self.entries.contains_key(&key) {
+            return false;
+        }
+        while self.entries.len() >= self.max_entries {
+            if let Some((_, oldest_key)) = self.by_expiry.pop_first() {
+                self.entries.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(key, ticket.expires_at_s);
+        self.by_expiry.insert((ticket.expires_at_s, key));
+        true
+    }
+}
+
+struct AdmissionContext {
+    config: EdgeQuicConfig,
+    replay_guard: StdMutex<TicketReplayGuard>,
+}
+
+async fn admit_connection_inner(
+    ctx: &AdmissionContext,
+    conn: Connection,
+    now_s: u64,
+) -> Result<EdgeQuicSession, EdgeQuicError> {
+    if conn.max_datagram_size().is_none() {
+        conn.close(VarInt::from_u32(CLOSE_SETTINGS_MISSING), b"datagrams disabled");
+        return Err(EdgeQuicError::InvalidFrame);
+    }
+
+    let ctrl_send = match send_control_settings(&conn).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            conn.close(
+                VarInt::from_u32(CLOSE_SETTINGS_MISSING),
+                b"control stream failed",
+            );
+            return Err(err);
+        }
+    };
+    let ctrl_recv = match recv_and_validate_control_settings(&conn).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            conn.close(
+                VarInt::from_u32(CLOSE_SETTINGS_MISSING),
+                b"missing webtransport settings",
+            );
+            return Err(err);
+        }
+    };
+
+    let (mut session_send, mut session_recv) = match conn.accept_bi().await {
+        Ok(streams) => streams,
+        Err(err) => {
+            conn.close(
+                VarInt::from_u32(CLOSE_TICKET_MALFORMED),
+                b"missing session stream",
+            );
+            return Err(map_connection_error(err));
+        }
+    };
+    let qsid = match quarter_stream_id(u64::from(session_send.id())) {
+        Ok(id) => id,
+        Err(err) => {
+            conn.close(
+                VarInt::from_u32(CLOSE_TICKET_MALFORMED),
+                b"invalid session stream id",
+            );
+            return Err(err);
+        }
+    };
+
+    let ticket_bytes =
+        match read_session_frame_async(&mut session_recv, MAX_SESSION_OPEN_FRAME_LEN).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                conn.close(
+                    VarInt::from_u32(CLOSE_TICKET_MALFORMED),
+                    b"invalid session open frame",
+                );
+                return Err(err);
+            }
+        };
+
+    let ticket = match decode_ticket_payload(&ticket_bytes) {
+        Ok(t) => t,
+        Err(err) => {
+            let (code, reason) = ticket_close_code(err);
+            conn.close(VarInt::from_u32(code), reason);
+            return Err(EdgeQuicError::TicketRejected);
+        }
+    };
+
+    if let Err(err) = ticket.verify(&ctx.config.issuer_secret, now_s) {
+        let (code, reason) = ticket_close_code(err);
+        conn.close(VarInt::from_u32(code), reason);
+        return Err(EdgeQuicError::TicketRejected);
+    }
+
+    let admitted = {
+        let mut guard = ctx
+            .replay_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.check_and_insert(&ticket, now_s)
+    };
+    if !admitted {
+        conn.close(VarInt::from_u32(CLOSE_TICKET_REJECTED), b"duplicate ticket");
+        return Err(EdgeQuicError::TicketRejected);
+    }
+
+    let keys = ticket.derive_session_keys(
+        &ctx.config.issuer_secret,
+        ctx.config.server_restart_epoch,
+    );
+
+    let mut ack = Vec::with_capacity(8);
+    encode_session_frame(SESSION_ACK_PAYLOAD, &mut ack)?;
+    if let Err(err) = session_send.write_all(&ack).await {
+        conn.close(VarInt::from_u32(H3_NO_ERROR), b"session ack failed");
+        return Err(EdgeQuicError::Io(err.to_string()));
+    }
+
+    Ok(EdgeQuicSession {
+        conn,
+        ticket,
+        keys,
+        qsid,
+        max_datagram_len: ctx.config.max_datagram_len,
+        _ctrl_send: ctrl_send,
+        _ctrl_recv: ctrl_recv,
+        _session_send: session_send,
+        _session_recv: session_recv,
+    })
+}
+
+async fn admit_connection_with_timeout(
+    ctx: &AdmissionContext,
+    conn: Connection,
+    now_s: u64,
+) -> Result<EdgeQuicSession, EdgeQuicError> {
+    let close_handle = conn.clone();
+    match tokio::time::timeout(
+        ctx.config.admission_timeout,
+        admit_connection_inner(ctx, conn, now_s),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            close_handle.close(
+                VarInt::from_u32(CLOSE_ADMISSION_TIMEOUT),
+                b"admission timeout",
+            );
+            Err(EdgeQuicError::Io(String::from("admission timeout")))
+        }
+    }
+}
+
+async fn admit_incoming_with_timeout(
+    ctx: &AdmissionContext,
+    incoming: Incoming,
+    now_s: u64,
+) -> Result<EdgeQuicSession, EdgeQuicError> {
+    let deadline = Instant::now() + ctx.config.admission_timeout;
+    let conn = match tokio::time::timeout_at(deadline, incoming).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(err)) => return Err(map_connection_error(err)),
+        Err(_) => return Err(EdgeQuicError::Io(String::from("admission timeout"))),
+    };
+    let close_handle = conn.clone();
+    match tokio::time::timeout_at(deadline, admit_connection_inner(ctx, conn, now_s)).await {
+        Ok(result) => result,
+        Err(_) => {
+            close_handle.close(
+                VarInt::from_u32(CLOSE_ADMISSION_TIMEOUT),
+                b"admission timeout",
+            );
+            Err(EdgeQuicError::Io(String::from("admission timeout")))
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct EdgeQuicConfig {
     pub bind_addr: SocketAddr,
     pub issuer_secret: [u8; 32],
@@ -155,8 +399,32 @@ pub struct EdgeQuicConfig {
     pub max_datagram_len: usize,
     pub datagram_receive_buffer_size: usize,
     pub datagram_send_buffer_size: usize,
+    pub admission_timeout: Duration,
+    pub max_pending_admissions: usize,
+    pub max_tracked_tickets: usize,
     pub tls_cert_der: Vec<u8>,
     pub tls_key_der: Vec<u8>,
+}
+
+impl fmt::Debug for EdgeQuicConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EdgeQuicConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("issuer_secret", &"<redacted>")
+            .field("server_restart_epoch", &self.server_restart_epoch)
+            .field("max_datagram_len", &self.max_datagram_len)
+            .field(
+                "datagram_receive_buffer_size",
+                &self.datagram_receive_buffer_size,
+            )
+            .field("datagram_send_buffer_size", &self.datagram_send_buffer_size)
+            .field("admission_timeout", &self.admission_timeout)
+            .field("max_pending_admissions", &self.max_pending_admissions)
+            .field("max_tracked_tickets", &self.max_tracked_tickets)
+            .field("tls_cert_der_len", &self.tls_cert_der.len())
+            .field("tls_key_der", &"<redacted>")
+            .finish()
+    }
 }
 
 impl EdgeQuicConfig {
@@ -173,6 +441,9 @@ impl EdgeQuicConfig {
             max_datagram_len: DEFAULT_MAX_DATAGRAM_LEN,
             datagram_receive_buffer_size: DEFAULT_DATAGRAM_BUF_BYTES,
             datagram_send_buffer_size: DEFAULT_DATAGRAM_BUF_BYTES,
+            admission_timeout: DEFAULT_ADMISSION_TIMEOUT,
+            max_pending_admissions: DEFAULT_MAX_PENDING_ADMISSIONS,
+            max_tracked_tickets: DEFAULT_MAX_TRACKED_TICKETS,
             tls_cert_der,
             tls_key_der,
         }
@@ -261,11 +532,22 @@ impl EdgeQuicSession {
 
 pub struct EdgeQuicServer {
     endpoint: Endpoint,
-    config: EdgeQuicConfig,
+    context: Arc<AdmissionContext>,
+    admission_tx: mpsc::Sender<Result<EdgeQuicSession, EdgeQuicError>>,
+    admission_rx: TokioMutex<mpsc::Receiver<Result<EdgeQuicSession, EdgeQuicError>>>,
+    admission_permits: Arc<Semaphore>,
+    shutdown_tx: watch::Sender<bool>,
+    pending_tasks: StdMutex<Vec<JoinHandle<()>>>,
 }
 
 impl EdgeQuicServer {
     pub fn bind(config: EdgeQuicConfig) -> Result<Self, EdgeQuicError> {
+        if config.admission_timeout.is_zero()
+            || config.max_pending_admissions == 0
+            || config.max_tracked_tickets == 0
+        {
+            return Err(EdgeQuicError::InvalidFrame);
+        }
         let provider = crypto_provider();
         let cert = CertificateDer::from(config.tls_cert_der.clone());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(config.tls_key_der.clone()));
@@ -289,7 +571,23 @@ impl EdgeQuicServer {
 
         let endpoint = Endpoint::server(server_config, config.bind_addr)
             .map_err(|e| EdgeQuicError::Io(e.to_string()))?;
-        Ok(Self { endpoint, config })
+        let max_pending = config.max_pending_admissions;
+        let max_tracked = config.max_tracked_tickets;
+        let (admission_tx, admission_rx) = mpsc::channel(max_pending.max(16));
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let context = Arc::new(AdmissionContext {
+            config,
+            replay_guard: StdMutex::new(TicketReplayGuard::new(max_tracked)),
+        });
+        Ok(Self {
+            endpoint,
+            context,
+            admission_tx,
+            admission_rx: TokioMutex::new(admission_rx),
+            admission_permits: Arc::new(Semaphore::new(max_pending)),
+            shutdown_tx,
+            pending_tasks: StdMutex::new(Vec::new()),
+        })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, EdgeQuicError> {
@@ -299,110 +597,198 @@ impl EdgeQuicServer {
     }
 
     pub fn config(&self) -> &EdgeQuicConfig {
-        &self.config
+        &self.context.config
+    }
+
+    pub async fn accept_incoming(&self) -> Result<Incoming, EdgeQuicError> {
+        self.endpoint
+            .accept()
+            .await
+            .ok_or_else(|| EdgeQuicError::Io(String::from("endpoint closed")))
+    }
+
+    pub async fn admit_connection(
+        &self,
+        conn: Connection,
+        now_s: u64,
+    ) -> Result<EdgeQuicSession, EdgeQuicError> {
+        admit_connection_with_timeout(&self.context, conn, now_s).await
+    }
+
+    pub async fn admit_incoming(
+        &self,
+        incoming: Incoming,
+        now_s: u64,
+    ) -> Result<EdgeQuicSession, EdgeQuicError> {
+        admit_incoming_with_timeout(&self.context, incoming, now_s).await
     }
 
     pub async fn accept_session(&self) -> Result<EdgeQuicSession, EdgeQuicError> {
-        self.accept_session_at(now_unix_s()).await
+        self.accept_session_with_clock(None).await
     }
 
     pub async fn accept_session_at(&self, now_s: u64) -> Result<EdgeQuicSession, EdgeQuicError> {
-        let incoming = self
-            .endpoint
-            .accept()
-            .await
-            .ok_or_else(|| EdgeQuicError::Io(String::from("endpoint closed")))?;
-        let conn = incoming
-            .await
-            .map_err(map_connection_error)?;
+        self.accept_session_with_clock(Some(now_s)).await
+    }
 
-        if conn.max_datagram_size().is_none() {
-            conn.close(VarInt::from_u32(CLOSE_SETTINGS_MISSING), b"datagrams disabled");
-            return Err(EdgeQuicError::InvalidFrame);
+    async fn accept_session_with_clock(
+        &self,
+        fixed_now_s: Option<u64>,
+    ) -> Result<EdgeQuicSession, EdgeQuicError> {
+        let mut rx = self.admission_rx.lock().await;
+        loop {
+            if let Ok(result) = rx.try_recv() {
+                return result;
+            }
+            tokio::select! {
+                biased;
+                maybe_res = rx.recv() => {
+                    return match maybe_res {
+                        Some(res) => res,
+                        None => Err(EdgeQuicError::Io(String::from("endpoint closed"))),
+                    };
+                }
+                maybe_incoming = self.endpoint.accept() => {
+                    match maybe_incoming {
+                        Some(incoming) => {
+                            self.spawn_admission(incoming, fixed_now_s);
+                        }
+                        None => {
+                            return Err(EdgeQuicError::Io(String::from("endpoint closed")));
+                        }
+                    }
+                }
+            }
         }
+    }
 
-        let ctrl_send = send_control_settings(&conn).await?;
-        let ctrl_recv = match recv_and_validate_control_settings(&conn).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                conn.close(
-                    VarInt::from_u32(CLOSE_SETTINGS_MISSING),
-                    b"missing webtransport settings",
-                );
-                return Err(err);
-            }
+    fn spawn_admission(&self, incoming: Incoming, fixed_now_s: Option<u64>) {
+        let Ok(permit) = self.admission_permits.clone().try_acquire_owned() else {
+            incoming.refuse();
+            return;
         };
+        let ctx = Arc::clone(&self.context);
+        let tx = self.admission_tx.clone();
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
 
-        let (mut session_send, mut session_recv) = conn
-            .accept_bi()
-            .await
-            .map_err(map_connection_error)?;
-        let qsid = match quarter_stream_id(u64::from(session_send.id())) {
-            Ok(id) => id,
-            Err(err) => {
-                conn.close(
-                    VarInt::from_u32(CLOSE_TICKET_MALFORMED),
-                    b"invalid session stream id",
-                );
-                return Err(err);
+        let handle = tokio::spawn(async move {
+            let _permit = permit;
+            if *shutdown_rx.borrow() {
+                incoming.refuse();
+                return;
             }
-        };
+            let now_s = fixed_now_s.unwrap_or_else(now_unix_s);
+            let deadline = Instant::now() + ctx.config.admission_timeout;
 
-        let ticket_bytes = match read_session_frame_async(&mut session_recv, MAX_SESSION_OPEN_FRAME_LEN).await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                conn.close(
-                    VarInt::from_u32(CLOSE_TICKET_MALFORMED),
-                    b"invalid session open frame",
-                );
-                return Err(err);
+            let conn = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    return;
+                }
+                res = tokio::time::timeout_at(deadline, incoming) => {
+                    match res {
+                        Ok(Ok(conn)) => conn,
+                        Ok(Err(_)) | Err(_) => return,
+                    }
+                }
+            };
+
+            let close_handle = conn.clone();
+            let result = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    close_handle.close(VarInt::from_u32(H3_NO_ERROR), b"shutdown");
+                    return;
+                }
+                res = tokio::time::timeout_at(deadline, admit_connection_inner(&ctx, conn, now_s)) => {
+                    match res {
+                        Ok(inner_res) => inner_res,
+                        Err(_) => {
+                            close_handle.close(
+                                VarInt::from_u32(CLOSE_ADMISSION_TIMEOUT),
+                                b"admission timeout",
+                            );
+                            return;
+                        }
+                    }
+                }
+            };
+
+            match result {
+                Ok(session) => {
+                    let session_conn = session.conn.clone();
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => {
+                            session_conn.close(VarInt::from_u32(H3_NO_ERROR), b"shutdown");
+                        }
+                        send_res = tx.send(Ok(session)) => {
+                            if let Err(mpsc::error::SendError(Ok(unsent))) = send_res {
+                                unsent.close(H3_NO_ERROR, b"shutdown");
+                            }
+                        }
+                    }
+                }
+                Err(EdgeQuicError::TicketRejected) => {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => {}
+                        _ = tx.send(Err(EdgeQuicError::TicketRejected)) => {}
+                    }
+                }
+                Err(_) => {}
             }
-        };
+        });
 
-        let ticket = match decode_ticket_payload(&ticket_bytes) {
-            Ok(t) => t,
-            Err(err) => {
-                let (code, reason) = ticket_close_code(err);
-                conn.close(VarInt::from_u32(code), reason);
-                return Err(EdgeQuicError::TicketRejected);
-            }
-        };
-
-        if let Err(err) = ticket.verify(&self.config.issuer_secret, now_s) {
-            let (code, reason) = ticket_close_code(err);
-            conn.close(VarInt::from_u32(code), reason);
-            return Err(EdgeQuicError::TicketRejected);
-        }
-
-        let keys = ticket.derive_session_keys(
-            &self.config.issuer_secret,
-            self.config.server_restart_epoch,
-        );
-
-        let mut ack = Vec::with_capacity(8);
-        encode_session_frame(SESSION_ACK_PAYLOAD, &mut ack)?;
-        session_send
-            .write_all(&ack)
-            .await
-            .map_err(|e| EdgeQuicError::Io(e.to_string()))?;
-
-        Ok(EdgeQuicSession {
-            conn,
-            ticket,
-            keys,
-            qsid,
-            max_datagram_len: self.config.max_datagram_len,
-            _ctrl_send: ctrl_send,
-            _ctrl_recv: ctrl_recv,
-            _session_send: session_send,
-            _session_recv: session_recv,
-        })
+        let mut tasks = self
+            .pending_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.retain(|h| !h.is_finished());
+        tasks.push(handle);
     }
 
     pub async fn close(self) {
+        let _ = self.shutdown_tx.send(true);
         self.endpoint
             .close(VarInt::from_u32(H3_NO_ERROR), b"shutdown");
+        let tasks = {
+            let mut guard = self
+                .pending_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in tasks {
+            let _ = handle.await;
+        }
+        {
+            let mut rx = self.admission_rx.lock().await;
+            while let Ok(item) = rx.try_recv() {
+                if let Ok(session) = item {
+                    session.close(H3_NO_ERROR, b"shutdown");
+                }
+            }
+        }
         self.endpoint.wait_idle().await;
+    }
+}
+
+impl Drop for EdgeQuicServer {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        let tasks = {
+            let mut guard = self
+                .pending_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in tasks {
+            handle.abort();
+        }
+        self.endpoint
+            .close(VarInt::from_u32(H3_NO_ERROR), b"shutdown");
     }
 }
 

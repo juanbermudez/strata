@@ -2,15 +2,23 @@ mod common;
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
+use quinn::{
+    crypto::rustls::QuicClientConfig, ClientConfig, Connection, ConnectionError, Endpoint,
+    TransportConfig, VarInt,
+};
+use rustls::RootCertStore;
+use rustls_pki_types::CertificateDer;
 use strata_edge_quic::{
     capsule_to_h3_datagram, decode_h3_datagram, decode_varint, encode_h3_datagram, encode_varint,
-    h3::{H3Settings, H3_FRAME_SETTINGS, MAX_VARINT},
+    h3::{H3Settings, CLOSE_ADMISSION_TIMEOUT, H3_FRAME_SETTINGS, H3_NO_ERROR, MAX_VARINT},
     h3_datagram_to_capsule, quarter_stream_id, unwrap_datagram_capsule, varint_len,
     wrap_datagram_capsule, EdgeQuicClient, EdgeQuicClientConfig, EdgeQuicConfig, EdgeQuicError,
-    EdgeQuicServer, DEFAULT_MAX_DATAGRAM_LEN, SETTINGS_ENABLE_WEBTRANSPORT, SETTINGS_H3_DATAGRAM,
+    EdgeQuicServer, DEFAULT_MAX_DATAGRAM_LEN, H3_ALPN, SETTINGS_ENABLE_WEBTRANSPORT,
+    SETTINGS_H3_DATAGRAM,
 };
 use strata_net::{
     keys::{hmac_sha256, KeyScheduleError, SessionTicket, TICKET_BODY_LEN},
@@ -569,4 +577,346 @@ async fn clean_shutdown_with_no_hanging_tasks() {
     tokio::time::timeout(Duration::from_secs(3), idle_server.close())
         .await
         .unwrap();
+}
+
+#[allow(deprecated)]
+async fn connect_raw_stalled_quic(server_addr: SocketAddr) -> (Endpoint, Connection) {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(TEST_CERT_DER.to_vec()))
+        .unwrap();
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![H3_ALPN.to_vec()];
+    let quic_tls = QuicClientConfig::try_from(tls).unwrap();
+
+    let mut transport = TransportConfig::default();
+    transport.datagram_receive_buffer_size(Some(65_536));
+    transport.keep_alive_interval(Some(Duration::from_millis(100)));
+
+    let mut client_cfg = ClientConfig::new(Arc::new(quic_tls));
+    client_cfg.transport_config(Arc::new(transport));
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let mut endpoint = Endpoint::client(bind_addr).unwrap();
+    endpoint.set_default_client_config(client_cfg);
+    let conn = endpoint
+        .connect(server_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    (endpoint, conn)
+}
+
+#[tokio::test]
+async fn stalled_peer_does_not_block_valid_client_and_times_out() {
+    let mut cfg = test_server_config();
+    cfg.admission_timeout = Duration::from_millis(600);
+    let server = EdgeQuicServer::bind(cfg).unwrap();
+    let addr = server.local_addr().unwrap();
+    let ticket = valid_ticket(501);
+    let client_keys = ticket.derive_session_keys(&ISSUER_SECRET, SERVER_EPOCH);
+
+    let server_task = tokio::spawn(async move {
+        let session = server.accept_session_at(NOW_S).await.unwrap();
+        assert_eq!(session.ticket(), &ticket);
+
+        let mut rx_window = PacketNumberWindow::new();
+        let mut plaintext = Vec::new();
+        let raw_c2s = session.recv_datagram().await.unwrap();
+        let hdr = open_v2_datagram(
+            &raw_c2s,
+            NonceDirection::ClientToServer,
+            &session.session_keys().c2s,
+            &mut rx_window,
+            &mut plaintext,
+        )
+        .unwrap();
+        assert_eq!(hdr.kind, V2PacketKind::Input);
+        assert_eq!(hdr.conn_id, 501);
+        assert_eq!(plaintext, b"valid-past-stalled");
+
+        let mut reply = Vec::new();
+        seal_v2_datagram(
+            V2PacketKind::Bundle,
+            501,
+            1,
+            NonceDirection::ServerToClient,
+            &session.session_keys().s2c,
+            b"server-admitted-ok",
+            &mut reply,
+        )
+        .unwrap();
+        session.send_datagram(&reply).unwrap();
+
+        let _ = session.recv_datagram().await;
+        server
+    });
+
+    let (stalled_ep, stalled_conn) = tokio::time::timeout(
+        Duration::from_secs(3),
+        connect_raw_stalled_quic(addr),
+    )
+    .await
+    .unwrap();
+
+    let client = tokio::time::timeout(
+        Duration::from_secs(3),
+        EdgeQuicClient::connect(addr, test_client_config(), &ticket),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert!(stalled_conn.close_reason().is_none());
+
+    let mut c2s = Vec::new();
+    seal_v2_datagram(
+        V2PacketKind::Input,
+        501,
+        1,
+        NonceDirection::ClientToServer,
+        &client_keys.c2s,
+        b"valid-past-stalled",
+        &mut c2s,
+    )
+    .unwrap();
+    client.send_datagram(&c2s).unwrap();
+
+    let raw_s2c = tokio::time::timeout(Duration::from_secs(3), client.recv_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut s2c_window = PacketNumberWindow::new();
+    let mut s2c_plain = Vec::new();
+    let hdr = open_v2_datagram(
+        &raw_s2c,
+        NonceDirection::ServerToClient,
+        &client_keys.s2c,
+        &mut s2c_window,
+        &mut s2c_plain,
+    )
+    .unwrap();
+    assert_eq!(hdr.kind, V2PacketKind::Bundle);
+    assert_eq!(hdr.conn_id, 501);
+    assert_eq!(s2c_plain, b"server-admitted-ok");
+
+    let closed_err = tokio::time::timeout(Duration::from_secs(3), stalled_conn.closed())
+        .await
+        .unwrap();
+    match closed_err {
+        ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(
+                close.error_code.into_inner(),
+                u64::from(CLOSE_ADMISSION_TIMEOUT)
+            );
+        }
+        other => panic!("expected application close with timeout code, got {other:?}"),
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        client.close().await;
+        let server = server_task.await.unwrap();
+        stalled_ep.close(VarInt::from_u32(H3_NO_ERROR), b"test done");
+        stalled_ep.wait_idle().await;
+        server.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_session_ticket_rejected_on_second_connection() {
+    let server = EdgeQuicServer::bind(test_server_config()).unwrap();
+    let addr = server.local_addr().unwrap();
+    let ticket = valid_ticket(502);
+    let fresh_ticket = valid_ticket(503);
+
+    let server_task = tokio::spawn(async move {
+        let session1 = server.accept_session_at(NOW_S).await.unwrap();
+        assert_eq!(session1.ticket(), &ticket);
+
+        let dup_live = server.accept_session_at(NOW_S).await;
+        assert!(matches!(dup_live, Err(EdgeQuicError::TicketRejected)));
+
+        let msg = session1.recv_datagram().await.unwrap();
+        assert_eq!(msg, b"primary-still-alive");
+        session1.send_datagram(b"primary-ack").unwrap();
+        let _ = session1.recv_datagram().await;
+
+        let dup_after_close = server.accept_session_at(NOW_S).await;
+        assert!(matches!(dup_after_close, Err(EdgeQuicError::TicketRejected)));
+
+        let session2 = server.accept_session_at(NOW_S).await.unwrap();
+        assert_eq!(session2.ticket(), &fresh_ticket);
+        let msg2 = session2.recv_datagram().await.unwrap();
+        assert_eq!(msg2, b"fresh-ok");
+        session2.send_datagram(b"fresh-ack").unwrap();
+        let _ = session2.recv_datagram().await;
+
+        server.close().await;
+    });
+
+    let client1 = EdgeQuicClient::connect(addr, test_client_config(), &ticket)
+        .await
+        .unwrap();
+
+    let dup_res = tokio::time::timeout(
+        Duration::from_secs(3),
+        EdgeQuicClient::connect(addr, test_client_config(), &ticket),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(dup_res, Err(EdgeQuicError::TicketRejected)));
+
+    client1.send_datagram(b"primary-still-alive").unwrap();
+    let ack1 = tokio::time::timeout(Duration::from_secs(3), client1.recv_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ack1, b"primary-ack");
+    client1.close().await;
+
+    let dup_res2 = tokio::time::timeout(
+        Duration::from_secs(3),
+        EdgeQuicClient::connect(addr, test_client_config(), &ticket),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(dup_res2, Err(EdgeQuicError::TicketRejected)));
+
+    let client2 = EdgeQuicClient::connect(addr, test_client_config(), &fresh_ticket)
+        .await
+        .unwrap();
+    client2.send_datagram(b"fresh-ok").unwrap();
+    let ack2 = tokio::time::timeout(Duration::from_secs(3), client2.recv_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ack2, b"fresh-ack");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        client2.close().await;
+        server_task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn split_accept_incoming_and_admit_connection_times_out_stalled_peer() {
+    let mut cfg = test_server_config();
+    cfg.admission_timeout = Duration::from_millis(250);
+    let server = Arc::new(EdgeQuicServer::bind(cfg).unwrap());
+    let addr = server.local_addr().unwrap();
+    let ticket = valid_ticket(504);
+
+    let srv_stalled = Arc::clone(&server);
+    let stalled_admit = tokio::spawn(async move {
+        let incoming = srv_stalled.accept_incoming().await.unwrap();
+        let conn = incoming.await.unwrap();
+        srv_stalled.admit_connection(conn, NOW_S).await
+    });
+
+    let (stalled_ep, stalled_conn) = tokio::time::timeout(
+        Duration::from_secs(3),
+        connect_raw_stalled_quic(addr),
+    )
+    .await
+    .unwrap();
+
+    let stalled_res = tokio::time::timeout(Duration::from_secs(3), stalled_admit)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(stalled_res, Err(EdgeQuicError::Io(_))));
+
+    let closed_err = tokio::time::timeout(Duration::from_secs(3), stalled_conn.closed())
+        .await
+        .unwrap();
+    match closed_err {
+        ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(
+                close.error_code.into_inner(),
+                u64::from(CLOSE_ADMISSION_TIMEOUT)
+            );
+        }
+        other => panic!("expected timeout application close, got {other:?}"),
+    }
+
+    let srv_valid = Arc::clone(&server);
+    let valid_admit = tokio::spawn(async move {
+        let incoming = srv_valid.accept_incoming().await.unwrap();
+        let conn = incoming.await.unwrap();
+        let session = srv_valid.admit_connection(conn, NOW_S).await.unwrap();
+        let msg = session.recv_datagram().await.unwrap();
+        assert_eq!(msg, b"split-ok");
+        session.send_datagram(b"split-ack").unwrap();
+        let _ = session.recv_datagram().await;
+    });
+
+    let client = EdgeQuicClient::connect(addr, test_client_config(), &ticket)
+        .await
+        .unwrap();
+    client.send_datagram(b"split-ok").unwrap();
+    let ack = tokio::time::timeout(Duration::from_secs(3), client.recv_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ack, b"split-ack");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        client.close().await;
+        valid_admit.await.unwrap();
+        stalled_ep.close(VarInt::from_u32(H3_NO_ERROR), b"test done");
+        stalled_ep.wait_idle().await;
+        let server = Arc::try_unwrap(server).ok().unwrap();
+        server.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_cancels_pending_stalled_admission_without_hanging() {
+    let mut cfg = test_server_config();
+    cfg.admission_timeout = Duration::from_secs(30);
+    let server = EdgeQuicServer::bind(cfg).unwrap();
+    let addr = server.local_addr().unwrap();
+    let ticket = valid_ticket(505);
+
+    let server_task = tokio::spawn(async move {
+        let session = server.accept_session_at(NOW_S).await.unwrap();
+        let _ = session.recv_datagram().await;
+        server.close().await;
+    });
+
+    let (stalled_ep, stalled_conn) = tokio::time::timeout(
+        Duration::from_secs(3),
+        connect_raw_stalled_quic(addr),
+    )
+    .await
+    .unwrap();
+
+    let client = tokio::time::timeout(
+        Duration::from_secs(3),
+        EdgeQuicClient::connect(addr, test_client_config(), &ticket),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        client.close().await;
+        server_task.await.unwrap();
+        let _ = stalled_conn.closed().await;
+        stalled_ep.close(VarInt::from_u32(H3_NO_ERROR), b"test done");
+        stalled_ep.wait_idle().await;
+    })
+    .await
+    .unwrap();
 }

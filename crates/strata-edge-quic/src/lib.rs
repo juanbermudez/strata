@@ -31,7 +31,10 @@ impl fmt::Display for EdgeQuicError {
 
 impl std::error::Error for EdgeQuicError {}
 
-pub use endpoint::{EdgeQuicClient, EdgeQuicClientConfig, EdgeQuicConfig, EdgeQuicServer, EdgeQuicSession};
+pub use endpoint::{
+    EdgeQuicClient, EdgeQuicClientConfig, EdgeQuicConfig, EdgeQuicServer, EdgeQuicSession,
+    DEFAULT_ADMISSION_TIMEOUT,
+};
 pub use h3::{
     H3Settings, capsule_to_h3_datagram, decode_h3_datagram, decode_varint, encode_h3_datagram,
     encode_varint, h3_datagram_to_capsule, quarter_stream_id, unwrap_datagram_capsule, varint_len,
