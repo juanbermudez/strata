@@ -2,6 +2,11 @@ mod dsp;
 mod output;
 pub mod priority;
 
+pub use priority::{
+    AudioAdmissionStats, AudioPriorityCandidate, AudioPriorityCuller, AudioVoiceClass,
+    REMOTE_VOICE_BUDGET,
+};
+
 use rodio::{
     buffer::SamplesBuffer,
     dynamic_mixer::{self, DynamicMixer, DynamicMixerController},
@@ -171,6 +176,7 @@ impl Clip {
 enum Command {
     Load(u16, Arc<Clip>),
     Configure(u16, CueSettings),
+    ConfigureVoiceClass(u16, AudioVoiceClass),
     Play(AudioCueEvent, Option<Arc<Clip>>),
     Stop(u32),
     Listener(AudioListener),
@@ -274,6 +280,17 @@ impl SpatialAudioEngine {
             }
         }
         self.send(Command::Configure(cue, settings))
+    }
+
+    pub fn set_cue_voice_class(&self, cue: u16, class: AudioVoiceClass) -> Result<(), String> {
+        self.send(Command::ConfigureVoiceClass(cue, class))
+    }
+
+    pub fn active_voice_counts(&self) -> Option<(usize, usize)> {
+        match &self.backend {
+            Backend::Offline { mixer, .. } => Some(mixer.active_counts()),
+            Backend::Playing(_) => None,
+        }
     }
 
     pub fn play_cue(&self, event: AudioCueEvent) -> Result<(), String> {
@@ -519,5 +536,95 @@ mod tests {
             tail_peak < 0.015,
             "smoothed music gain should settle near 0 after 500 ms (peak={tail_peak})"
         );
+    }
+
+    #[test]
+    fn engine_enforces_remote_budget_and_preserves_exempt_voice_classes() {
+        let mut engine = SpatialAudioEngine::default();
+        let clip = sine_pcm(440.0, 4_800);
+        for cue in [10u16, 20, 21, 22] {
+            engine
+                .preload_pcm(cue, 1, MIX_SAMPLE_RATE, clip.clone())
+                .unwrap();
+        }
+        engine
+            .set_cue_voice_class(10, AudioVoiceClass::Remote)
+            .unwrap();
+        engine
+            .set_cue_voice_class(20, AudioVoiceClass::LocalAlarm)
+            .unwrap();
+        engine
+            .set_cue_voice_class(21, AudioVoiceClass::CockpitCue)
+            .unwrap();
+        engine
+            .configure_cue(
+                22,
+                CueSettings {
+                    music: true,
+                    loop_clip: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        for i in 0..40u32 {
+            engine
+                .play_cue(AudioCueEvent {
+                    cue: 10,
+                    emitter: i,
+                    position: Some(Vec3::new((i + 1) as f32 * 2.0, 0.0, 0.0)),
+                    gain: 0.6,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        engine.render_offline_stereo_block(64);
+        assert_eq!(engine.active_voice_counts(), Some((REMOTE_VOICE_BUDGET, 0)));
+
+        for i in 0..4u32 {
+            engine
+                .play_cue(AudioCueEvent {
+                    cue: 20,
+                    emitter: 100 + i,
+                    gain: 0.5,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        for i in 0..3u32 {
+            engine
+                .play_cue(AudioCueEvent {
+                    cue: 21,
+                    emitter: 200 + i,
+                    gain: 0.5,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        engine
+            .play_cue(AudioCueEvent {
+                cue: 22,
+                emitter: 300,
+                gain: 0.3,
+                ..Default::default()
+            })
+            .unwrap();
+        engine.render_offline_stereo_block(64);
+        assert_eq!(engine.active_voice_counts(), Some((REMOTE_VOICE_BUDGET, 8)));
+
+        for i in 0..16u32 {
+            engine
+                .play_cue(AudioCueEvent {
+                    cue: 10,
+                    emitter: 500 + i,
+                    position: Some(Vec3::new(0.25, 0.0, 0.0)),
+                    gain: 2.0,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let samples = engine.render_offline_stereo_block(64);
+        assert!(samples.iter().all(|s| s.is_finite()));
+        assert_eq!(engine.active_voice_counts(), Some((REMOTE_VOICE_BUDGET, 8)));
     }
 }
