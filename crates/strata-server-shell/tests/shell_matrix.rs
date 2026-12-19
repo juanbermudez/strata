@@ -4,15 +4,25 @@ use std::time::Duration;
 
 use strata_guest::op::*;
 use strata_guest::{BlockType, Code, ModuleDigest, SignedModuleAllowList, ValType, WasmBuilder};
+use strata_net::keys::{KeyScheduleError, SessionTicket};
 use strata_net::wire::MAX_DATAGRAM_LEN;
 use strata_net::wire_v2::{open_v2_datagram, NonceDirection, PacketNumberWindow, SessionKeys};
 use strata_net::CompactInput8B;
 use strata_server::edge::SealedInputBatch;
-use strata_server_shell::ticket::{encode_hex, encode_ticket, encode_ticket_hex, issue_ticket};
 use strata_server_shell::{
     deterministic_tick_inputs, run_self_test_matrix, AuthorityMode, DefaultWorldAdapter,
     MatchAdapter, MutatorError, ServerShell, ShellConfig, TransportMode, MAX_FAILOVER_TAIL_TICKS,
 };
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0f)] as char);
+    }
+    out
+}
 
 fn add_const_wasm(k: i32) -> Vec<u8> {
     let mut b = WasmBuilder::new();
@@ -277,13 +287,66 @@ fn fuel_metered_guest_mutator_runs_and_traps_cleanly() {
 }
 
 #[test]
+fn session_ticket_direct_round_trip_and_shell_admission() {
+    let secret = [0x4Au8; 32];
+    let salt = [0x1Bu8; 16];
+    let ticket = SessionTicket::issue(&secret, 42, 7, 9001, 1_000, 1_300, 3, salt, 0x05);
+
+    let wire = ticket.encode();
+    let decoded = SessionTicket::decode(&wire).expect("decode raw ticket");
+    assert_eq!(decoded, ticket);
+
+    let hex = ticket.encode_hex();
+    let decoded_hex = SessionTicket::decode_hex(&hex).expect("decode hex ticket");
+    assert_eq!(decoded_hex, ticket);
+    assert_eq!(decoded_hex.verify(&secret, 1_150), Ok(()));
+    assert_eq!(
+        decoded_hex.verify(&secret, 1_300),
+        Err(KeyScheduleError::Expired)
+    );
+
+    let keys = decoded_hex.derive_session_keys(&secret, 3);
+    assert_ne!(keys.c2s, [0u8; 32]);
+    assert_ne!(keys.c2s, keys.s2c);
+
+    let mut shell = ServerShell::new(
+        ShellConfig {
+            issuer_secret: secret,
+            ..ShellConfig::default()
+        },
+        DefaultWorldAdapter::default(),
+    );
+    let (admitted, admitted_keys) = shell
+        .admit_seat_ticket(&hex, 1_150, None, [0.0, 1.0, 0.0], 1, None)
+        .expect("admit valid ticket");
+    assert_eq!(admitted, ticket);
+    assert_eq!(admitted_keys, keys);
+
+    let mut tampered = wire;
+    tampered[10] ^= 0x01;
+    let tampered_hex = bytes_to_hex(&tampered);
+    assert_eq!(
+        shell.admit_seat_ticket(&tampered_hex, 1_150, None, [0.0, 1.0, 0.0], 1, None),
+        Err(KeyScheduleError::BadMac)
+    );
+    assert_eq!(
+        shell.admit_seat_ticket(&hex, 1_300, None, [0.0, 1.0, 0.0], 1, None),
+        Err(KeyScheduleError::Expired)
+    );
+    assert_eq!(
+        shell.admit_seat_ticket("not-hex", 1_150, None, [0.0, 1.0, 0.0], 1, None),
+        Err(KeyScheduleError::Truncated)
+    );
+}
+
+#[test]
 fn cli_verify_ticket_and_self_test_matrix() {
     let bin = env!("CARGO_BIN_EXE_strata-server-shell");
     let secret = [0xABu8; 32];
-    let secret_hex = encode_hex(&secret);
+    let secret_hex = bytes_to_hex(&secret);
     let salt = [0xCDu8; 16];
-    let ticket = issue_ticket(&secret, 777, 12, 8888, 1_000, 1_600, 4, salt, 0x01);
-    let ticket_hex = encode_ticket_hex(&ticket);
+    let ticket = SessionTicket::issue(&secret, 777, 12, 8888, 1_000, 1_600, 4, salt, 0x01);
+    let ticket_hex = ticket.encode_hex();
 
     let ok_out = Command::new(bin)
         .args([
@@ -309,9 +372,9 @@ fn cli_verify_ticket_and_self_test_matrix() {
         "stdout: {ok_stdout}"
     );
 
-    let mut tampered = encode_ticket(&ticket);
+    let mut tampered = ticket.encode();
     tampered[20] ^= 0x80;
-    let tampered_hex = encode_hex(&tampered);
+    let tampered_hex = bytes_to_hex(&tampered);
     let bad_out = Command::new(bin)
         .args([
             "--verify-ticket",
@@ -326,6 +389,7 @@ fn cli_verify_ticket_and_self_test_matrix() {
     assert!(!bad_out.status.success(), "tampered ticket must exit 1");
     let bad_stdout = String::from_utf8_lossy(&bad_out.stdout);
     assert!(bad_stdout.contains("\"valid\":false"), "stdout: {bad_stdout}");
+    assert!(bad_stdout.contains("BadMac"), "stdout: {bad_stdout}");
 
     let exp_out = Command::new(bin)
         .args([
@@ -342,6 +406,28 @@ fn cli_verify_ticket_and_self_test_matrix() {
     let exp_stdout = String::from_utf8_lossy(&exp_out.stdout);
     assert!(exp_stdout.contains("\"valid\":false"), "stdout: {exp_stdout}");
     assert!(exp_stdout.contains("Expired"), "stdout: {exp_stdout}");
+
+    let bad_hex_out = Command::new(bin)
+        .args([
+            "--verify-ticket",
+            "zzzz-not-valid-hex",
+            "--secret-hex",
+            &secret_hex,
+            "--now-s",
+            "1200",
+        ])
+        .output()
+        .expect("run verify-ticket bad hex");
+    assert!(!bad_hex_out.status.success(), "bad hex must exit 1");
+    let bad_hex_stdout = String::from_utf8_lossy(&bad_hex_out.stdout);
+    assert!(
+        bad_hex_stdout.contains("\"valid\":false"),
+        "stdout: {bad_hex_stdout}"
+    );
+    assert!(
+        bad_hex_stdout.contains("Truncated"),
+        "stdout: {bad_hex_stdout}"
+    );
 
     let matrix_out = Command::new(bin)
         .args(["--self-test-matrix", "--ticks", "60"])

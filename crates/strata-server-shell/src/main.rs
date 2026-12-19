@@ -1,12 +1,38 @@
 use std::process::ExitCode;
 use std::time::Instant;
 
+use strata_net::keys::{KeyScheduleError, SessionTicket};
 use strata_net::wire_v2::SessionKeys;
-use strata_server_shell::ticket::{decode_hex_32, verify_ticket_hex};
 use strata_server_shell::{
     deterministic_tick_inputs, run_self_test_matrix, AuthorityMode, DefaultWorldAdapter,
     MatchAdapter, ServerShell, ShellConfig, TransportMode,
 };
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_32(s: &str) -> Result<[u8; 32], String> {
+    let raw = s.trim().as_bytes();
+    if raw.len() != 64 {
+        return Err(format!(
+            "expected 32-byte hex secret (64 hex chars), got {} chars",
+            raw.len()
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
+        let hi = hex_nibble(pair[0]).ok_or_else(|| String::from("invalid hex character"))?;
+        let lo = hex_nibble(pair[1]).ok_or_else(|| String::from("invalid hex character"))?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
 
 fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -134,8 +160,19 @@ fn run_cli() -> Result<i32, String> {
                 return Ok(1);
             }
         };
-        match verify_ticket_hex(&ticket_hex, &secret, now, server_epoch) {
-            Ok((ticket, _keys)) => {
+        let verify_res: Result<(SessionTicket, SessionKeys), KeyScheduleError> = (|| {
+            let ticket = SessionTicket::decode_hex(ticket_hex.trim())?;
+            ticket.verify(&secret, now)?;
+            let epoch = server_epoch.unwrap_or(ticket.restart_epoch);
+            let keys = ticket.derive_session_keys(&secret, epoch);
+            Ok((ticket, keys))
+        })();
+        match verify_res {
+            Ok((ticket, keys)) => {
+                if keys.c2s == [0u8; 32] && keys.s2c == [0u8; 32] {
+                    println!("{{\"valid\":false,\"error\":\"empty session keys\"}}");
+                    return Ok(1);
+                }
                 println!(
                     "{{\"valid\":true,\"room_id\":{},\"seat_id\":{},\"conn_id\":{},\"restart_epoch\":{}}}",
                     ticket.room_id, ticket.seat_id, ticket.conn_id, ticket.restart_epoch

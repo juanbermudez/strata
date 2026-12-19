@@ -1,5 +1,3 @@
-pub mod ticket;
-
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Instant;
@@ -9,6 +7,7 @@ use strata_guest::{
     GuestBayManager, GuestTrap, ModuleDigest, NoHost, SignedGuestError, SignedModuleAllowList, Val,
 };
 use strata_net::codec4::{BodyStateSample, SimulcastLayerKind, SimulcastLayerRecord};
+use strata_net::keys::{KeyScheduleError, SessionTicket};
 use strata_net::wire::MAX_DATAGRAM_LEN;
 use strata_net::wire_v2::{
     seal_v2_datagram, NonceDirection, SessionKeys, V2PacketKind, V2_MAX_PLAINTEXT_LEN,
@@ -585,6 +584,30 @@ impl<A: MatchAdapter> ServerShell<A> {
                 1,
             ));
         }
+    }
+
+    pub fn admit_seat_ticket(
+        &mut self,
+        ticket_hex: &str,
+        now_s: u64,
+        server_epoch: Option<u32>,
+        observer_pos: [f32; 3],
+        relevance_bit: u32,
+        peer_addr: Option<SocketAddr>,
+    ) -> Result<(SessionTicket, SessionKeys), KeyScheduleError> {
+        let ticket = SessionTicket::decode_hex(ticket_hex.trim())?;
+        ticket.verify(&self.config.issuer_secret, now_s)?;
+        let epoch = server_epoch.unwrap_or(ticket.restart_epoch);
+        let keys = ticket.derive_session_keys(&self.config.issuer_secret, epoch);
+        self.register_seat(
+            ticket.seat_id,
+            ticket.conn_id,
+            observer_pos,
+            relevance_bit,
+            keys.clone(),
+            peer_addr,
+        );
+        Ok((ticket, keys))
     }
 
     pub fn load_mutator(
