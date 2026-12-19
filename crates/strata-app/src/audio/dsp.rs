@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     collections::BTreeMap,
     f32::consts::PI,
     sync::{mpsc::Receiver, Arc},
@@ -6,6 +7,7 @@ use std::{
 use strata_core::{AudioCueEvent, Pcg32, Vec3};
 
 use super::{
+    priority::{AudioPriorityCandidate, AudioVoiceClass, REMOTE_VOICE_BUDGET},
     AcousticBus, AudioListener, Clip, Command, CueSettings, MixerGains, ProceduralLayer,
     ProceduralSound, BUS_CROSSFADE_SECONDS, SPATIAL_VOICE_CAP,
 };
@@ -23,6 +25,7 @@ pub(super) struct Mixer {
     rate: f32,
     clips: BTreeMap<u16, Arc<Clip>>,
     settings: BTreeMap<u16, CueSettings>,
+    voice_classes: BTreeMap<u16, AudioVoiceClass>,
     voices: [Option<Voice>; SPATIAL_VOICE_CAP],
     order: u64,
     listener: AudioListener,
@@ -59,6 +62,7 @@ impl Mixer {
             rate,
             clips: BTreeMap::new(),
             settings: BTreeMap::new(),
+            voice_classes: BTreeMap::new(),
             voices: std::array::from_fn(|_| None),
             order: 0,
             listener: AudioListener::default(),
@@ -98,6 +102,9 @@ impl Mixer {
                 }
                 Command::Configure(cue, settings) => {
                     self.settings.insert(cue, settings);
+                }
+                Command::ConfigureVoiceClass(cue, class) => {
+                    self.voice_classes.insert(cue, class);
                 }
                 Command::Play(event, clip) => self.start(event, clip),
                 Command::Stop(emitter) => {
@@ -143,15 +150,135 @@ impl Mixer {
         }
     }
 
+    pub(super) fn active_counts(&self) -> (usize, usize) {
+        let mut remote = 0usize;
+        let mut exempt = 0usize;
+        for voice in self.voices.iter().flatten() {
+            if voice.remaining == 0 {
+                continue;
+            }
+            if voice.class.is_remote() {
+                remote += 1;
+            } else {
+                exempt += 1;
+            }
+        }
+        (remote, exempt)
+    }
+
+    fn weakest_remote_slot(&self) -> Option<(usize, f32, u64)> {
+        self.voices
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                let voice = slot.as_ref()?;
+                (voice.remaining > 0 && voice.class.is_remote()).then_some((
+                    idx,
+                    voice.priority_score,
+                    voice.order,
+                ))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)))
+    }
+
+    fn weakest_exempt_slot(&self) -> Option<(usize, u8, u64)> {
+        self.voices
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                let voice = slot.as_ref()?;
+                (voice.remaining > 0 && voice.class.is_exempt()).then_some((
+                    idx,
+                    voice.class.precedence(),
+                    voice.order,
+                ))
+            })
+            .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)))
+    }
+
+    fn select_slot(&self, class: AudioVoiceClass, priority_score: f32) -> Option<usize> {
+        let free_slot = self
+            .voices
+            .iter()
+            .position(|slot| slot.as_ref().is_none_or(|voice| voice.remaining == 0));
+
+        if class.is_remote() {
+            let active_remote = self
+                .voices
+                .iter()
+                .flatten()
+                .filter(|voice| voice.remaining > 0 && voice.class.is_remote())
+                .count();
+            if active_remote < REMOTE_VOICE_BUDGET {
+                if let Some(slot) = free_slot {
+                    return Some(slot);
+                }
+            }
+            let (weak_idx, weak_score, _) = self.weakest_remote_slot()?;
+            if priority_score.total_cmp(&weak_score) != Ordering::Less {
+                Some(weak_idx)
+            } else {
+                None
+            }
+        } else {
+            if let Some(slot) = free_slot {
+                return Some(slot);
+            }
+            if let Some((weak_idx, _, _)) = self.weakest_remote_slot() {
+                return Some(weak_idx);
+            }
+            let (victim_idx, victim_prec, _) = self.weakest_exempt_slot()?;
+            if victim_prec <= class.precedence() {
+                Some(victim_idx)
+            } else {
+                None
+            }
+        }
+    }
+
     fn start(&mut self, event: AudioCueEvent, clip: Option<Arc<Clip>>) {
         if !event.gain.is_finite() || event.gain <= 0.0 {
             return;
         }
         let cue = u16::try_from(event.cue).ok();
-        let clip = clip.or_else(|| cue.and_then(|id| self.clips.get(&id).cloned()));
         let settings = cue
             .and_then(|id| self.settings.get(&id).copied())
             .unwrap_or_default();
+        let class = if settings.music {
+            AudioVoiceClass::Music
+        } else if let Some(&configured) = cue.and_then(|id| self.voice_classes.get(&id)) {
+            configured
+        } else if event.position.is_some() {
+            AudioVoiceClass::Remote
+        } else {
+            AudioVoiceClass::CockpitCue
+        };
+        let distance_m = match event.position {
+            Some(pos) => {
+                let d = (pos - self.listener.position).len();
+                if d.is_finite() {
+                    d
+                } else {
+                    f32::INFINITY
+                }
+            }
+            None => 0.0,
+        };
+        let cue_priority = if settings.duck_music { 2 } else { 0 };
+        let priority_score = AudioPriorityCandidate {
+            emitter: event.emitter,
+            cue: cue.unwrap_or(0),
+            class,
+            gain: event.gain,
+            distance_m,
+            priority: cue_priority,
+            order: self.order + 1,
+        }
+        .acoustic_score();
+        let Some(slot) = self.select_slot(class, priority_score) else {
+            return;
+        };
+        let clip = clip.or_else(|| cue.and_then(|id| self.clips.get(&id).cloned()));
         let layer = settings
             .procedural
             .or_else(|| clip.is_none().then(ProceduralLayer::default));
@@ -161,18 +288,6 @@ impl Mixer {
             }
             Synth::new(layer, event, self.rate)
         });
-        let slot = self
-            .voices
-            .iter()
-            .position(|slot| slot.as_ref().is_none_or(|voice| voice.remaining == 0))
-            .unwrap_or_else(|| {
-                self.voices
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, voice)| voice.as_ref().unwrap().order)
-                    .unwrap()
-                    .0
-            });
         if settings.duck_music {
             self.duck_frames = (0.18 * self.rate).round() as u32;
         }
@@ -202,6 +317,8 @@ impl Mixer {
             remaining,
             attack: (0.002 * self.rate).round().max(1.0) as u64,
             release: (0.012 * self.rate).round().max(1.0) as u64,
+            class,
+            priority_score,
         });
     }
 
@@ -227,11 +344,8 @@ impl Mixer {
                 } else {
                     self.music_lp_log = self.music_lp_target_log;
                 }
-                self.music_lowpass.set_lowpass(
-                    self.rate,
-                    self.music_lp_log.exp(),
-                    MUSIC_FILTER_Q,
-                );
+                self.music_lowpass
+                    .set_lowpass(self.rate, self.music_lp_log.exp(), MUSIC_FILTER_Q);
             }
         }
         self.music_filter_step = self.music_filter_step.wrapping_add(1);
@@ -252,7 +366,9 @@ impl Mixer {
         }
         if self.music_filter_active {
             self.step_music_filter();
-            music = self.music_lowpass.process(self.music_highpass.process(music));
+            music = self
+                .music_lowpass
+                .process(self.music_highpass.process(music));
         }
         let cabin = self.hull_shelf.process(self.cabin_lowpass.process(world));
         let reverb = self.exterior.process(world);
@@ -321,6 +437,8 @@ struct Voice {
     remaining: u64,
     attack: u64,
     release: u64,
+    class: AudioVoiceClass,
+    priority_score: f32,
 }
 
 impl Voice {
@@ -630,5 +748,186 @@ impl Reverb {
         }
         self.damping
             .process([early[0] + late[0], early[1] + late[1]])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::MIX_SAMPLE_RATE;
+
+    fn test_clip() -> Arc<Clip> {
+        Clip::new(vec![0.1; 4_800], 1, MIX_SAMPLE_RATE).unwrap()
+    }
+
+    fn remote_event(cue: u16, emitter: u32, dist: f32, gain: f32) -> AudioCueEvent {
+        AudioCueEvent {
+            cue: u32::from(cue),
+            emitter,
+            position: Some(Vec3::new(dist, 0.0, 0.0)),
+            gain,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mixer_caps_remote_voices_at_24_and_protects_exempt_voices() {
+        let mut mixer = Mixer::new(MIX_SAMPLE_RATE);
+        let clip = test_clip();
+        mixer.clips.insert(10, clip.clone());
+        mixer.clips.insert(20, clip.clone());
+        mixer.clips.insert(21, clip.clone());
+        mixer.clips.insert(22, clip);
+        mixer.voice_classes.insert(20, AudioVoiceClass::LocalAlarm);
+        mixer.voice_classes.insert(21, AudioVoiceClass::CockpitCue);
+        mixer.settings.insert(
+            22,
+            CueSettings {
+                music: true,
+                loop_clip: true,
+                ..Default::default()
+            },
+        );
+
+        for i in 0..40u32 {
+            let dist = ((40 - i) as f32) * 3.0;
+            mixer.start(remote_event(10, 100 + i, dist, 0.8), None);
+        }
+        assert_eq!(mixer.active_counts(), (REMOTE_VOICE_BUDGET, 0));
+
+        let active_emitters: Vec<u32> = mixer
+            .voices
+            .iter()
+            .flatten()
+            .filter(|v| v.remaining > 0)
+            .map(|v| v.emitter)
+            .collect();
+        for expected in 116..140u32 {
+            assert!(
+                active_emitters.contains(&expected),
+                "expected closer emitter {expected} to be retained"
+            );
+        }
+
+        for i in 0..4u32 {
+            mixer.start(
+                AudioCueEvent {
+                    cue: 20,
+                    emitter: 200 + i,
+                    position: Some(Vec3::new(50.0, 0.0, 0.0)),
+                    gain: 0.4,
+                    ..Default::default()
+                },
+                None,
+            );
+        }
+        for i in 0..3u32 {
+            mixer.start(
+                AudioCueEvent {
+                    cue: 21,
+                    emitter: 300 + i,
+                    position: Some(Vec3::new(50.0, 0.0, 0.0)),
+                    gain: 0.4,
+                    ..Default::default()
+                },
+                None,
+            );
+        }
+        mixer.start(
+            AudioCueEvent {
+                cue: 22,
+                emitter: 400,
+                position: None,
+                gain: 0.25,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(mixer.active_counts(), (REMOTE_VOICE_BUDGET, 8));
+
+        for i in 0..20u32 {
+            mixer.start(remote_event(10, 500 + i, 0.5, 2.0), None);
+        }
+        assert_eq!(mixer.active_counts(), (REMOTE_VOICE_BUDGET, 8));
+
+        let alarm_count = mixer
+            .voices
+            .iter()
+            .flatten()
+            .filter(|v| v.remaining > 0 && v.class == AudioVoiceClass::LocalAlarm)
+            .count();
+        let cockpit_count = mixer
+            .voices
+            .iter()
+            .flatten()
+            .filter(|v| v.remaining > 0 && v.class == AudioVoiceClass::CockpitCue)
+            .count();
+        let music_count = mixer
+            .voices
+            .iter()
+            .flatten()
+            .filter(|v| v.remaining > 0 && v.class == AudioVoiceClass::Music)
+            .count();
+        assert_eq!((alarm_count, cockpit_count, music_count), (4, 3, 1));
+
+        mixer.start(
+            AudioCueEvent {
+                cue: 20,
+                emitter: 299,
+                position: None,
+                gain: 0.5,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(mixer.active_counts(), (REMOTE_VOICE_BUDGET - 1, 9));
+    }
+
+    #[test]
+    fn mixer_never_evicts_local_alarm_for_music_or_remote() {
+        let mut mixer = Mixer::new(MIX_SAMPLE_RATE);
+        let clip = test_clip();
+        mixer.clips.insert(10, clip.clone());
+        mixer.clips.insert(20, clip.clone());
+        mixer.clips.insert(22, clip);
+        mixer.voice_classes.insert(10, AudioVoiceClass::Remote);
+        mixer.voice_classes.insert(20, AudioVoiceClass::LocalAlarm);
+        mixer.settings.insert(
+            22,
+            CueSettings {
+                music: true,
+                ..Default::default()
+            },
+        );
+
+        for i in 0..SPATIAL_VOICE_CAP as u32 {
+            mixer.start(
+                AudioCueEvent {
+                    cue: 20,
+                    emitter: i,
+                    gain: 0.5,
+                    ..Default::default()
+                },
+                None,
+            );
+        }
+        assert_eq!(mixer.active_counts(), (0, SPATIAL_VOICE_CAP));
+
+        mixer.start(remote_event(10, 900, 0.1, 4.0), None);
+        mixer.start(
+            AudioCueEvent {
+                cue: 22,
+                emitter: 901,
+                gain: 1.0,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(mixer.active_counts(), (0, SPATIAL_VOICE_CAP));
+        assert!(mixer
+            .voices
+            .iter()
+            .flatten()
+            .all(|v| v.class == AudioVoiceClass::LocalAlarm));
     }
 }
