@@ -8,14 +8,15 @@ use std::{
 use strata_edge_quic::{
     capsule_to_h3_datagram, decode_h3_datagram, decode_varint, encode_h3_datagram, encode_varint,
     h3::{H3Settings, H3_FRAME_SETTINGS, MAX_VARINT},
-    h3_datagram_to_capsule, quarter_stream_id,
-    ticket::{derive_session_keys, encode_ticket, issue_ticket},
-    unwrap_datagram_capsule, varint_len, wrap_datagram_capsule, EdgeQuicClient,
-    EdgeQuicClientConfig, EdgeQuicConfig, EdgeQuicError, EdgeQuicServer, DEFAULT_MAX_DATAGRAM_LEN,
-    SETTINGS_ENABLE_WEBTRANSPORT, SETTINGS_H3_DATAGRAM,
+    h3_datagram_to_capsule, quarter_stream_id, unwrap_datagram_capsule, varint_len,
+    wrap_datagram_capsule, EdgeQuicClient, EdgeQuicClientConfig, EdgeQuicConfig, EdgeQuicError,
+    EdgeQuicServer, DEFAULT_MAX_DATAGRAM_LEN, SETTINGS_ENABLE_WEBTRANSPORT, SETTINGS_H3_DATAGRAM,
 };
-use strata_net::wire_v2::{
-    open_v2_datagram, seal_v2_datagram, NonceDirection, PacketNumberWindow, V2PacketKind,
+use strata_net::{
+    keys::{hmac_sha256, KeyScheduleError, SessionTicket, TICKET_BODY_LEN},
+    wire_v2::{
+        open_v2_datagram, seal_v2_datagram, NonceDirection, PacketNumberWindow, V2PacketKind,
+    },
 };
 use strata_server::gateway::WebTransportCapsule;
 
@@ -40,8 +41,8 @@ fn test_client_config() -> EdgeQuicClientConfig {
     EdgeQuicClientConfig::with_pinned_cert("localhost", TEST_CERT_DER.to_vec())
 }
 
-fn valid_ticket(conn_id: u32) -> strata_net::keys::SessionTicket {
-    issue_ticket(
+fn valid_ticket(conn_id: u32) -> SessionTicket {
+    SessionTicket::issue(
         &ISSUER_SECRET,
         99,
         4,
@@ -170,7 +171,7 @@ fn h3_settings_boundaries_and_validation() {
 #[test]
 fn capsule_and_h3_datagram_interop_round_trip() {
     let ticket = valid_ticket(301);
-    let keys = derive_session_keys(&ticket, &ISSUER_SECRET, SERVER_EPOCH);
+    let keys = ticket.derive_session_keys(&ISSUER_SECRET, SERVER_EPOCH);
 
     let mut sealed = Vec::new();
     seal_v2_datagram(
@@ -243,11 +244,21 @@ async fn loopback_valid_ticket_and_bidirectional_v2_datagrams() {
     let server = EdgeQuicServer::bind(test_server_config()).unwrap();
     let addr = server.local_addr().unwrap();
     let ticket = valid_ticket(401);
-    let client_keys = derive_session_keys(&ticket, &ISSUER_SECRET, SERVER_EPOCH);
+    let raw_ticket = ticket.encode();
+    assert_eq!(
+        ticket.mac,
+        hmac_sha256(&ISSUER_SECRET, &raw_ticket[..TICKET_BODY_LEN])
+    );
+    assert_eq!(SessionTicket::decode(&raw_ticket), Ok(ticket));
+    assert_eq!(SessionTicket::decode_hex(&ticket.encode_hex()), Ok(ticket));
+    assert_eq!(ticket.verify(&ISSUER_SECRET, NOW_S), Ok(()));
+    let client_keys = ticket.derive_session_keys(&ISSUER_SECRET, SERVER_EPOCH);
+    let expected_keys = client_keys.clone();
 
     let server_task = tokio::spawn(async move {
         let session = server.accept_session_at(NOW_S).await.unwrap();
         assert_eq!(session.ticket(), &ticket);
+        assert_eq!(session.session_keys(), &expected_keys);
         assert_eq!(session.quarter_stream_id(), 0);
 
         let mut rx_window = PacketNumberWindow::new();
@@ -390,8 +401,14 @@ async fn tampered_ticket_rejected_before_datagrams() {
     let server = EdgeQuicServer::bind(test_server_config()).unwrap();
     let addr = server.local_addr().unwrap();
     let ticket = valid_ticket(403);
-    let mut raw = encode_ticket(&ticket);
+    let mut raw = ticket.encode();
     raw[raw.len() - 1] ^= 0xFF;
+    assert_eq!(
+        SessionTicket::decode(&raw)
+            .unwrap()
+            .verify(&ISSUER_SECRET, NOW_S),
+        Err(KeyScheduleError::BadMac)
+    );
 
     let server_task = tokio::spawn(async move {
         let res = server.accept_session_at(NOW_S).await;
@@ -417,7 +434,7 @@ async fn tampered_ticket_rejected_before_datagrams() {
 async fn expired_ticket_rejected_before_datagrams() {
     let server = EdgeQuicServer::bind(test_server_config()).unwrap();
     let addr = server.local_addr().unwrap();
-    let expired = issue_ticket(
+    let expired = SessionTicket::issue(
         &ISSUER_SECRET,
         99,
         4,
@@ -427,6 +444,10 @@ async fn expired_ticket_rejected_before_datagrams() {
         SERVER_EPOCH,
         [0x2Au8; 16],
         0,
+    );
+    assert_eq!(
+        expired.verify(&ISSUER_SECRET, NOW_S),
+        Err(KeyScheduleError::Expired)
     );
 
     let server_task = tokio::spawn(async move {
@@ -454,8 +475,9 @@ async fn bad_version_ticket_rejected_before_datagrams() {
     let server = EdgeQuicServer::bind(test_server_config()).unwrap();
     let addr = server.local_addr().unwrap();
     let ticket = valid_ticket(405);
-    let mut raw = encode_ticket(&ticket);
+    let mut raw = ticket.encode();
     raw[0] = 99;
+    assert_eq!(SessionTicket::decode(&raw), Err(KeyScheduleError::BadVersion));
 
     let server_task = tokio::spawn(async move {
         let res = server.accept_session_at(NOW_S).await;

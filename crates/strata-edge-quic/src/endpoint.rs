@@ -12,7 +12,7 @@ use quinn::{
 use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use strata_net::{
-    keys::{KeyScheduleError, SessionTicket},
+    keys::{KeyScheduleError, SessionTicket, TICKET_WIRE_LEN},
     wire_v2::SessionKeys,
 };
 
@@ -22,10 +22,6 @@ use crate::{
         read_control_settings_async, read_session_frame_async, H3Settings, CLOSE_SETTINGS_MISSING,
         CLOSE_TICKET_BAD_VERSION, CLOSE_TICKET_EXPIRED, CLOSE_TICKET_MALFORMED,
         CLOSE_TICKET_REJECTED, H3_NO_ERROR,
-    },
-    ticket::{
-        decode_ticket_payload, derive_session_keys, encode_ticket, encode_ticket_hex,
-        verify_ticket,
     },
     DEFAULT_MAX_DATAGRAM_LEN, EdgeQuicError, H3_ALPN,
 };
@@ -64,6 +60,16 @@ fn build_transport_config(
         .map_err(|e| EdgeQuicError::Io(e.to_string()))?;
     transport.max_idle_timeout(Some(idle));
     Ok(Arc::new(transport))
+}
+
+fn decode_ticket_payload(payload: &[u8]) -> Result<SessionTicket, KeyScheduleError> {
+    if payload.len() == TICKET_WIRE_LEN {
+        SessionTicket::decode(payload)
+    } else if let Ok(text) = std::str::from_utf8(payload) {
+        SessionTicket::decode_hex(text.trim())
+    } else {
+        Err(KeyScheduleError::Truncated)
+    }
 }
 
 fn ticket_close_code(err: KeyScheduleError) -> (u32, &'static [u8]) {
@@ -362,14 +368,13 @@ impl EdgeQuicServer {
             }
         };
 
-        if let Err(err) = verify_ticket(&ticket, &self.config.issuer_secret, now_s) {
+        if let Err(err) = ticket.verify(&self.config.issuer_secret, now_s) {
             let (code, reason) = ticket_close_code(err);
             conn.close(VarInt::from_u32(code), reason);
             return Err(EdgeQuicError::TicketRejected);
         }
 
-        let keys = derive_session_keys(
-            &ticket,
+        let keys = ticket.derive_session_keys(
             &self.config.issuer_secret,
             self.config.server_restart_epoch,
         );
@@ -418,7 +423,7 @@ impl EdgeQuicClient {
         config: EdgeQuicClientConfig,
         ticket: &SessionTicket,
     ) -> Result<Self, EdgeQuicError> {
-        let raw = encode_ticket(ticket);
+        let raw = ticket.encode();
         Self::connect_with_raw_ticket(server_addr, config, &raw).await
     }
 
@@ -427,7 +432,7 @@ impl EdgeQuicClient {
         config: EdgeQuicClientConfig,
         ticket: &SessionTicket,
     ) -> Result<Self, EdgeQuicError> {
-        let hex = encode_ticket_hex(ticket);
+        let hex = ticket.encode_hex();
         Self::connect_with_raw_ticket(server_addr, config, hex.as_bytes()).await
     }
 

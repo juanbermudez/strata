@@ -1,6 +1,5 @@
 pub mod endpoint;
 pub mod h3;
-pub mod ticket;
 
 use std::fmt;
 
