@@ -15,7 +15,13 @@ use strata_server::edge::{
     SealedInputBatch,
 };
 use strata_server::encoder_pool::{EncoderPool, EncoderRecipient};
-use strata_server::udp_v2::{UdpV2Config, UdpV2Transport, MAX_PEER_PENDING_REPAIRS};
+use strata_server::gateway::{
+    parse_upgrade_request, upgrade_response, WEBSOCKET_SUBPROTOCOL, WEBSOCKET_SUBPROTOCOL_V2,
+};
+use strata_server::udp_v2::{
+    tx_worker_for_room, RepairDampingConfig, RoomPartitionRelay, RoomPartitionRelayConfig,
+    UdpV2Config, UdpV2Transport, DEFAULT_TX_WORKERS, MAX_PEER_PENDING_REPAIRS,
+};
 use strata_world::scene::{
     CharacterDoc, ColliderDoc, ComponentSet, EntityRecord, ShapeKind, TransformDoc,
 };
@@ -46,6 +52,7 @@ fn wait_poll_for(
         total.migrations += stats.migrations;
         total.repair_requests += stats.repair_requests;
         total.repairs_queued += stats.repairs_queued;
+        total.repairs_damped += stats.repairs_damped;
         total.repair_queue_drops += stats.repair_queue_drops;
         total.keyframes_needed += stats.keyframes_needed;
         total.budget_hit |= stats.budget_hit;
@@ -709,7 +716,11 @@ fn edge_simulcast_splitter_advances_nonce_across_consecutive_ticks() {
 
 #[test]
 fn udp_v2_repair_req_deduplicates_and_caps_peer_pending_queue() {
-    let (mut server, _) = UdpV2Transport::bind(UdpV2Config::default()).expect("bind server");
+    let (mut server, _) = UdpV2Transport::bind_with_damping(
+        UdpV2Config::default(),
+        RepairDampingConfig::unbounded(),
+    )
+    .expect("bind server");
     let server_addr = server.local_addr().expect("server addr");
 
     let psk = [0x91u8; 32];
@@ -871,4 +882,298 @@ fn udp_v2_nat_migration_is_monotonic_against_reordered_old_addr() {
     assert_eq!(s11.migrations, 0);
     assert_eq!(server.peer(conn_id).expect("peer").addr, addr_b);
     assert!(!received.last().expect("r11").migrated);
+}
+
+#[test]
+fn udp_v2_repair_damping_throttles_bursts_while_allowing_recovery() {
+    let (mut server, _) = UdpV2Transport::bind(UdpV2Config::default()).expect("bind server");
+    let server_addr = server.local_addr().expect("server addr");
+    let damping = server.repair_damping();
+    assert_eq!(damping.max_repairs_per_peer_per_tick, 8);
+    assert_eq!(damping.dedupe_window_ticks, 4);
+
+    let psk = [0x3Cu8; 32];
+    let salt = [0x71u8; 16];
+    let conn_id = 0x9900_0001u32;
+    let keys = SessionKeys::from_psk(&psk, &salt, conn_id);
+
+    let client = bind_loopback_client();
+    let client_addr = client.local_addr().expect("client addr");
+    server.register_peer(conn_id, client_addr, keys.clone());
+
+    let parts = vec![
+        vec![0x10u8; 32],
+        vec![0x20u8; 32],
+        vec![0x30u8; 32],
+        vec![0x40u8; 32],
+    ];
+    for tick in 1u32..=10 {
+        server.record_publication(tick, parts.clone());
+    }
+
+    let mut req_plain = Vec::new();
+    let mut dgram = Vec::new();
+    let mut received = Vec::new();
+
+    let single_req = RepairReqPayload {
+        entries: vec![RepairReqEntry {
+            tick: 10,
+            held_parts_mask: 0b1100,
+        }],
+    };
+    single_req.encode(&mut req_plain).expect("encode single");
+    for pn in 1u64..=8 {
+        seal_v2_datagram(
+            V2PacketKind::RepairReq,
+            conn_id,
+            pn,
+            NonceDirection::ClientToServer,
+            &keys.c2s,
+            &req_plain,
+            &mut dgram,
+        )
+        .expect("seal dup burst");
+        client.send_to(&dgram, server_addr).expect("send dup burst");
+    }
+
+    let burst_stats = wait_poll_for(&mut server, &mut received, 8);
+    assert_eq!(burst_stats.repairs_queued, 2);
+    assert_eq!(burst_stats.repairs_damped, 14);
+    let _ = server.flush_repairs();
+
+    let flood_req = RepairReqPayload {
+        entries: (1u32..=8)
+            .map(|tick| RepairReqEntry {
+                tick,
+                held_parts_mask: 0,
+            })
+            .collect(),
+    };
+    flood_req.encode(&mut req_plain).expect("encode flood");
+    seal_v2_datagram(
+        V2PacketKind::RepairReq,
+        conn_id,
+        9,
+        NonceDirection::ClientToServer,
+        &keys.c2s,
+        &req_plain,
+        &mut dgram,
+    )
+    .expect("seal flood");
+    client.send_to(&dgram, server_addr).expect("send flood");
+
+    let flood_stats = wait_poll_for(&mut server, &mut received, 1);
+    assert_eq!(flood_stats.repairs_queued, 6);
+    assert_eq!(flood_stats.repairs_damped, 26);
+    let _ = server.flush_repairs();
+
+    for _ in 0..damping.dedupe_window_ticks {
+        server.advance_server_tick();
+    }
+    single_req
+        .encode(&mut req_plain)
+        .expect("encode post-window single");
+    seal_v2_datagram(
+        V2PacketKind::RepairReq,
+        conn_id,
+        10,
+        NonceDirection::ClientToServer,
+        &keys.c2s,
+        &req_plain,
+        &mut dgram,
+    )
+    .expect("seal retry");
+    client.send_to(&dgram, server_addr).expect("send retry");
+
+    let retry_stats = wait_poll_for(&mut server, &mut received, 1);
+    assert_eq!(retry_stats.repairs_queued, 2);
+    assert_eq!(retry_stats.repairs_damped, 0);
+}
+
+#[test]
+fn room_partition_relay_1_rx_4_tx_fanout_and_repair_damping() {
+    let config = RoomPartitionRelayConfig {
+        tx_workers: DEFAULT_TX_WORKERS,
+        ..RoomPartitionRelayConfig::default()
+    };
+    let mut relay = RoomPartitionRelay::start(config).expect("start relay");
+    assert_eq!(relay.tx_worker_count(), 4);
+    let relay_addr = relay.local_addr();
+
+    let psk = [0x88u8; 32];
+    let salt = [0x22u8; 16];
+    let mut clients = Vec::new();
+    for room_id in 0u64..8u64 {
+        assert_eq!(relay.worker_for_room(room_id), tx_worker_for_room(room_id, 4));
+        let conn_id = 4000 + room_id as u32;
+        let keys = SessionKeys::from_psk(&psk, &salt, conn_id);
+        let sock = bind_loopback_client();
+        let addr = sock.local_addr().expect("client addr");
+        relay
+            .register_peer(room_id, conn_id, addr, keys.clone())
+            .expect("register peer");
+        clients.push((room_id, conn_id, sock, keys));
+    }
+
+    for &(room_id, _, _, _) in &clients {
+        let payload = format!("room-{room_id}-tick-1").into_bytes();
+        relay
+            .fanout_room(room_id, V2PacketKind::Bundle, payload)
+            .expect("fanout room");
+    }
+
+    let mut recv_buf = [0u8; MAX_DATAGRAM_LEN + 16];
+    let mut plain = Vec::new();
+    for (room_id, conn_id, sock, keys) in &clients {
+        let (n, _) = sock.recv_from(&mut recv_buf).expect("recv fanout");
+        let mut win = PacketNumberWindow::new();
+        let hdr = open_v2_datagram(
+            &recv_buf[..n],
+            NonceDirection::ServerToClient,
+            &keys.s2c,
+            &mut win,
+            &mut plain,
+        )
+        .expect("open fanout");
+        assert_eq!(hdr.conn_id, *conn_id);
+        assert_eq!(hdr.kind, V2PacketKind::Bundle);
+        assert_eq!(plain, format!("room-{room_id}-tick-1").into_bytes());
+    }
+
+    let parts = vec![vec![0xABu8; 40], vec![0xCDu8; 40]];
+    relay
+        .record_publication(3, 20, parts.clone())
+        .expect("record publication");
+
+    let req = RepairReqPayload {
+        entries: vec![RepairReqEntry {
+            tick: 20,
+            held_parts_mask: 0b01,
+        }],
+    };
+    let mut req_plain = Vec::new();
+    req.encode(&mut req_plain).expect("encode req");
+    let mut wire = Vec::new();
+    let (_, conn_id_r3, sock_r3, keys_r3) = &clients[3];
+    for pn in 1u64..=5 {
+        seal_v2_datagram(
+            V2PacketKind::RepairReq,
+            *conn_id_r3,
+            pn,
+            NonceDirection::ClientToServer,
+            &keys_r3.c2s,
+            &req_plain,
+            &mut wire,
+        )
+        .expect("seal repair req");
+        sock_r3.send_to(&wire, relay_addr).expect("send repair req");
+    }
+
+    let (n, _) = sock_r3.recv_from(&mut recv_buf).expect("recv repair");
+    let mut repair_win = PacketNumberWindow::new();
+    let repair_hdr = open_v2_datagram(
+        &recv_buf[..n],
+        NonceDirection::ServerToClient,
+        &keys_r3.s2c,
+        &mut repair_win,
+        &mut plain,
+    )
+    .expect("open repair");
+    assert_eq!(repair_hdr.kind, V2PacketKind::RepairData);
+    let repair_data = RepairDataPayload::decode(&plain).expect("decode repair");
+    assert_eq!(repair_data.tick, 20);
+    assert_eq!(repair_data.part_idx, 1);
+    assert_eq!(repair_data.data, parts[1]);
+
+    let mut stats = relay.stats();
+    for _ in 0..40 {
+        stats = relay.stats();
+        if stats.rx_accepted >= 5 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(stats.rx_accepted, 5);
+    assert_eq!(stats.repairs_queued, 1);
+    assert_eq!(stats.repairs_damped, 4);
+    assert_eq!(stats.tx_packets_per_worker.len(), 4);
+    for worker_idx in 0..4 {
+        assert!(
+            stats.tx_packets_per_worker[worker_idx] >= 2,
+            "worker {worker_idx} should have served >= 2 packets, got {}",
+            stats.tx_packets_per_worker[worker_idx]
+        );
+    }
+
+    let mut drained = Vec::new();
+    let count = relay.drain_received(&mut drained);
+    assert_eq!(count, 5);
+    assert!(drained.iter().all(|item| item.room_id == 3));
+
+    relay.stop();
+}
+
+#[test]
+fn gateway_websocket_subprotocol_negotiates_v2_and_v1() {
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let make_req = |proto_header: Option<&str>| -> String {
+        let proto = proto_header
+            .map(|v| format!("Sec-WebSocket-Protocol: {v}\r\n"))
+            .unwrap_or_default();
+        format!(
+            "GET /relay?ticket=t-42 HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n{proto}Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+    };
+
+    let req_v2 = make_req(Some(WEBSOCKET_SUBPROTOCOL_V2));
+    let (parsed_v2, _) = parse_upgrade_request(req_v2.as_bytes(), 4096)
+        .expect("parse v2")
+        .expect("complete v2");
+    assert!(parsed_v2.wants_subprotocol);
+    assert_eq!(
+        parsed_v2.negotiated_subprotocol,
+        Some(WEBSOCKET_SUBPROTOCOL_V2)
+    );
+    let resp_v2 = upgrade_response(&parsed_v2);
+    assert!(resp_v2.contains(&format!(
+        "Sec-WebSocket-Protocol: {WEBSOCKET_SUBPROTOCOL_V2}\r\n"
+    )));
+
+    let req_both = make_req(Some("strata.wire.v1, strata.wire.v2"));
+    let (parsed_both, _) = parse_upgrade_request(req_both.as_bytes(), 4096)
+        .expect("parse both")
+        .expect("complete both");
+    assert!(parsed_both.wants_subprotocol);
+    assert_eq!(
+        parsed_both.negotiated_subprotocol,
+        Some(WEBSOCKET_SUBPROTOCOL_V2)
+    );
+    let resp_both = upgrade_response(&parsed_both);
+    assert!(resp_both.contains(&format!(
+        "Sec-WebSocket-Protocol: {WEBSOCKET_SUBPROTOCOL_V2}\r\n"
+    )));
+
+    let req_v1 = make_req(Some(WEBSOCKET_SUBPROTOCOL));
+    let (parsed_v1, _) = parse_upgrade_request(req_v1.as_bytes(), 4096)
+        .expect("parse v1")
+        .expect("complete v1");
+    assert!(parsed_v1.wants_subprotocol);
+    assert_eq!(
+        parsed_v1.negotiated_subprotocol,
+        Some(WEBSOCKET_SUBPROTOCOL)
+    );
+    let resp_v1 = upgrade_response(&parsed_v1);
+    assert!(resp_v1.contains(&format!(
+        "Sec-WebSocket-Protocol: {WEBSOCKET_SUBPROTOCOL}\r\n"
+    )));
+
+    let req_none = make_req(None);
+    let (parsed_none, _) = parse_upgrade_request(req_none.as_bytes(), 4096)
+        .expect("parse none")
+        .expect("complete none");
+    assert!(!parsed_none.wants_subprotocol);
+    assert_eq!(parsed_none.negotiated_subprotocol, None);
+    let resp_none = upgrade_response(&parsed_none);
+    assert!(!resp_none.contains("Sec-WebSocket-Protocol:"));
 }

@@ -1,7 +1,8 @@
 use alloc::vec::Vec;
 use strata_core::Pcg32;
 
-use crate::crypto::{aead_open_in_place, aead_seal_in_place, derive_key, TAG_LEN};
+use crate::crypto::{aead_open_in_place, aead_seal_in_place_checked, derive_key, TAG_LEN};
+use crate::keys::MAX_SAFE_PN;
 
 pub const WIRE_V2_VERSION: u8 = 2;
 pub const V2_HEADER_LEN: usize = 8;
@@ -66,6 +67,7 @@ pub enum WireV2Error {
     ReplayOrStale,
     AuthFailed,
     PayloadTooLarge,
+    NonceExhausted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -640,6 +642,23 @@ impl GilbertElliottChannel {
 }
 
 #[inline]
+pub const fn check_v2_pn(pn: u64) -> Result<(), WireV2Error> {
+    if pn == 0 || pn > MAX_SAFE_PN {
+        Err(WireV2Error::NonceExhausted)
+    } else {
+        Ok(())
+    }
+}
+
+#[inline]
+pub fn next_safe_pn(next_pn: &mut u64) -> Result<u64, WireV2Error> {
+    check_v2_pn(*next_pn)?;
+    let allocated = *next_pn;
+    *next_pn = allocated.saturating_add(1);
+    Ok(allocated)
+}
+
+#[inline]
 pub fn build_v2_nonce(dir: NonceDirection, pn: u64) -> [u8; 12] {
     let mut nonce = [0u8; 12];
     nonce[0..4].copy_from_slice(&(dir as u32).to_le_bytes());
@@ -675,6 +694,9 @@ pub fn seal_v2_datagram(
     plaintext: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), WireV2Error> {
+    if pn > MAX_SAFE_PN {
+        return Err(WireV2Error::NonceExhausted);
+    }
     if plaintext.len() > V2_MAX_PLAINTEXT_LEN {
         return Err(WireV2Error::PayloadTooLarge);
     }
@@ -692,7 +714,8 @@ pub fn seal_v2_datagram(
     out.extend_from_slice(plaintext);
 
     let nonce = build_v2_nonce(dir, pn);
-    let tag = aead_seal_in_place(key, &nonce, &header, &mut out[V2_HEADER_LEN..]);
+    let tag = aead_seal_in_place_checked(key, &nonce, &header, &mut out[V2_HEADER_LEN..])
+        .map_err(|_| WireV2Error::NonceExhausted)?;
     out.extend_from_slice(&tag);
     Ok(())
 }
@@ -714,6 +737,9 @@ pub fn open_v2_datagram(
 
     let (kind, conn_id, pn24) = parse_raw_header(datagram)?;
     let pn = window.expand_pn24(pn24);
+    if pn > MAX_SAFE_PN {
+        return Err(WireV2Error::NonceExhausted);
+    }
     window.check(pn)?;
 
     let aad = &datagram[..V2_HEADER_LEN];
