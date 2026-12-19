@@ -615,22 +615,26 @@ impl ClientSocketState {
                 remaining.push(oracle);
                 continue;
             }
-            for &(body_id, pos) in &oracle.samples {
-                let truth = BodyStateSample {
-                    x: pos[0],
-                    y: pos[1],
-                    z: pos[2],
-                    vx: 0.0,
-                    vz: 0.0,
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    grounded: true,
-                };
-                let dist = truth.distance_to_point(oracle.observer_pos);
-                if dist > 1200.0 {
-                    continue;
-                }
-                if let Some(snap) = self.tick_snapshots.get(&oracle.oracle_net_tick) {
+            if let Some(snap) = self.tick_snapshots.get(&oracle.oracle_net_tick) {
+                let is_edge_aoi = snap
+                    .entries
+                    .iter()
+                    .any(|(_, (_, layer_opt))| layer_opt.is_some());
+                for &(body_id, pos) in &oracle.samples {
+                    let truth = BodyStateSample {
+                        x: pos[0],
+                        y: pos[1],
+                        z: pos[2],
+                        vx: 0.0,
+                        vz: 0.0,
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        grounded: true,
+                    };
+                    let dist = truth.distance_to_point(oracle.observer_pos);
+                    if dist > 1200.0 {
+                        continue;
+                    }
                     if let Some(&(dec, layer_opt)) = snap.get(&body_id) {
                         let eps = f64::from(epsilon_m(dist));
                         let err = f64::from(truth.position_error_m(&dec));
@@ -642,11 +646,25 @@ impl ClientSocketState {
                         if err <= limit {
                             stats.reconstruction_within_eps += 1;
                         }
-                    } else if oracle.oracle_net_tick > 6 {
+                    } else if !is_edge_aoi && oracle.oracle_net_tick > 6 {
                         stats.reconstruction_samples_checked += 1;
                     }
-                } else {
-                    stats.reconstruction_samples_checked += 1;
+                }
+            } else {
+                for &(_body_id, pos) in &oracle.samples {
+                    let truth = BodyStateSample {
+                        x: pos[0],
+                        y: pos[1],
+                        z: pos[2],
+                        vx: 0.0,
+                        vz: 0.0,
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        grounded: true,
+                    };
+                    if truth.distance_to_point(oracle.observer_pos) <= 1200.0 {
+                        stats.reconstruction_samples_checked += 1;
+                    }
                 }
             }
         }

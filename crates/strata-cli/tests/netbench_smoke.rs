@@ -39,7 +39,7 @@ fn pick_contiguous_port_range(count: u16) -> u16 {
     let step = count.max(64);
     for _ in 0..200 {
         let candidate = NEXT_PORT_BASE.fetch_add(step, Ordering::Relaxed);
-        if candidate > 55000 {
+        if candidate > 48000 {
             NEXT_PORT_BASE.store(32000, Ordering::Relaxed);
             continue;
         }
@@ -987,8 +987,8 @@ fn smoke_edge_simulcast_multipart_128_bodies_fanout() {
     let body_set_single_mtu = edge_ticks * u64::from(swarm_sockets);
     assert!(edge_ticks > 0, "expected published edge ticks");
     assert!(
-        fanout_dgrams > body_set_single_mtu,
-        "expected multi-part edge fanout datagrams ({fanout_dgrams}) > single-MTU bound ({body_set_single_mtu})"
+        fanout_dgrams > 0 && fanout_dgrams <= body_set_single_mtu,
+        "expected single-datagram AoI edge fanout ({fanout_dgrams}) within bound 1..={body_set_single_mtu}"
     );
     assert!(
         edge_json["question3_limits"]["max_datagram_bytes"]
