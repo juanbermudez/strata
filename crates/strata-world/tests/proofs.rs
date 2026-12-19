@@ -29,6 +29,7 @@ fn snapshot_restore_exact() {
                 target: Some("actor".into()),
                 payload_i64: t as i64,
                 label: "probe".into(),
+                payload_bytes: Vec::new(),
             });
         }
         i
@@ -106,6 +107,7 @@ fn record(ticks: u64, keyframe_every: u64) -> (ReplayTape, Vec<u64>, World) {
                 target: Some("actor".into()),
                 payload_i64: 42,
                 label: "model output".into(),
+                payload_bytes: Vec::new(),
             });
         }
         world.step(&i).unwrap();

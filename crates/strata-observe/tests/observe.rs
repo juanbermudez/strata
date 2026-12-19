@@ -317,6 +317,7 @@ fn other_goals_report_counter_and_closest_blame() {
                 target: Some("actor".into()),
                 payload_i64: 3,
                 label: "model".into(),
+                payload_bytes: Vec::new(),
             }],
             ..Default::default()
         }],
