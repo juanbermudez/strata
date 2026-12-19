@@ -31,6 +31,11 @@ pub const SIMULCAST_HEADER_LEN: usize = 6;
 pub const SIMULCAST_RECORD_LEN: usize = 15;
 pub const SIMULCAST_L0_RECORD_LEN: usize = 19;
 
+pub const MAX_EXTRAPOLATION_ACCEL_TICKS: u32 = 6;
+pub const MAX_EXTRAPOLATION_TICKS: u32 = 30;
+pub const MAX_EXTRAPOLATION_SPEED_MPS: f32 = 25.0;
+pub const MAX_EXTRAPOLATION_DISPLACEMENT_M: f32 = 15.0;
+
 const POSE_DELTA_QUANTUM_M: f32 = 0.005;
 const POSE_ESCAPE_XZ_QUANTUM_M: f32 = 0.002;
 const POSE_ESCAPE_XZ_BIAS: i32 = 524_288;
@@ -414,6 +419,45 @@ pub struct BodyPredictorState {
     pub part_mask: u32,
 }
 
+#[inline]
+fn clamp_extrapolation_speed(vx: f32, vz: f32) -> (f32, f32) {
+    let speed_sq = vx * vx + vz * vz;
+    let max_sq = MAX_EXTRAPOLATION_SPEED_MPS * MAX_EXTRAPOLATION_SPEED_MPS;
+    if speed_sq > max_sq {
+        let scale = MAX_EXTRAPOLATION_SPEED_MPS / sqrt_f32(speed_sq);
+        (vx * scale, vz * scale)
+    } else {
+        (vx, vz)
+    }
+}
+
+#[inline]
+fn clamp_extrapolation_displacement(anchor_x: f32, anchor_z: f32, sample: &mut BodyStateSample) {
+    let dx = sample.x - anchor_x;
+    let dz = sample.z - anchor_z;
+    let disp_sq = dx * dx + dz * dz;
+    let max_sq = MAX_EXTRAPOLATION_DISPLACEMENT_M * MAX_EXTRAPOLATION_DISPLACEMENT_M;
+    if disp_sq > max_sq {
+        let dist = sqrt_f32(disp_sq);
+        let mut scale = MAX_EXTRAPOLATION_DISPLACEMENT_M / dist;
+        let mut clamped_x = anchor_x + dx * scale;
+        let mut clamped_z = anchor_z + dz * scale;
+        while {
+            let ndx = clamped_x - anchor_x;
+            let ndz = clamped_z - anchor_z;
+            ndx * ndx + ndz * ndz > max_sq
+        } {
+            scale *= 0.999_9;
+            clamped_x = anchor_x + dx * scale;
+            clamped_z = anchor_z + dz * scale;
+        }
+        sample.x = clamped_x;
+        sample.z = clamped_z;
+        sample.vx = 0.0;
+        sample.vz = 0.0;
+    }
+}
+
 impl BodyPredictorState {
     pub fn predict(&self, dt_s: f32) -> BodyStateSample {
         let mut pred = self.last;
@@ -425,6 +469,29 @@ impl BodyPredictorState {
     pub fn advance_unobserved(&mut self, dt_s: f32) {
         self.last = self.predict(dt_s);
     }
+
+    pub fn step_n_ticks(&self, steps: u32, dt_s: f32) -> BodyStateSample {
+        let mut sample = self.last;
+        if steps == 0 {
+            return sample;
+        }
+        let anchor_x = sample.x;
+        let anchor_z = sample.z;
+        let active_steps = steps.min(MAX_EXTRAPOLATION_TICKS);
+        for _ in 0..active_steps {
+            let (vx, vz) = clamp_extrapolation_speed(sample.vx, sample.vz);
+            sample.x += vx * dt_s;
+            sample.z += vz * dt_s;
+            sample.vx = vx;
+            sample.vz = vz;
+            clamp_extrapolation_displacement(anchor_x, anchor_z, &mut sample);
+        }
+        if steps > MAX_EXTRAPOLATION_TICKS {
+            sample.vx = 0.0;
+            sample.vz = 0.0;
+        }
+        sample
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -434,9 +501,12 @@ struct PredictorKinematics {
     az: f32,
     omega: f32,
     a_tan: f32,
+    anchor_x: f32,
+    anchor_z: f32,
     anchor_vx: f32,
     anchor_vz: f32,
     last_pose_tick: u32,
+    elapsed_steps: u32,
 }
 
 impl PredictorKinematics {
@@ -445,36 +515,59 @@ impl PredictorKinematics {
         if steps == 0 {
             return out;
         }
-        if abs_f32(out.omega) > 1e-4 {
+        let has_turn = abs_f32(out.omega) > 1e-4;
+        let (c, s) = if has_turn {
             let dtheta = out.omega * dt_s;
-            let c = cos_f32(dtheta);
-            let s = sin_f32(dtheta);
-            for _ in 0..steps {
-                let vx0 = out.sample.vx;
-                let vz0 = out.sample.vz;
+            (cos_f32(dtheta), sin_f32(dtheta))
+        } else {
+            (1.0, 0.0)
+        };
+        let half_dt2 = 0.5 * dt_s * dt_s;
+        for iter in 0..steps {
+            let step_idx = out.elapsed_steps;
+            if step_idx >= MAX_EXTRAPOLATION_TICKS {
+                out.sample.vx = 0.0;
+                out.sample.vz = 0.0;
+                out.elapsed_steps = out.elapsed_steps.saturating_add(steps - iter);
+                break;
+            }
+            let use_accel = step_idx < MAX_EXTRAPOLATION_ACCEL_TICKS;
+            let (vx0, vz0) = clamp_extrapolation_speed(out.sample.vx, out.sample.vz);
+            if has_turn {
                 let speed = sqrt_f32(vx0 * vx0 + vz0 * vz0);
                 let rx = vx0 * c - vz0 * s;
                 let rz = vx0 * s + vz0 * c;
-                let scale = if speed > 1e-4 {
+                let scale = if use_accel && speed > 1e-4 {
                     (speed + out.a_tan * dt_s).max(0.0) / speed
                 } else {
                     1.0
                 };
-                let vx1 = rx * scale;
-                let vz1 = rz * scale;
+                let (vx1, vz1) = clamp_extrapolation_speed(rx * scale, rz * scale);
                 out.sample.x += 0.5 * (vx0 + vx1) * dt_s;
                 out.sample.z += 0.5 * (vz0 + vz1) * dt_s;
                 out.sample.vx = vx1;
                 out.sample.vz = vz1;
+            } else if use_accel {
+                let raw_vx1 = vx0 + out.ax * dt_s;
+                let raw_vz1 = vz0 + out.az * dt_s;
+                let (vx1, vz1) = clamp_extrapolation_speed(raw_vx1, raw_vz1);
+                if vx1.to_bits() == raw_vx1.to_bits() && vz1.to_bits() == raw_vz1.to_bits() {
+                    out.sample.x += vx0 * dt_s + out.ax * half_dt2;
+                    out.sample.z += vz0 * dt_s + out.az * half_dt2;
+                } else {
+                    out.sample.x += 0.5 * (vx0 + vx1) * dt_s;
+                    out.sample.z += 0.5 * (vz0 + vz1) * dt_s;
+                }
+                out.sample.vx = vx1;
+                out.sample.vz = vz1;
+            } else {
+                out.sample.x += vx0 * dt_s;
+                out.sample.z += vz0 * dt_s;
+                out.sample.vx = vx0;
+                out.sample.vz = vz0;
             }
-        } else {
-            let half_dt2 = 0.5 * dt_s * dt_s;
-            for _ in 0..steps {
-                out.sample.x += out.sample.vx * dt_s + out.ax * half_dt2;
-                out.sample.z += out.sample.vz * dt_s + out.az * half_dt2;
-                out.sample.vx += out.ax * dt_s;
-                out.sample.vz += out.az * dt_s;
-            }
+            clamp_extrapolation_displacement(out.anchor_x, out.anchor_z, &mut out.sample);
+            out.elapsed_steps = step_idx.saturating_add(1);
         }
         out
     }
@@ -537,9 +630,12 @@ impl PredictorKinematics {
             az,
             omega,
             a_tan,
+            anchor_x: decoded.x,
+            anchor_z: decoded.z,
             anchor_vx: decoded.vx,
             anchor_vz: decoded.vz,
             last_pose_tick: tick,
+            elapsed_steps: 0,
         }
     }
 
@@ -555,9 +651,12 @@ impl PredictorKinematics {
             az: 0.0,
             omega: 0.0,
             a_tan: 0.0,
+            anchor_x: sample.x,
+            anchor_z: sample.z,
             anchor_vx: sample.vx,
             anchor_vz: sample.vz,
             last_pose_tick: tick,
+            elapsed_steps: 0,
         }
     }
 }
@@ -2218,9 +2317,12 @@ mod tests {
             az: -0.4,
             omega: 0.0,
             a_tan: 0.0,
+            anchor_x: 10.0,
+            anchor_z: -20.0,
             anchor_vx: 3.5,
             anchor_vz: -1.25,
             last_pose_tick: 10,
+            elapsed_steps: 0,
         };
         let turning = PredictorKinematics {
             omega: 0.9,
