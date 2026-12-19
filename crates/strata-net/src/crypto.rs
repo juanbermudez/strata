@@ -1,7 +1,4 @@
 #[cfg(feature = "std")]
-extern crate std;
-
-#[cfg(feature = "std")]
 use alloc::boxed::Box;
 
 pub const KEY_LEN: usize = 32;

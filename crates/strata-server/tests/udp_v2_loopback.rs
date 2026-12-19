@@ -1088,7 +1088,7 @@ fn room_partition_relay_1_rx_4_tx_fanout_and_repair_damping() {
     let mut stats = relay.stats();
     for _ in 0..40 {
         stats = relay.stats();
-        if stats.rx_accepted >= 5 {
+        if stats.rx_accepted >= 5 && stats.repairs_damped >= 4 {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -1109,6 +1109,174 @@ fn room_partition_relay_1_rx_4_tx_fanout_and_repair_damping() {
     let count = relay.drain_received(&mut drained);
     assert_eq!(count, 5);
     assert!(drained.iter().all(|item| item.room_id == 3));
+
+    relay.stop();
+}
+
+#[test]
+fn room_partition_relay_cross_worker_move_removes_old_fanout_and_preserves_nonce() {
+    let config = RoomPartitionRelayConfig {
+        tx_workers: DEFAULT_TX_WORKERS,
+        ..RoomPartitionRelayConfig::default()
+    };
+    let mut relay = RoomPartitionRelay::start(config).expect("start relay");
+
+    let room_a = 0u64;
+    let room_b = 1u64;
+    let room_c = 5u64;
+    assert_ne!(relay.worker_for_room(room_a), relay.worker_for_room(room_b));
+    assert_eq!(relay.worker_for_room(room_b), relay.worker_for_room(room_c));
+
+    let psk = [0x44u8; 32];
+    let salt = [0x99u8; 16];
+    let moved_conn_id = 5100u32;
+    let sentinel_conn_id = 5101u32;
+    let keys = SessionKeys::from_psk(&psk, &salt, moved_conn_id);
+    let sentinel_keys = SessionKeys::from_psk(&psk, &salt, sentinel_conn_id);
+
+    let moved_sock = bind_loopback_client();
+    let sentinel_sock = bind_loopback_client();
+    let moved_addr = moved_sock.local_addr().expect("moved addr");
+    let sentinel_addr = sentinel_sock.local_addr().expect("sentinel addr");
+
+    relay
+        .register_peer(room_a, moved_conn_id, moved_addr, keys.clone())
+        .expect("register moved in room_a");
+    relay
+        .register_peer(room_a, sentinel_conn_id, sentinel_addr, sentinel_keys.clone())
+        .expect("register sentinel in room_a");
+
+    relay
+        .fanout_room(room_a, V2PacketKind::Bundle, b"room-a-initial".to_vec())
+        .expect("fanout room_a initial");
+
+    let mut recv_buf = [0u8; MAX_DATAGRAM_LEN + 16];
+    let mut plain = Vec::new();
+    let mut moved_win = PacketNumberWindow::new();
+    let mut sentinel_win = PacketNumberWindow::new();
+
+    let (n, _) = moved_sock.recv_from(&mut recv_buf).expect("moved recv initial");
+    let hdr = open_v2_datagram(
+        &recv_buf[..n],
+        NonceDirection::ServerToClient,
+        &keys.s2c,
+        &mut moved_win,
+        &mut plain,
+    )
+    .expect("open moved initial");
+    assert_eq!(hdr.pn, 1);
+    assert_eq!(plain, b"room-a-initial");
+
+    let (n, _) = sentinel_sock
+        .recv_from(&mut recv_buf)
+        .expect("sentinel recv initial");
+    open_v2_datagram(
+        &recv_buf[..n],
+        NonceDirection::ServerToClient,
+        &sentinel_keys.s2c,
+        &mut sentinel_win,
+        &mut plain,
+    )
+    .expect("open sentinel initial");
+    assert_eq!(plain, b"room-a-initial");
+
+    relay
+        .register_peer(room_b, moved_conn_id, moved_addr, keys.clone())
+        .expect("move peer to room_b on different worker");
+
+    relay
+        .fanout_room(room_a, V2PacketKind::Bundle, b"room-a-after-move".to_vec())
+        .expect("fanout room_a after move");
+    let (n, _) = sentinel_sock
+        .recv_from(&mut recv_buf)
+        .expect("sentinel recv after move");
+    open_v2_datagram(
+        &recv_buf[..n],
+        NonceDirection::ServerToClient,
+        &sentinel_keys.s2c,
+        &mut sentinel_win,
+        &mut plain,
+    )
+    .expect("open sentinel after move");
+    assert_eq!(plain, b"room-a-after-move");
+
+    relay
+        .fanout_room(room_b, V2PacketKind::Bundle, b"room-b-after-move".to_vec())
+        .expect("fanout room_b");
+    let (n, _) = moved_sock.recv_from(&mut recv_buf).expect("moved recv room_b");
+    let hdr = open_v2_datagram(
+        &recv_buf[..n],
+        NonceDirection::ServerToClient,
+        &keys.s2c,
+        &mut moved_win,
+        &mut plain,
+    )
+    .expect("open moved room_b");
+    assert_eq!(hdr.pn, 2);
+    assert_eq!(plain, b"room-b-after-move");
+
+    moved_sock
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .expect("short timeout");
+    assert!(
+        moved_sock.recv_from(&mut recv_buf).is_err(),
+        "moved peer must not receive stale fanout from old room"
+    );
+    moved_sock
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("restore timeout");
+
+    let stats_after_move = relay.stats();
+    assert_eq!(
+        stats_after_move.tx_packets_per_worker[relay.worker_for_room(room_a)],
+        3
+    );
+    assert_eq!(
+        stats_after_move.tx_packets_per_worker[relay.worker_for_room(room_b)],
+        1
+    );
+
+    relay
+        .register_peer(room_c, moved_conn_id, moved_addr, keys.clone())
+        .expect("re-register same worker with same keys");
+    relay
+        .fanout_room(room_c, V2PacketKind::Bundle, b"room-c-same-key".to_vec())
+        .expect("fanout room_c");
+    let (n, _) = moved_sock.recv_from(&mut recv_buf).expect("moved recv room_c");
+    let hdr = open_v2_datagram(
+        &recv_buf[..n],
+        NonceDirection::ServerToClient,
+        &keys.s2c,
+        &mut moved_win,
+        &mut plain,
+    )
+    .expect("open moved room_c");
+    assert_eq!(hdr.pn, 3);
+    assert_eq!(plain, b"room-c-same-key");
+
+    let new_salt = [0xAAu8; 16];
+    let new_keys = SessionKeys::from_psk(&psk, &new_salt, moved_conn_id);
+    assert_ne!(new_keys, keys);
+    relay
+        .register_peer(room_c, moved_conn_id, moved_addr, new_keys.clone())
+        .expect("re-register with new keys");
+    relay
+        .fanout_room(room_c, V2PacketKind::Bundle, b"room-c-rekeyed".to_vec())
+        .expect("fanout room_c rekeyed");
+    let (n, _) = moved_sock
+        .recv_from(&mut recv_buf)
+        .expect("moved recv rekeyed");
+    let mut new_win = PacketNumberWindow::new();
+    let hdr = open_v2_datagram(
+        &recv_buf[..n],
+        NonceDirection::ServerToClient,
+        &new_keys.s2c,
+        &mut new_win,
+        &mut plain,
+    )
+    .expect("open moved rekeyed");
+    assert_eq!(hdr.pn, 1);
+    assert_eq!(plain, b"room-c-rekeyed");
 
     relay.stop();
 }

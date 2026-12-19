@@ -931,9 +931,10 @@ impl SharedRelayCounters {
     }
 
     fn snapshot(&self) -> RoomPartitionRelayStats {
+        let rx_accepted = self.rx_accepted.load(Ordering::Acquire);
         RoomPartitionRelayStats {
             rx_received: self.rx_received.load(Ordering::Relaxed),
-            rx_accepted: self.rx_accepted.load(Ordering::Relaxed),
+            rx_accepted,
             rx_auth_failed: self.rx_auth_failed.load(Ordering::Relaxed),
             rx_unknown_conn: self.rx_unknown_conn.load(Ordering::Relaxed),
             rx_replay_rejected: self.rx_replay_rejected.load(Ordering::Relaxed),
@@ -996,11 +997,12 @@ enum TxCommand {
         addr: SocketAddr,
         keys: SessionKeys,
         tx_dir: NonceDirection,
+        initial_next_tx_pn: u64,
         ack: Option<SyncSender<()>>,
     },
     RemovePeer {
         conn_id: u32,
-        ack: Option<SyncSender<()>>,
+        ack: Option<SyncSender<Option<(SessionKeys, u64)>>>,
     },
     UpdatePeerAddr {
         conn_id: u32,
@@ -1076,6 +1078,7 @@ pub struct RoomPartitionRelay {
     tx_workers: usize,
     running: Arc<AtomicBool>,
     counters: Arc<SharedRelayCounters>,
+    peer_workers: Mutex<BTreeMap<u32, usize>>,
     rx_ctrl: Option<SyncSender<RxControl>>,
     tx_senders: Vec<SyncSender<TxCommand>>,
     rx_out: Mutex<Receiver<RelayReceivedDatagram>>,
@@ -1147,6 +1150,7 @@ impl RoomPartitionRelay {
             tx_workers,
             running,
             counters,
+            peer_workers: Mutex::new(BTreeMap::new()),
             rx_ctrl: Some(rx_ctrl_tx),
             tx_senders,
             rx_out: Mutex::new(rx_out_rx),
@@ -1208,7 +1212,36 @@ impl RoomPartitionRelay {
         rx_dir: NonceDirection,
         tx_dir: NonceDirection,
     ) -> io::Result<()> {
+        let mut peer_workers = match self.peer_workers.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let worker = self.worker_for_room(room_id);
+        let mut initial_next_tx_pn = 1u64;
+        if let Some(&prev_worker) = peer_workers.get(&conn_id) {
+            if prev_worker != worker {
+                let Some(prev_tx_sender) = self.tx_senders.get(prev_worker) else {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "relay stopped"));
+                };
+                let (rm_ack_tx, rm_ack_rx) = mpsc::sync_channel(1);
+                prev_tx_sender
+                    .send(TxCommand::RemovePeer {
+                        conn_id,
+                        ack: Some(rm_ack_tx),
+                    })
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tx worker stopped"))?;
+                let removed = rm_ack_rx
+                    .recv()
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tx worker closed"))?;
+                peer_workers.remove(&conn_id);
+                if let Some((prev_keys, prev_next_tx_pn)) = removed {
+                    if prev_keys == keys {
+                        initial_next_tx_pn = prev_next_tx_pn.max(1);
+                    }
+                }
+            }
+        }
+
         let Some(tx_sender) = self.tx_senders.get(worker) else {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "relay stopped"));
         };
@@ -1220,12 +1253,14 @@ impl RoomPartitionRelay {
                 addr,
                 keys: keys.clone(),
                 tx_dir,
+                initial_next_tx_pn,
                 ack: Some(tx_ack_tx),
             })
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tx worker stopped"))?;
         tx_ack_rx
             .recv()
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tx worker closed"))?;
+        peer_workers.insert(conn_id, worker);
 
         let (rx_ack_tx, rx_ack_rx) = mpsc::sync_channel(1);
         self.send_rx_ctrl(
@@ -1242,6 +1277,10 @@ impl RoomPartitionRelay {
     }
 
     pub fn remove_peer(&self, room_id: u64, conn_id: u32) -> io::Result<()> {
+        let mut peer_workers = match self.peer_workers.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let (rx_ack_tx, rx_ack_rx) = mpsc::sync_channel(1);
         self.send_rx_ctrl(
             RxControl::RemovePeer {
@@ -1250,7 +1289,9 @@ impl RoomPartitionRelay {
             },
             rx_ack_rx,
         )?;
-        let worker = self.worker_for_room(room_id);
+        let worker = peer_workers
+            .remove(&conn_id)
+            .unwrap_or_else(|| self.worker_for_room(room_id));
         let Some(tx_sender) = self.tx_senders.get(worker) else {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "relay stopped"));
         };
@@ -1263,6 +1304,7 @@ impl RoomPartitionRelay {
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tx worker stopped"))?;
         tx_ack_rx
             .recv()
+            .map(|_| ())
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tx worker closed"))
     }
 
@@ -1415,8 +1457,15 @@ fn run_tx_worker(
                 addr,
                 keys,
                 tx_dir,
+                initial_next_tx_pn,
                 ack,
             } => {
+                let mut next_tx_pn = initial_next_tx_pn.max(1);
+                if let Some(prev) = peers.get(&conn_id) {
+                    if prev.keys == keys {
+                        next_tx_pn = next_tx_pn.max(prev.next_tx_pn);
+                    }
+                }
                 if let Some(prev) = peers.insert(
                     conn_id,
                     TxPeerState {
@@ -1424,7 +1473,7 @@ fn run_tx_worker(
                         addr,
                         keys,
                         tx_dir,
-                        next_tx_pn: 1,
+                        next_tx_pn,
                     },
                 ) {
                     if prev.room_id != room_id {
@@ -1442,13 +1491,16 @@ fn run_tx_worker(
                 }
             }
             TxCommand::RemovePeer { conn_id, ack } => {
-                if let Some(prev) = peers.remove(&conn_id) {
+                let removed = if let Some(prev) = peers.remove(&conn_id) {
                     if let Some(members) = rooms.get_mut(&prev.room_id) {
                         members.retain(|&id| id != conn_id);
                     }
-                }
+                    Some((prev.keys, prev.next_tx_pn))
+                } else {
+                    None
+                };
                 if let Some(ack_tx) = ack {
-                    let _ = ack_tx.send(());
+                    let _ = ack_tx.send(removed);
                 }
             }
             TxCommand::UpdatePeerAddr { conn_id, addr } => {
@@ -1546,6 +1598,12 @@ fn run_rx_worker(
                     rx_dir,
                     ack,
                 } => {
+                    let rx_window = match peers.get(&conn_id) {
+                        Some(prev) if prev.keys == keys && prev.rx_dir == rx_dir => {
+                            prev.rx_window.clone()
+                        }
+                        _ => PacketNumberWindow::new(),
+                    };
                     peers.insert(
                         conn_id,
                         RxPeerState {
@@ -1553,7 +1611,7 @@ fn run_rx_worker(
                             addr,
                             keys,
                             rx_dir,
-                            rx_window: PacketNumberWindow::new(),
+                            rx_window,
                             repairs_this_tick: 0,
                             recent_repairs: BTreeMap::new(),
                         },
@@ -1646,16 +1704,23 @@ fn run_rx_worker(
                 Err(_) => continue,
             };
 
-            counters.rx_accepted.fetch_add(1, Ordering::Relaxed);
             let room_id = peer.room_id;
             let worker = tx_worker_for_room(room_id, tx_workers);
-            let migrated = peer.addr != from && (!was_initialized || header.pn > prev_highest);
-            if migrated {
-                peer.addr = from;
-                let _ = tx_senders[worker].try_send(TxCommand::UpdatePeerAddr {
+            let mut migrated = false;
+            if peer.addr != from && (!was_initialized || header.pn > prev_highest) {
+                match tx_senders[worker].try_send(TxCommand::UpdatePeerAddr {
                     conn_id,
                     addr: from,
-                });
+                }) {
+                    Ok(()) => {
+                        peer.addr = from;
+                        migrated = true;
+                    }
+                    Err(TrySendError::Full(_)) => {
+                        counters.tx_channel_drops.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(TrySendError::Disconnected(_)) => {}
+                }
             }
 
             match header.kind {
@@ -1727,6 +1792,7 @@ fn run_rx_worker(
                 header,
                 payload: plaintext.clone(),
             });
+            counters.rx_accepted.fetch_add(1, Ordering::Release);
         }
 
         if !did_work {
