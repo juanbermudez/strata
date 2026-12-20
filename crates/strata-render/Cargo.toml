@@ -5,6 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["native", "gltf-import", "image-codecs", "ktx2-zstd"]
+native = ["dep:pollster"]
+web = ["wgpu/webgpu", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys", "dep:js-sys", "dep:web-time"]
+gltf-import = ["dep:gltf"]
+image-codecs = ["dep:image", "image/png", "image/jpeg"]
+ktx2-zstd = ["dep:ruzstd"]
+
 [dependencies]
 strata-core.workspace = true
 strata-asset.workspace = true
@@ -13,7 +21,25 @@ wgpu.workspace = true
 glam = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
-gltf.workspace = true
-image.workspace = true
+gltf = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 bytemuck.workspace = true
-pollster.workspace = true
+pollster = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
+ktx2.workspace = true
+swash.workspace = true
+etagere.workspace = true
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+web-time = { workspace = true, optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+wgpu = { workspace = true, features = ["metal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { workspace = true, features = ["dx12"] }
+
+[dev-dependencies]
+syn = { version = "=2.0.119", features = ["full", "visit"] }

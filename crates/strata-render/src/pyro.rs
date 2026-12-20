@@ -1,17 +1,28 @@
 //! Procedural 6-point directional lightmap (`RLT` + `BBF`) and blackbody emission (`Fire`)
 //! flipbook synthesizer used as a self-contained fallback when custom pyro sheets are not bound.
-use image::{Rgba, RgbaImage};
+use crate::Pixels;
+#[cfg(feature = "image-codecs")]
+use image::RgbaImage;
 
 pub const FALLBACK_PYRO_COLS: u32 = 4;
 pub const FALLBACK_PYRO_ROWS: u32 = 4;
 const CELL_PX: u32 = 48;
 
+#[cfg(feature = "image-codecs")]
 pub struct ProceduralPyroSheets {
     pub explo_rlt: RgbaImage,
     pub explo_bbf: RgbaImage,
     pub explo_fire: RgbaImage,
     pub smoke_rlt: RgbaImage,
     pub smoke_bbf: RgbaImage,
+}
+
+pub(crate) struct ProceduralPyroPixels {
+    pub explo_rlt: Pixels,
+    pub explo_bbf: Pixels,
+    pub explo_fire: Pixels,
+    pub smoke_rlt: Pixels,
+    pub smoke_bbf: Pixels,
 }
 
 #[inline]
@@ -110,18 +121,30 @@ fn cloud_field(px: f32, py: f32, t: f32, is_smoke: bool, seed: u32) -> (f32, f32
     (thickness, alpha, heat)
 }
 
+#[cfg(feature = "image-codecs")]
 pub fn generate_fallback_sheets() -> ProceduralPyroSheets {
+    let sheets = generate_fallback_pixels();
+    ProceduralPyroSheets {
+        explo_rlt: sheets.explo_rlt.into_rgba_image(),
+        explo_bbf: sheets.explo_bbf.into_rgba_image(),
+        explo_fire: sheets.explo_fire.into_rgba_image(),
+        smoke_rlt: sheets.smoke_rlt.into_rgba_image(),
+        smoke_bbf: sheets.smoke_bbf.into_rgba_image(),
+    }
+}
+
+pub(crate) fn generate_fallback_pixels() -> ProceduralPyroPixels {
     let w = FALLBACK_PYRO_COLS * CELL_PX;
     let h = FALLBACK_PYRO_ROWS * CELL_PX;
     let total = (FALLBACK_PYRO_COLS * FALLBACK_PYRO_ROWS)
         .saturating_sub(1)
         .max(1) as f32;
 
-    let mut explo_rlt = RgbaImage::new(w, h);
-    let mut explo_bbf = RgbaImage::new(w, h);
-    let mut explo_fire = RgbaImage::new(w, h);
-    let mut smoke_rlt = RgbaImage::new(w, h);
-    let mut smoke_bbf = RgbaImage::new(w, h);
+    let mut explo_rlt = Pixels::new(w, h);
+    let mut explo_bbf = Pixels::new(w, h);
+    let mut explo_fire = Pixels::new(w, h);
+    let mut smoke_rlt = Pixels::new(w, h);
+    let mut smoke_bbf = Pixels::new(w, h);
 
     let step = 2.0 / CELL_PX as f32;
 
@@ -167,8 +190,8 @@ pub fn generate_fallback_sheets() -> ProceduralPyroSheets {
                         let front_lit = (0.18 + 0.82 * th.sqrt()).clamp(0.08, 1.0);
 
                         let a = to_u8(alpha);
-                        let rlt_px = Rgba([to_u8(right_lit), to_u8(left_lit), to_u8(top_lit), a]);
-                        let bbf_px = Rgba([to_u8(bottom_lit), to_u8(back_trans), to_u8(front_lit), a]);
+                        let rlt_px = [to_u8(right_lit), to_u8(left_lit), to_u8(top_lit), a];
+                        let bbf_px = [to_u8(bottom_lit), to_u8(back_trans), to_u8(front_lit), a];
 
                         if is_smoke {
                             smoke_rlt.put_pixel(gx, gy, rlt_px);
@@ -177,7 +200,7 @@ pub fn generate_fallback_sheets() -> ProceduralPyroSheets {
                             explo_rlt.put_pixel(gx, gy, rlt_px);
                             explo_bbf.put_pixel(gx, gy, bbf_px);
                             let fire_b = to_u8(heat);
-                            explo_fire.put_pixel(gx, gy, Rgba([fire_b, fire_b, fire_b, a]));
+                            explo_fire.put_pixel(gx, gy, [fire_b, fire_b, fire_b, a]);
                         }
                     }
                 }
@@ -185,7 +208,7 @@ pub fn generate_fallback_sheets() -> ProceduralPyroSheets {
         }
     }
 
-    ProceduralPyroSheets {
+    ProceduralPyroPixels {
         explo_rlt,
         explo_bbf,
         explo_fire,

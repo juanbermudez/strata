@@ -19,7 +19,11 @@ pub mod ibl;
 pub mod meshlet;
 pub mod organic;
 pub mod pipeline;
+pub mod pixels;
+pub use pixels::Pixels;
 mod pyro;
+#[cfg(feature = "image-codecs")]
+pub use pyro::{generate_fallback_sheets, ProceduralPyroSheets};
 pub mod ui_style;
 mod ui_texture;
 pub mod vfx;
@@ -34,7 +38,9 @@ pub mod shading;
 pub use device::{GpuRecoveryState, RenderScaleConfig, RenderTelemetry, WgpuRenderer};
 pub use effects::*;
 use glam::{Mat4, Vec3};
-pub use graph::ui_sdf::{compile_strata_ui_draw_list, measure_ui_sdf_gpu_ms, UiGpuTimingSample};
+pub use graph::ui_sdf::{compile_strata_ui_draw_list, UiGpuTimingSample};
+#[cfg(feature = "native")]
+pub use graph::ui_sdf::measure_ui_sdf_gpu_ms;
 pub use graph::{compute_shadow_cascades, ShadowCascades};
 pub use strata_asset::abi::{
     GroomVertex16B, MorphDelta16B, MorphTargetScale16B, OrganicDraw64, OrganicMat256B, SkinBatch48,

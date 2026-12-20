@@ -22,13 +22,13 @@ strata-net.workspace = true
 strata-world.workspace = true
 strata-observe.workspace = true
 strata-spec.workspace = true
-strata-app.workspace = true
-strata-render.workspace = true
+strata-app = { workspace = true, features = ["native", "vector-ui-cpu"] }
+strata-render = { workspace = true, features = ["native", "gltf-import", "image-codecs", "ktx2-zstd"] }
 strata-anim.workspace = true
 strata-guest.workspace = true
 strata-mind.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
-image.workspace = true
+image = { workspace = true, features = ["png", "jpeg"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["std"] }

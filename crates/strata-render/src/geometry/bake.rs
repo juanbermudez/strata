@@ -1,3 +1,4 @@
+use crate::Pixels;
 use glam::Vec3;
 use image::{Rgba, RgbaImage};
 
@@ -8,10 +9,21 @@ pub fn bake_normal_mrao_from_albedo(
     metallic: f32,
 ) -> (RgbaImage, RgbaImage) {
     let (w, h) = src.dimensions();
-    let mut normal = RgbaImage::new(w, h);
+    let (normal, mrao) = bake_normal_mrao(src.as_raw(), w, h, strength, metallic);
+    (normal.into_rgba_image(), mrao.into_rgba_image())
+}
+
+fn bake_normal_mrao(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    strength: f32,
+    metallic: f32,
+) -> (Pixels, Pixels) {
+    let mut normal = Pixels::new(w, h);
     let mut mrao = normal.clone();
-    let heights: Vec<f32> = src
-        .pixels()
+    let heights: Vec<f32> = rgba[..normal.as_bytes().len()]
+        .chunks_exact(4)
         .map(|p| {
             let c = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) / 255.;
             (c * c).dot(Vec3::new(0.2126, 0.7152, 0.0722))
@@ -33,18 +45,18 @@ pub fn bake_normal_mrao_from_albedo(
                 / 16.;
             let n = Vec3::new(-strength * gx, -strength * gy, 1.).normalize() * 0.5 + 0.5;
             let byte = |x: f32| (x.clamp(0., 1.) * 255.).round() as u8;
-            normal.put_pixel(x, y, Rgba([byte(n.x), byte(n.y), byte(n.z), 255]));
+            normal.put_pixel(x, y, [byte(n.x), byte(n.y), byte(n.z), 255]);
             let center = s(0, 0);
             let cavity = ((s(-1, 0) + s(1, 0) + s(0, -1) + s(0, 1)) * 0.25 - center).max(0.);
             mrao.put_pixel(
                 x,
                 y,
-                Rgba([
+                [
                     byte(metallic),
                     byte(0.32 + 0.46 * (1. - center)),
                     byte(1. - cavity * 2.),
                     byte(center),
-                ]),
+                ],
             );
         }
     }
@@ -56,8 +68,8 @@ fn hash(x: u32, y: u32, seed: u32) -> f32 {
     (h ^ (h >> 15)) as f32 / u32::MAX as f32
 }
 pub fn tileable_noise_lut() -> RgbaImage {
-    RgbaImage::from_fn(256, 256, |x, y| {
-        Rgba(std::array::from_fn(|channel| {
+    Pixels::from_fn(256, 256, |x, y| {
+        std::array::from_fn(|channel| {
             let mut value = 0.;
             let mut weight = 0.5;
             for octave in 0..5 {
@@ -81,8 +93,9 @@ pub fn tileable_noise_lut() -> RgbaImage {
                 weight *= 0.5;
             }
             (255. * value / 0.96875) as u8
-        }))
+        })
     })
+    .into_rgba_image()
 }
 /// Every mip is packed independently with extruded gutters.
 pub struct HeroAtlas {
@@ -133,19 +146,19 @@ impl HeroAtlas {
         let mut levels = Vec::new();
         for level in 0..=padding.ilog2() {
             let (s, p) = (size >> level, padding >> level);
-            let mut atlas = RgbaImage::new(extent >> level, extent >> level);
+            let mut atlas = Pixels::new(extent >> level, extent >> level);
             for (i, tile) in associated.iter().enumerate() {
                 let filtered =
                     image::imageops::resize(tile, s, s, image::imageops::FilterType::Triangle);
-                let tex = RgbaImage::from_fn(s, s, |x, y| {
+                let tex = Pixels::from_fn(s, s, |x, y| {
                     let p = filtered.get_pixel(x, y);
                     let a = p[3].max(1e-8);
-                    Rgba([
+                    [
                         (p[0] / a).round() as u8,
                         (p[1] / a).round() as u8,
                         (p[2] / a).round() as u8,
                         (255. * p[3]).round() as u8,
-                    ])
+                    ]
                 });
                 let step = s + p * 2;
                 for y in 0..step {
@@ -153,7 +166,7 @@ impl HeroAtlas {
                         atlas.put_pixel(
                             (i % side) as u32 * step + x,
                             (i / side) as u32 * step + y,
-                            *tex.get_pixel(
+                            tex.get_pixel(
                                 x.saturating_sub(p).min(s - 1),
                                 y.saturating_sub(p).min(s - 1),
                             ),
@@ -161,7 +174,7 @@ impl HeroAtlas {
                     }
                 }
             }
-            levels.push(atlas);
+            levels.push(atlas.into_rgba_image());
         }
         Ok(Self { levels, rects })
     }

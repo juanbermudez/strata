@@ -8,8 +8,11 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Instant,
 };
+#[cfg(not(all(target_arch = "wasm32", feature = "web")))]
+use std::time::Instant;
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+use web_time::Instant;
 use wgpu::{self as gpu, util::DeviceExt};
 
 /// Controls decoupled internal 3D scene resolution, MSAA sample count, and optional
@@ -97,7 +100,13 @@ pub struct FrameTarget {
     size: [u32; 2],
 }
 
-pub struct FrameFence(gpu::SubmissionIndex);
+pub struct FrameFence(#[cfg(feature = "native")] gpu::SubmissionIndex);
+
+/// A submitted linear RGBA16F capture. Mapped rows include copy alignment padding.
+pub struct LinearFrameReadback {
+    pub buffer: gpu::Buffer,
+    pub bytes_per_row: u32,
+}
 
 pub struct WgpuRenderer {
     pub adapter: gpu::AdapterInfo,
@@ -189,6 +198,7 @@ impl WgpuRenderer {
             submission: Default::default(),
         })
     }
+    #[cfg(feature = "native")]
     pub fn open() -> Result<Self, String> {
         pollster::block_on(Self::new())
     }
@@ -226,7 +236,12 @@ impl WgpuRenderer {
             GpuRecoveryState::Lost
         }
     }
+    #[cfg(feature = "native")]
     pub fn recover(&mut self) -> Result<(), String> {
+        pollster::block_on(self.recover_async())
+    }
+
+    pub async fn recover_async(&mut self) -> Result<(), String> {
         match self.recovery_state() {
             GpuRecoveryState::Ready => return Ok(()),
             GpuRecoveryState::Exhausted => return Err("device recovery exhausted".into()),
@@ -235,14 +250,17 @@ impl WgpuRenderer {
         self.attempts += 1;
         let required_features = self.physical.features()
             & (gpu::Features::RG11B10UFLOAT_RENDERABLE | gpu::Features::TIMESTAMP_QUERY);
-        let (d, q) = pollster::block_on(self.physical.request_device(
-            &gpu::DeviceDescriptor {
-                required_features,
-                ..Default::default()
-            },
-            None,
-        ))
-        .map_err(|e| e.to_string())?;
+        let (d, q) = self
+            .physical
+            .request_device(
+                &gpu::DeviceDescriptor {
+                    required_features,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
         let samples = resolve_sample_count(&self.physical, self.scale_config.msaa_samples);
         let graph = self.graph.restore(&d, &q, samples)?;
         let pipeline = make_pipeline(&d, FORMAT);
@@ -315,13 +333,26 @@ impl WgpuRenderer {
         )
     }
 
+    #[cfg(feature = "image-codecs")]
     pub fn register_texture(
         &mut self,
         image: image::RgbaImage,
         srgb: bool,
     ) -> Result<TextureHandle, String> {
+        self.register_pixels(image.into(), srgb)
+    }
+
+    pub fn register_pixels(&mut self, pixels: Pixels, srgb: bool) -> Result<TextureHandle, String> {
         self.graph
-            .register_texture(&self.device, &self.queue, image, srgb)
+            .register_texture(&self.device, &self.queue, pixels, srgb)
+    }
+
+    pub fn register_pixel_mips(
+        &mut self,
+        levels: Vec<Pixels>,
+        srgb: bool,
+    ) -> Result<TextureHandle, String> {
+        self.graph.register_mips(&self.device, &self.queue, levels, srgb)
     }
 
     /// Decode a 32-bit Radiance RGBE `.hdr` panorama and upload it to the GPU as
@@ -412,7 +443,7 @@ impl WgpuRenderer {
         premul_rgba: &[u8],
     ) -> Result<TextureHandle, String> {
         let image = Graph::ui_image(&self.device, width, height, premul_rgba)?;
-        self.register_texture(image, true)
+        self.register_pixels(image, true)
     }
 
     /// Refresh a single-level sRGB texture from rasterizer bytes. Same-size updates
@@ -458,21 +489,25 @@ impl WgpuRenderer {
         self.graph.ui_texture_style(handle)
     }
 
+    #[cfg(feature = "image-codecs")]
     pub fn register_atlas(
         &mut self,
         atlas: geometry::HeroAtlas,
         srgb: bool,
     ) -> Result<TextureHandle, String> {
-        self.graph
-            .register_mips(&self.device, &self.queue, atlas.levels, srgb)
+        self.register_pixel_mips(atlas.levels.into_iter().map(Pixels::from).collect(), srgb)
     }
+    #[cfg(feature = "image-codecs")]
     pub fn update_texture(
         &mut self,
         id: TextureHandle,
         image: image::RgbaImage,
     ) -> Result<(), String> {
+        self.update_pixels(id, image.into())
+    }
+    pub fn update_pixels(&mut self, id: TextureHandle, pixels: Pixels) -> Result<(), String> {
         self.graph
-            .update_texture(&self.device, &self.queue, id, image)
+            .update_texture(&self.device, &self.queue, id, pixels)
     }
     pub fn register_material(&mut self, m: MaterialDesc) -> Result<MaterialHandle, String> {
         self.graph.register_material(&self.device, m)
@@ -480,13 +515,23 @@ impl WgpuRenderer {
 
     /// Register an immutable response texture: straight RGB (`srgb` describes RGB only) plus
     /// linear susceptibility in alpha, with a full independent-channel box mip chain.
+    #[cfg(feature = "image-codecs")]
     pub fn register_response_texture(
         &mut self,
         image: image::RgbaImage,
         srgb: bool,
     ) -> Result<TextureHandle, String> {
+        self.register_response_pixels(image.into(), srgb)
+    }
+
+    /// Register raw RGBA8 response pixels and generate independent-channel mips.
+    pub fn register_response_pixels(
+        &mut self,
+        pixels: Pixels,
+        srgb: bool,
+    ) -> Result<TextureHandle, String> {
         self.graph
-            .register_response_texture(&self.device, &self.queue, image, srgb)
+            .register_response_texture(&self.device, &self.queue, pixels, srgb)
     }
 
     /// Register a material whose `emissive` response texture and pose damage/wear reveal an
@@ -515,10 +560,12 @@ impl WgpuRenderer {
     ) -> Result<(), String> {
         self.graph.update_vertices(&self.queue, id, first, vertices)
     }
+    #[cfg(all(feature = "gltf-import", feature = "image-codecs"))]
     pub fn register_glb(&mut self, bytes: &[u8]) -> Result<Vec<MeshHandle>, String> {
         self.register_scene(geometry::load_glb_bytes(bytes)?)
     }
 
+    #[cfg(all(feature = "gltf-import", feature = "image-codecs"))]
     pub fn register_scene(
         &mut self,
         scene: geometry::ImportedScene,
@@ -634,6 +681,7 @@ impl WgpuRenderer {
         ))
     }
     /// Run a batch with wgpu validation errors returned to the caller.
+    #[cfg(feature = "native")]
     pub fn validated<T>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<T, String>,
@@ -702,16 +750,19 @@ impl WgpuRenderer {
             FORMAT,
             &self.pipeline,
         )?;
-        let fence = FrameFence(self.queue.submit(Some(enc.finish())));
+        let _submission = self.queue.submit(Some(enc.finish()));
+        let fence = FrameFence(#[cfg(feature = "native")] _submission);
         self.record(start, counts, scene_size, target.size);
         Ok(fence)
     }
 
+    #[cfg(feature = "native")]
     pub fn wait_frame(&self, fence: FrameFence) {
         self.device
             .poll(gpu::Maintain::WaitForSubmissionIndex(fence.0));
     }
 
+    #[cfg(feature = "native")]
     pub fn render_offscreen_rgba(
         &self,
         frame: &FramePacket,
@@ -722,6 +773,7 @@ impl WgpuRenderer {
     }
 
     /// Offscreen sRGB readback with an explicit borrowed UI composition.
+    #[cfg(feature = "native")]
     pub fn render_offscreen_rgba_with_ui(
         &self,
         frame: &FramePacket<'_>,
@@ -814,8 +866,9 @@ impl WgpuRenderer {
         Ok(pixels)
     }
     /// Benchmark `warmup + frames` offscreen encodes, recording GPU frame
-    /// duration via `TIMESTAMP_QUERY_INSIDE_ENCODERS` when available or
-    /// per-submission GPU completion wait otherwise.
+    /// duration via render-pass timestamps when available or a per-submission
+    /// GPU completion wait otherwise.
+    #[cfg(feature = "native")]
     pub fn benchmark_frame_gpu_ms(
         &self,
         frame: &FramePacket<'_>,
@@ -825,31 +878,11 @@ impl WgpuRenderer {
         frames: usize,
     ) -> Result<(Vec<f64>, &'static str, RenderTelemetry), String> {
         let _serial = self.submission.lock().unwrap();
-        let texture = self.device.create_texture(&gpu::TextureDescriptor {
-            label: Some("rigid_ab_color"),
-            size: gpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: gpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        let has_ts = self
-            .device
-            .features()
-            .contains(gpu::Features::TIMESTAMP_QUERY)
-            && self
-                .device
-                .features()
-                .contains(gpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        let target = self.create_frame_target(width, height)?;
+        let has_ts = self.device.features().contains(gpu::Features::TIMESTAMP_QUERY);
         let period_ns = f64::from(self.queue.get_timestamp_period());
         let ts = has_ts.then(|| {
+            let marker = self.create_frame_target(1, 1).expect("1x1 marker target");
             let query_set = self.device.create_query_set(&gpu::QuerySetDescriptor {
                 label: Some("rigid_ab_ts"),
                 ty: gpu::QueryType::Timestamp,
@@ -867,7 +900,7 @@ impl WgpuRenderer {
                 usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
-            (query_set, resolve_buf, readback_buf)
+            (marker, query_set, resolve_buf, readback_buf)
         });
         let mut last_counts = Counts::default();
         let mut last_scene = [0u32; 2];
@@ -876,27 +909,27 @@ impl WgpuRenderer {
         for i in 0..(warmup + frames) {
             let start = Instant::now();
             let mut enc = self.device.create_command_encoder(&Default::default());
-            if let Some((qs, _, _)) = &ts {
-                enc.write_timestamp(qs, 0);
+            if let Some((marker, qs, _, _)) = &ts {
+                timestamp_marker(&mut enc, &marker.view, qs, None, Some(0));
             }
             let (counts, scene_size) = self.encode(
                 &mut enc,
                 frame,
                 &UiComposition::default(),
                 surface_size,
-                &view,
+                &target.view,
                 FORMAT,
                 &self.pipeline,
             )?;
-            if let Some((qs, rb, rd)) = &ts {
-                enc.write_timestamp(qs, 1);
+            if let Some((marker, qs, rb, rd)) = &ts {
+                timestamp_marker(&mut enc, &marker.view, qs, Some(1), None);
                 enc.resolve_query_set(qs, 0..2, rb, 0);
                 enc.copy_buffer_to_buffer(rb, 0, rd, 0, 16);
             }
             let sub = self.queue.submit(Some(enc.finish()));
             last_counts = counts;
             last_scene = scene_size;
-            if let Some((_, _, rd)) = &ts {
+            if let Some((_, _, _, rd)) = &ts {
                 let slice = rd.slice(..);
                 let (tx, rx) = std::sync::mpsc::channel();
                 slice.map_async(gpu::MapMode::Read, move |r| {
@@ -912,7 +945,10 @@ impl WgpuRenderer {
                 drop(raw);
                 rd.unmap();
                 if i >= warmup {
-                    let delta = t1.wrapping_sub(t0) as f64;
+                    if t0 == 0 || t1 <= t0 {
+                        return Err(format!("invalid GPU timestamps: {t0}, {t1}"));
+                    }
+                    let delta = (t1 - t0) as f64;
                     samples.push((delta * period_ns) / 1_000_000.0);
                 }
             } else {
@@ -924,22 +960,32 @@ impl WgpuRenderer {
         }
         self.record(Instant::now(), last_counts, last_scene, surface_size);
         let source = if has_ts {
-            "timestamp_query_inside_encoders"
+            "timestamp_query_pass_boundaries"
         } else {
             "submit_wait_ms"
         };
         Ok((samples, source, self.telemetry()))
     }
-    /// Linear float capture of a transmission diagnostic frame (`frame.diagnostic_exterior`
-    /// must be `Some`): native-size RGBA, top-left row-major, values above 1 retained.
-    pub fn render_offscreen_linear_rgba16f(
+    /// Submit a linear RGBA16F diagnostic capture for asynchronous buffer mapping.
+    pub fn submit_linear_frame_readback(
         &self,
         frame: &FramePacket<'_>,
         width: u32,
         height: u32,
-    ) -> Result<Vec<[f32; 4]>, String> {
+    ) -> Result<LinearFrameReadback, String> {
         let _serial = self.submission.lock().unwrap();
         let start = Instant::now();
+        let (readback, counts, scene_size) = self.encode_linear_readback(frame, width, height)?;
+        self.record(start, counts, scene_size, [width, height]);
+        Ok(readback)
+    }
+
+    fn encode_linear_readback(
+        &self,
+        frame: &FramePacket<'_>,
+        width: u32,
+        height: u32,
+    ) -> Result<(LinearFrameReadback, Counts, [u32; 2]), String> {
         if frame.diagnostic_exterior.is_none() {
             return Err("linear float readback requires a diagnostic exterior".into());
         }
@@ -966,7 +1012,7 @@ impl WgpuRenderer {
         }
         let surface_size = [width, height];
         let scene_size = self.scale_config.compute_scene_size(surface_size);
-        let out = self.device.create_buffer(&gpu::BufferDescriptor {
+        let buffer = self.device.create_buffer(&gpu::BufferDescriptor {
             label: Some("linear readback"),
             size: buffer_size,
             usage: gpu::BufferUsages::MAP_READ | gpu::BufferUsages::COPY_DST,
@@ -986,7 +1032,7 @@ impl WgpuRenderer {
         enc.copy_texture_to_buffer(
             texture.as_image_copy(),
             gpu::TexelCopyBufferInfo {
-                buffer: &out,
+                buffer: &buffer,
                 layout: gpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(pitch),
@@ -1000,7 +1046,29 @@ impl WgpuRenderer {
             },
         );
         self.queue.submit(Some(enc.finish()));
-        let slice = out.slice(..);
+        Ok((
+            LinearFrameReadback {
+                buffer,
+                bytes_per_row: pitch,
+            },
+            counts,
+            scene_size,
+        ))
+    }
+
+    /// Linear float capture of a transmission diagnostic frame (`frame.diagnostic_exterior`
+    /// must be `Some`): native-size RGBA, top-left row-major, values above 1 retained.
+    #[cfg(feature = "native")]
+    pub fn render_offscreen_linear_rgba16f(
+        &self,
+        frame: &FramePacket<'_>,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<[f32; 4]>, String> {
+        let _serial = self.submission.lock().unwrap();
+        let start = Instant::now();
+        let (readback, counts, scene_size) = self.encode_linear_readback(frame, width, height)?;
+        let slice = readback.buffer.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(gpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -1012,7 +1080,7 @@ impl WgpuRenderer {
         let data = slice.get_mapped_range();
         let row_bytes = width as usize * 8;
         let mut pixels = Vec::with_capacity(width as usize * height as usize);
-        for padded_row in data.chunks_exact(pitch as usize) {
+        for padded_row in data.chunks_exact(readback.bytes_per_row as usize) {
             for texel in padded_row[..row_bytes].chunks_exact(8) {
                 pixels.push(std::array::from_fn(|c| {
                     f16_to_f32(u16::from_le_bytes([texel[2 * c], texel[2 * c + 1]]))
@@ -1020,8 +1088,8 @@ impl WgpuRenderer {
             }
         }
         drop(data);
-        out.unmap();
-        self.record(start, counts, scene_size, surface_size);
+        readback.buffer.unmap();
+        self.record(start, counts, scene_size, [width, height]);
         Ok(pixels)
     }
 
@@ -1091,7 +1159,12 @@ impl WgpuRenderer {
         f: &FramePacket<'_>,
         ui: &UiComposition<'_>,
     ) -> Result<(), String> {
+        #[cfg(feature = "native")]
         self.recover()?;
+        #[cfg(not(feature = "native"))]
+        if self.recovery_state() != GpuRecoveryState::Ready {
+            return Err("device lost; call recover_async".into());
+        }
         let start = Instant::now();
         let s = self.surface.as_ref().ok_or("surface not attached")?;
         if !s.visible {
@@ -1124,6 +1197,7 @@ impl WgpuRenderer {
         Ok(())
     }
 }
+#[cfg(feature = "native")]
 impl RendererBackend for WgpuRenderer {
     fn render(&self, f: &FramePacket, w: u32, h: u32) -> Result<Vec<u8>, String> {
         self.render_offscreen_rgba(f, w, h)
@@ -1163,6 +1237,7 @@ pub struct WindowSurface {
     pub renderer: WgpuRenderer,
 }
 impl WindowSurface {
+    #[cfg(feature = "native")]
     pub fn open(
         window: impl Into<gpu::SurfaceTarget<'static>>,
         width: u32,
@@ -1180,6 +1255,7 @@ impl WindowSurface {
     }
 }
 /// IEEE binary16 to f32, including subnormals, infinities and NaN.
+#[cfg(feature = "native")]
 fn f16_to_f32(h: u16) -> f32 {
     let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = (h >> 10) & 0x1f;
@@ -1190,6 +1266,33 @@ fn f16_to_f32(h: u16) -> f32 {
         31 => f32::NAN,
         e => (1.0 + frac / 1024.0) * (2.0f32).powi(i32::from(e) - 15),
     }
+}
+
+#[cfg(feature = "native")]
+fn timestamp_marker(
+    encoder: &mut gpu::CommandEncoder,
+    view: &gpu::TextureView,
+    query_set: &gpu::QuerySet,
+    beginning_of_pass_write_index: Option<u32>,
+    end_of_pass_write_index: Option<u32>,
+) {
+    let _pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+        label: Some("frame timestamp marker"),
+        color_attachments: &[Some(gpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: gpu::Operations {
+                load: gpu::LoadOp::Clear(gpu::Color::BLACK),
+                store: gpu::StoreOp::Discard,
+            },
+        })],
+        timestamp_writes: Some(gpu::RenderPassTimestampWrites {
+            query_set,
+            beginning_of_pass_write_index,
+            end_of_pass_write_index,
+        }),
+        ..Default::default()
+    });
 }
 
 fn make_pipeline(device: &gpu::Device, format: gpu::TextureFormat) -> gpu::RenderPipeline {
@@ -1313,6 +1416,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "native", feature = "image-codecs"))]
     fn lost_device_restores_registered_geometry() {
         let mut gpu = WgpuRenderer::open().unwrap();
         assert_eq!(
@@ -1379,6 +1483,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "native", feature = "image-codecs"))]
     fn lost_device_restores_decal_atlas_and_pyro_flipbooks() {
         let mut gpu = WgpuRenderer::open().unwrap();
         let tex_a = gpu
@@ -1472,6 +1577,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "native", feature = "image-codecs"))]
     fn lost_device_restores_response_materials_and_ordered_ui() {
         let mut gpu = WgpuRenderer::open().unwrap();
         let mask = gpu
