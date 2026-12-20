@@ -43,7 +43,6 @@ fn line_matrix(line: &UiLine2D, surface_size: [u32; 2]) -> Option<Mat4> {
     if !line.thickness_px.is_finite() || line.thickness_px <= 0. {
         return None;
     }
-    // Each column spans half a quad axis. Rotate the perpendicular in pixel space.
     let along = delta * ndc;
     let across = -unit.perp() * line.thickness_px / pixels * ndc;
     let center = (start + end - Vec2::ONE) * ndc;
@@ -172,7 +171,7 @@ impl Graph {
         }
         Ok(())
     }
-    fn frame(
+    fn ibl_frame_binding(
         &self,
         d: &g::Device,
         u: &Uniform,
@@ -185,18 +184,16 @@ impl Graph {
             std::slice::from_ref(u),
             g::BufferUsages::UNIFORM,
         );
-        bind(
+        crate::ibl::bind_frame_sky(
             d,
-            &self.layouts.frame,
-            &[
-                buf.as_entire_binding(),
-                view(panorama),
-                g::BindingResource::Sampler(if equirect {
-                    &self.equirect
-                } else {
-                    &self.clamp
-                }),
-            ],
+            &self.layouts.frame_sky,
+            &buf,
+            panorama,
+            if equirect {
+                &self.equirect
+            } else {
+                &self.clamp
+            },
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -208,7 +205,7 @@ impl Graph {
         texture: TextureHandle,
         equirect: bool,
         bytes: &[u8],
-    ) -> g::BindGroup {
+    ) -> FrameGroups {
         let texture = &self.textures[texture.0].view;
         let mut bindings = self.bindings.lock().unwrap();
         if bindings.len() <= slot {
@@ -221,7 +218,7 @@ impl Graph {
                     q.write_buffer(&b.uniform, 0, bytes);
                     b.bytes.copy_from_slice(bytes);
                 }
-                return b.group.clone();
+                return b.groups.clone();
             }
         }
         let uniform = upload(
@@ -230,27 +227,30 @@ impl Graph {
             bytes,
             g::BufferUsages::UNIFORM | g::BufferUsages::COPY_DST,
         );
-        let group = bind(
+        let mesh_group = bind(d, &self.layouts.frame_mesh, &[uniform.as_entire_binding()]);
+        let sky_group = crate::ibl::bind_frame_sky(
             d,
-            &self.layouts.frame,
-            &[
-                uniform.as_entire_binding(),
-                view(texture),
-                g::BindingResource::Sampler(if equirect {
-                    &self.equirect
-                } else {
-                    &self.clamp
-                }),
-            ],
+            &self.layouts.frame_sky,
+            &uniform,
+            texture,
+            if equirect {
+                &self.equirect
+            } else {
+                &self.clamp
+            },
         );
+        let groups = FrameGroups {
+            mesh_group,
+            sky_group,
+        };
         *entry = Some(FrameBinding {
             texture: texture.clone(),
             equirect,
             uniform,
-            group: group.clone(),
+            groups: groups.clone(),
             bytes: bytes.to_vec(),
         });
-        group
+        groups
     }
     #[allow(clippy::too_many_arguments)]
     fn scene(
@@ -525,7 +525,7 @@ impl Graph {
                 .max(Vec3::ZERO);
         q.write_buffer(&env.sh, 0, bytemuck::cast_slice(&coeff));
         if env.key.is_none() {
-            let b = self.frame(d, &u, panorama, is_hdr);
+            let b = self.ibl_frame_binding(d, &u, panorama, is_hdr);
             let mut p = begin(e, "integrate reflectance", &color(&env.brdf, CLEAR), None);
             p.set_pipeline(&self.p.integrate);
             p.set_bind_group(0, &b, &[]);
@@ -536,7 +536,7 @@ impl Graph {
                 let mut u = u;
                 u.misc[1] = face as f32;
                 u.misc[2] = mip as f32 / 5.;
-                let b = self.frame(d, &u, panorama, is_hdr);
+                let b = self.ibl_frame_binding(d, &u, panorama, is_hdr);
                 let dest = subview(&env.cube, mip, face);
                 let mut p = begin(e, "prefilter environment", &color(&dest, CLEAR), None);
                 p.set_pipeline(&self.p.prefilter);
@@ -819,7 +819,6 @@ impl Graph {
         };
         let (sky_texture, sky_equirect, sky_pano_mode, plate_aspect) = self.sky_source(f);
 
-        // Temporal auto-exposure ping-pong state (zero overhead & bit-deterministic when auto_exposure == 0).
         let auto_exp_active = f.optics.auto_exposure > 0.0001
             && matches!(
                 f.optics.mode,
@@ -947,7 +946,6 @@ impl Graph {
         let ground = self.scene(d, q, 1, &[], f.lights, &[], &[])?;
         counts.deform_dispatches += crate::deform::encode_pass0(e, 0);
 
-        // Pass 1: 3-Cascade Stabilized Directional Shadow Maps (3 x 1024x1024) + Spotlight Shadow Map (512x512).
         let shadow_bind = self.world(
             d,
             WorldViews {
@@ -1004,7 +1002,7 @@ impl Graph {
             self.bind_world(
                 &mut p,
                 Groups {
-                    camera: shadow_cam,
+                    camera: &shadow_cam.mesh_group,
                     scene: &scene,
                     world: &shadow_bind,
                 },
@@ -1017,7 +1015,6 @@ impl Graph {
             }
         }
 
-        // Keep inactive frames from sampling (and implicitly initializing) the spotlight target.
         let spot_depth = if spot_frame.is_some() {
             &targets.spot_shadow
         } else {
@@ -1048,7 +1045,7 @@ impl Graph {
                            counts: &mut Counts| {
             let mut p = begin(e, "screen pass", &color(dest, CLEAR), None);
             p.set_pipeline(pipe);
-            p.set_bind_group(0, &main, &[]);
+            p.set_bind_group(0, &main.mesh_group, &[]);
             p.set_bind_group(1, &self.empty, &[]);
             p.set_bind_group(2, &self.empty, &[]);
             p.set_bind_group(3, &group, &[]);
@@ -1093,7 +1090,7 @@ impl Graph {
         };
 
         for &mirrored in passes {
-            let (layer, pipes, camera, refl) = if mirrored {
+            let (layer, pipes, frame, refl) = if mirrored {
                 (
                     targets.mirror.as_ref().unwrap(),
                     &self.p.mirror,
@@ -1109,12 +1106,12 @@ impl Graph {
                 )
             };
 
+            let camera = &frame.mesh_group;
             let pass_has_decals = !mirrored && has_decals;
             let pass_has_vol = !mirrored && has_volumetrics;
             let pass_has_ssr = !mirrored && has_ssr;
             let need_frozen_depth = !mirrored && (pass_has_decals || has_media || needs_soft_depth);
 
-            // Stage 3: Main Depth Prepass -> Half-Res Depth+Normal + Full-Res Linear Depth -> GTAO -> Volumetric Fog Raymarch.
             let ao_view: &g::TextureView = if !mirrored {
                 let prepass_world = self.world(
                     d,
@@ -1207,7 +1204,6 @@ impl Graph {
                 &self.white_ao
             };
 
-            // Stage 3: Half-Res Volumetric Light-Shafts & Battle-Mist Raymarch (only reads half_gbuf + shadows, so runs before opaque HDR!).
             if pass_has_vol {
                 let vol_world = self.world(
                     d,
@@ -1237,8 +1233,6 @@ impl Graph {
                 counts.simple(&mut p, 3);
             }
 
-            // Prepare post-opaque bind groups up front so opaque HDR + decals + volumetric upsample + FX
-            // execute inside ONE single on-chip MSAA render pass (zero 4x MSAA DRAM load/store round-trips!).
             let decal_state = if pass_has_decals {
                 Some((
                     self.decal_group(d, q, &env, f.decals)?,
@@ -1274,8 +1268,6 @@ impl Graph {
                     ground_view,
                 )
             });
-            // Only split FX into a second pass when mirrored reflection needs a post-opaque aux freeze
-            // or when a heat-haze shockwave needs a frozen copy of opaque HDR.
             let split_fx = needs_soft_depth && (mirrored || has_shockwave);
             let fx_inline = !split_fx && !fx.is_empty();
             let fx_inline_world = (fx_inline && needs_soft_depth).then(|| {
@@ -1292,7 +1284,6 @@ impl Graph {
                 )
             });
 
-            // Main Unified Opaque + Decals + Volumetric Upsample + FX HDR pass (Early-Z LessEqual against Depth Prepass when !mirrored).
             let world = self.world(
                 d,
                 WorldViews {
@@ -1317,15 +1308,15 @@ impl Graph {
                     Some((&layer.depth, depth_load)),
                 );
                 p.set_pipeline(&pipes.sky);
-                self.bind_world(
-                    &mut p,
-                    Groups {
-                        camera,
-                        scene: &scene,
-                        world: &world,
-                    },
-                );
+                p.set_bind_group(0, &frame.sky_group, &[]);
+                p.set_bind_group(1, &self.empty, &[]);
+                p.set_bind_group(2, &self.empty, &[]);
+                p.set_bind_group(3, &self.sky_cloud, &[]);
                 counts.simple(&mut p, 3);
+                p.set_bind_group(1, &self.materials[0].binding, &[]);
+                p.set_bind_group(2, &scene, &[]);
+                p.set_bind_group(3, &world, &[]);
+                p.set_bind_group(0, &frame.mesh_group, &[]);
                 self.ranges_world(
                     &mut p,
                     &pipes.mesh,
@@ -1465,7 +1456,6 @@ impl Graph {
                 }
             }
 
-            // Stage 3: Half-Res Screen-Space Reflections (SSR) for wet puddles & glossy hulls (reflects opaque + decals + FX!).
             if pass_has_ssr {
                 let ssr_grp = post_bind(&layer.hdr, &layer.aux, &targets.half_gbuf, dummy, dummy);
                 draw_screen(e, &self.p.ssr, &targets.ssr, ssr_grp, &mut counts);
@@ -1505,14 +1495,16 @@ impl Graph {
                 .normalize_or(Vec3::Y);
             cabin_frame.sun_dir = sun.extend(0.).into();
             cabin_frame.ground_field = [0.; 4];
-            let camera = self.frame_binding(
-                d,
-                q,
-                2,
-                sky_texture,
-                sky_equirect,
-                bytemuck::bytes_of(&cabin_frame),
-            );
+            let camera = self
+                .frame_binding(
+                    d,
+                    q,
+                    2,
+                    sky_texture,
+                    sky_equirect,
+                    bytemuck::bytes_of(&cabin_frame),
+                )
+                .mesh_group;
             let local = self.scene(d, q, 2, cabin.poses, cabin.lights, &[], &[])?;
             if matches!(f.optics.mode, OpticsMode::Standard) {
                 let world = self.world(
@@ -1560,7 +1552,6 @@ impl Graph {
             None
         };
 
-        // Stage 3: Dual-Kawase Downsample Bloom + Log-Luminance Pyramid.
         let mut prev = targets.main.hdr.clone();
         for mip in 0..bloom_levels {
             let dest = subview(&targets.bloom, mip, 0);
@@ -1579,7 +1570,6 @@ impl Graph {
         }
         let pyramid = targets.bloom.create_view(&Default::default());
 
-        // Stage 3: 1x1 Temporal EV100 Auto-Exposure adaptation.
         let active_exposure = if auto_exp_active {
             draw_screen(
                 e,
@@ -1603,7 +1593,6 @@ impl Graph {
             &self.exposure_views[0]
         };
 
-        // Stage 3: Energy-Conserving Progressive Dual-Kawase Bloom Upsample.
         let bloom_top = if bloom_levels <= 1 {
             subview(&targets.bloom, 0, 0)
         } else {
@@ -1623,7 +1612,6 @@ impl Graph {
             coarser
         };
 
-        // Glare filter combines progressive Dual-Kawase bloom with >6.0 anamorphic sun flare.
         draw_screen(
             e,
             &self.p.glare,
@@ -1746,7 +1734,6 @@ impl Graph {
             );
         }
 
-        // Composite UI directly onto full native presentation resolution for razor-sharp typography.
         self.draw_screen_ui(
             d,
             q,
@@ -1893,7 +1880,17 @@ impl Graph {
                 false,
             )
         };
-        let screen_frame = self.frame(d, &frame_uniform(c, 0.), dummy, false);
+        let screen_uniform = upload(
+            d,
+            "diagnostic frame",
+            &[frame_uniform(c, 0.)],
+            g::BufferUsages::UNIFORM,
+        );
+        let screen_frame = bind(
+            d,
+            &self.layouts.frame_mesh,
+            &[screen_uniform.as_entire_binding()],
+        );
 
         let near = if let Some(cabin) = &f.cockpit {
             let mut cabin_frame = frame_uniform(cabin.camera, 2.);
@@ -1903,14 +1900,16 @@ impl Graph {
                 .normalize_or(Vec3::Y);
             cabin_frame.sun_dir = sun.extend(0.).into();
             cabin_frame.ground_field = [0.; 4];
-            let camera = self.frame_binding(
-                d,
-                q,
-                2,
-                sky_texture,
-                sky_equirect,
-                bytemuck::bytes_of(&cabin_frame),
-            );
+            let camera = self
+                .frame_binding(
+                    d,
+                    q,
+                    2,
+                    sky_texture,
+                    sky_equirect,
+                    bytemuck::bytes_of(&cabin_frame),
+                )
+                .mesh_group;
             let local = self.scene(d, q, 2, cabin.poses, cabin.lights, &[], &[])?;
             Some((cabin, camera, local))
         } else {
@@ -1929,7 +1928,6 @@ impl Graph {
                 },
             )
         };
-        // Uniform field, then opaque linear cabin coverage with fresh near depth.
         {
             let mut p = begin(
                 e,
@@ -1963,8 +1961,6 @@ impl Graph {
             }
         }
         if let Some((cabin, camera, local)) = &near {
-            // Canopy refraction samples an immutable copy: STD sees the field with its cabin,
-            // sensor modes see the bare exterior field.
             if cabin.canopy.is_some() {
                 if std_optics {
                     e.copy_texture_to_texture(
@@ -2012,7 +2008,6 @@ impl Graph {
                 &mut counts,
             );
         }
-        // Resample to native size with the production kernel, in float.
         let native = match &t.native {
             Some((tex, view)) => {
                 let group = bind(
@@ -2051,7 +2046,6 @@ impl Graph {
             &mut counts,
         );
         if let Some((out, format)) = present {
-            // Inspection only: encode the float image to the ordinary destination.
             let group = bind(
                 d,
                 &self.layouts.post,
@@ -2094,6 +2088,7 @@ impl Graph {
         data[20..24].copy_from_slice(&tex.ui_style.to_uniform_vec4());
         data[24..28].copy_from_slice(&[tw as f32, th as f32, time, 0.0]);
         self.frame_binding(d, q, slot, id, false, bytemuck::cast_slice(&data))
+            .sky_group
     }
 }
 /// Validate and clamp a diagnostic exterior override before any GPU work.
@@ -2117,10 +2112,10 @@ const IDENTITY: PoseInstance80B = PoseInstance80B {
 /// corners `[TL, TR, BR, BL]` with hardware perspective-correct UV interpolation.
 fn quad_homography_matrix(corners: [[f32; 2]; 4]) -> Mat4 {
     let to_ndc = |p: [f32; 2]| (2.0 * p[0] - 1.0, 1.0 - 2.0 * p[1]);
-    let (x3, y3) = to_ndc(corners[0]); // TL -> p = (-1,  1) -> (u=0, v=1)
-    let (x2, y2) = to_ndc(corners[1]); // TR -> p = ( 1,  1) -> (u=1, v=1)
-    let (x1, y1) = to_ndc(corners[2]); // BR -> p = ( 1, -1) -> (u=1, v=0)
-    let (x0, y0) = to_ndc(corners[3]); // BL -> p = (-1, -1) -> (u=0, v=0)
+    let (x3, y3) = to_ndc(corners[0]);
+    let (x2, y2) = to_ndc(corners[1]);
+    let (x1, y1) = to_ndc(corners[2]);
+    let (x0, y0) = to_ndc(corners[3]);
 
     let dx1 = x1 - x2;
     let dx2 = x3 - x2;
