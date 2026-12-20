@@ -28,6 +28,14 @@ pub enum ReplayError {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeekStats {
+    pub target_tick: u64,
+    pub keyframe_tick: u64,
+    pub keyframe_index: usize,
+    pub replayed_ticks: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mismatch {
     /// World tick whose hash differs.
@@ -123,11 +131,29 @@ impl ReplayTape {
     pub fn frame_mut(&mut self, tick: u64) -> Option<&mut TickInputs> {
         self.frames.get_mut(tick as usize)
     }
+    pub fn keyframe_interval(&self) -> u64 {
+        self.keyframe_every
+    }
+    pub fn keyframe_count(&self) -> usize {
+        self.keyframes.len()
+    }
     pub fn keyframe_ticks(&self) -> Vec<u64> {
         self.keyframes.iter().map(WorldSnapshot::tick).collect()
     }
+    pub fn nearest_keyframe_tick(&self, tick: u64) -> Option<u64> {
+        if tick > self.end_tick() {
+            return None;
+        }
+        let idx = self.nearest_keyframe_index(tick);
+        self.keyframes.get(idx).map(WorldSnapshot::tick)
+    }
     pub fn segment_count(&self) -> usize {
         self.keyframes.len().saturating_sub(1).max(1)
+    }
+
+    fn nearest_keyframe_index(&self, tick: u64) -> usize {
+        let after = self.keyframes.partition_point(|k| k.tick() <= tick);
+        after.saturating_sub(1)
     }
 
     /// Fresh world from the initial scene, without any keyframe.
@@ -157,24 +183,69 @@ impl ReplayTape {
         Ok(())
     }
 
-    /// World at `tick`: restores the newest keyframe at or before it, then
-    /// steps forward, checking every recorded hash.
-    pub fn seek(&self, tick: u64) -> Result<World, ReplayError> {
+    /// World at `tick` together with seek statistics: finds the newest
+    /// keyframe at or before `tick` via binary search, then steps forward,
+    /// checking every recorded hash.
+    pub fn seek_with_stats(&self, tick: u64) -> Result<(World, SeekStats), ReplayError> {
         if tick > self.end_tick() {
             return Err(ReplayError::TickOutOfRange {
                 tick,
                 end: self.end_tick(),
             });
         }
-        let key = self
-            .keyframes
-            .iter()
-            .rev()
-            .find(|k| k.tick() <= tick)
-            .expect("tick 0 keyframe");
+        let keyframe_index = self.nearest_keyframe_index(tick);
+        let key = &self.keyframes[keyframe_index];
+        let keyframe_tick = key.tick();
         let mut world = key.to_world();
         self.run(&mut world, tick)?;
-        Ok(world)
+        Ok((
+            world,
+            SeekStats {
+                target_tick: tick,
+                keyframe_tick,
+                keyframe_index,
+                replayed_ticks: tick - keyframe_tick,
+            },
+        ))
+    }
+
+    /// Moves `current` to `tick` and returns seek statistics. Steps forward
+    /// directly without cloning a keyframe snapshot when `current` sits in
+    /// `[nearest_keyframe_tick(tick), tick]` with a matching recorded hash;
+    /// otherwise restores the nearest keyframe and steps forward.
+    pub fn seek_from(&self, current: &mut World, tick: u64) -> Result<SeekStats, ReplayError> {
+        if tick > self.end_tick() {
+            return Err(ReplayError::TickOutOfRange {
+                tick,
+                end: self.end_tick(),
+            });
+        }
+        let keyframe_index = self.nearest_keyframe_index(tick);
+        let key = &self.keyframes[keyframe_index];
+        let keyframe_tick = key.tick();
+        let cur_tick = current.tick();
+        let start_tick = if cur_tick <= tick
+            && cur_tick >= keyframe_tick
+            && self.hashes.get(cur_tick as usize).copied() == Some(current.state_hash())
+        {
+            cur_tick
+        } else {
+            current.restore(key);
+            keyframe_tick
+        };
+        self.run(current, tick)?;
+        Ok(SeekStats {
+            target_tick: tick,
+            keyframe_tick: start_tick,
+            keyframe_index,
+            replayed_ticks: tick - start_tick,
+        })
+    }
+
+    /// World at `tick`: restores the newest keyframe at or before it, then
+    /// steps forward, checking every recorded hash.
+    pub fn seek(&self, tick: u64) -> Result<World, ReplayError> {
+        self.seek_with_stats(tick).map(|(world, _)| world)
     }
 
     /// Re-runs segment `i` from its keyframe (segment 0 from a fresh
