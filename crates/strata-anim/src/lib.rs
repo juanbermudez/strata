@@ -10,12 +10,24 @@
 #![no_std]
 extern crate alloc;
 
+pub mod bounds;
 pub mod clip;
+pub mod clip_bank;
+pub mod corrective;
+pub mod drivers;
 pub mod graph;
+pub mod morph;
 pub mod skeleton;
+pub mod twist;
 pub mod xform;
 
+pub use bounds::{conservative_bounds, Aabb, JointBound};
 pub use clip::*;
+pub use clip_bank::{decode_bank, encode_bank, ClipBankError, ClipBankV1};
+pub use corrective::{evaluate_correctives, CorrectiveDriver};
+pub use drivers::{BlinkConfig, BlinkDriver, LookAtConfig, LookAtDriver};
 pub use graph::*;
+pub use morph::{Interpolation, MorphRig, MorphTrack, MorphWeights};
 pub use skeleton::*;
+pub use twist::{apply_twist_links, TwistLink};
 pub use xform::*;

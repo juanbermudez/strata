@@ -66,6 +66,7 @@ fn csm_three_cascades_stabilized_and_renders_near_and_far_shadows() {
         direction: Vec3::new(-0.45, 0.72, 0.52).normalize(),
         sun: Vec3::new(3.5, 3.1, 2.7),
         shadow_extent: 32.0,
+        ..Default::default()
     };
 
     let cam_a = CameraDesc::perspective(
@@ -156,8 +157,14 @@ fn csm_three_cascades_stabilized_and_renders_near_and_far_shadows() {
     let floor = gpu.register_mesh(floor_m, gray).unwrap();
 
     let poses = [
-        pose(Mat4::from_translation(Vec3::new(0.0, 3.0, -10.0)) * Mat4::from_scale(Vec3::new(1.2, 3.0, 1.2))),
-        pose(Mat4::from_translation(Vec3::new(0.0, 5.0, -45.0)) * Mat4::from_scale(Vec3::new(2.2, 5.0, 2.2))),
+        pose(
+            Mat4::from_translation(Vec3::new(0.0, 3.0, -10.0))
+                * Mat4::from_scale(Vec3::new(1.2, 3.0, 1.2)),
+        ),
+        pose(
+            Mat4::from_translation(Vec3::new(0.0, 5.0, -45.0))
+                * Mat4::from_scale(Vec3::new(2.2, 5.0, 2.2)),
+        ),
     ];
     let ranges = [(pillar, 0, 2)];
     let terrain = TerrainRenderData {
@@ -179,6 +186,7 @@ fn csm_three_cascades_stabilized_and_renders_near_and_far_shadows() {
         direction: Vec3::new(-0.65, 0.62, 0.25).normalize(),
         sun: Vec3::new(4.2, 3.8, 3.4),
         shadow_extent: 32.0,
+        ..Default::default()
     };
     frame.optics.gtao_strength = 0.0;
 
@@ -231,9 +239,18 @@ fn depth_prepass_gtao_and_contact_shadows_ground_crevices_on_metal() {
 
     // Place a heavy hull block flush on the floor + a recessed interior corner wall.
     let poses = [
-        pose(Mat4::from_translation(Vec3::new(0.0, 0.65, -0.6)) * Mat4::from_scale(Vec3::new(1.4, 0.65, 1.0))),
-        pose(Mat4::from_translation(Vec3::new(-1.6, 0.8, 0.3)) * Mat4::from_scale(Vec3::new(0.4, 0.8, 1.2))),
-        pose(Mat4::from_translation(Vec3::new(1.6, 0.8, 0.3)) * Mat4::from_scale(Vec3::new(0.4, 0.8, 1.2))),
+        pose(
+            Mat4::from_translation(Vec3::new(0.0, 0.65, -0.6))
+                * Mat4::from_scale(Vec3::new(1.4, 0.65, 1.0)),
+        ),
+        pose(
+            Mat4::from_translation(Vec3::new(-1.6, 0.8, 0.3))
+                * Mat4::from_scale(Vec3::new(0.4, 0.8, 1.2)),
+        ),
+        pose(
+            Mat4::from_translation(Vec3::new(1.6, 0.8, 0.3))
+                * Mat4::from_scale(Vec3::new(0.4, 0.8, 1.2)),
+        ),
     ];
     let ranges = [(block, 0, 3)];
     let cam = CameraDesc::perspective(
@@ -469,10 +486,19 @@ fn volumetric_fog_ssr_agx_dual_kawase_bloom_and_temporal_auto_exposure() {
 
     let poses = [
         // Two ruined pillars casting volumetric sun shafts
-        pose(Mat4::from_translation(Vec3::new(-2.4, 2.5, -6.0)) * Mat4::from_scale(Vec3::new(0.7, 2.5, 0.7))),
-        pose(Mat4::from_translation(Vec3::new(2.4, 2.5, -6.0)) * Mat4::from_scale(Vec3::new(0.7, 2.5, 0.7))),
+        pose(
+            Mat4::from_translation(Vec3::new(-2.4, 2.5, -6.0))
+                * Mat4::from_scale(Vec3::new(0.7, 2.5, 0.7)),
+        ),
+        pose(
+            Mat4::from_translation(Vec3::new(2.4, 2.5, -6.0))
+                * Mat4::from_scale(Vec3::new(0.7, 2.5, 0.7)),
+        ),
         // Bright HDR orange-red beacon reflecting in wet puddles and testing AgX highlight desaturation
-        pose(Mat4::from_translation(Vec3::new(0.0, 1.5, -5.2)) * Mat4::from_scale(Vec3::new(0.9, 1.4, 0.4))),
+        pose(
+            Mat4::from_translation(Vec3::new(0.0, 1.5, -5.2))
+                * Mat4::from_scale(Vec3::new(0.9, 1.4, 0.4)),
+        ),
     ];
     let ranges = [(wall, 0, 2), (beacon_mesh, 2, 1)];
     let lights = [PointLight3D {
@@ -499,6 +525,7 @@ fn volumetric_fog_ssr_agx_dual_kawase_bloom_and_temporal_auto_exposure() {
         direction: Vec3::new(0.15, 0.32, -0.93).normalize(),
         sun: Vec3::new(4.5, 3.5, 2.4),
         shadow_extent: 32.0,
+        ..Default::default()
     };
     frame.sky.weather = WeatherParams {
         mode: WeatherMode::Haze,
@@ -552,8 +579,14 @@ fn volumetric_fog_ssr_agx_dual_kawase_bloom_and_temporal_auto_exposure() {
     let agx_punchy_px = gpu
         .validated(|g| g.render_offscreen_rgba(&frame, 320, 180))
         .unwrap();
-    assert!(diff_pixels(&aces_px, &agx_px, 4) > 500, "AgX must differ cleanly from ACES");
-    assert!(diff_pixels(&agx_px, &agx_punchy_px, 4) > 500, "AgX Punchy must differ from base AgX");
+    assert!(
+        diff_pixels(&aces_px, &agx_px, 4) > 500,
+        "AgX must differ cleanly from ACES"
+    );
+    assert!(
+        diff_pixels(&agx_px, &agx_punchy_px, 4) > 500,
+        "AgX Punchy must differ from base AgX"
+    );
     // On the ultra-bright (26.0, 4.5, 0.25) orange beacon core at screen center, AgX must desaturate blue channel upward toward clean white!
     let agx_core = region_rgb(&agx_px, 320, 152, 74, 168, 96);
     assert!(
@@ -565,7 +598,10 @@ fn volumetric_fog_ssr_agx_dual_kawase_bloom_and_temporal_auto_exposure() {
     frame.optics.auto_exposure = 0.0;
     let det_a = gpu.render_offscreen_rgba(&frame, 160, 90).unwrap();
     let det_b = gpu.render_offscreen_rgba(&frame, 160, 90).unwrap();
-    assert_eq!(det_a, det_b, "fixed exposure (auto_exposure=0) must be bit-deterministic");
+    assert_eq!(
+        det_a, det_b,
+        "fixed exposure (auto_exposure=0) must be bit-deterministic"
+    );
 
     // Stare at an intensely bright HDR sky/sun to trigger downward EV100 eye adaptation.
     let mut bright = FramePacket::scene(cam);
@@ -690,20 +726,37 @@ fn six_point_pyro_flipbooks_heat_haze_shockwaves_and_1080p_performance() {
 
     // Move camera and puff together across four former roll-hash cells.
     let delta = Vec3::X * 0.5;
-    let moved = [BillboardFx3D { center: smoke[0].center + delta, ..smoke[0] }];
+    let moved = [BillboardFx3D {
+        center: smoke[0].center + delta,
+        ..smoke[0]
+    }];
     let mut tracked = FramePacket::scene(CameraDesc::perspective(
-        cam.eye_pos + delta, smoke[0].center + delta, 0.68, 16. / 9., 0.1, 80.,
+        cam.eye_pos + delta,
+        smoke[0].center + delta,
+        0.68,
+        16. / 9.,
+        0.1,
+        80.,
     ));
     tracked.sky = frame.sky;
     tracked.optics = frame.optics;
     tracked.lighting = frame.lighting;
     tracked.fx_billboards = &moved;
     let translated = gpu.render_offscreen_rgba(&tracked, 256, 144).unwrap();
-    let turned = [BillboardFx3D { rotation: 1.4, ..moved[0] }];
+    let turned = [BillboardFx3D {
+        rotation: 1.4,
+        ..moved[0]
+    }];
     tracked.fx_billboards = &turned;
     let rotated = gpu.render_offscreen_rgba(&tracked, 256, 144).unwrap();
-    assert!(diff_pixels(&sun_left, &translated, 2) < 12, "camera-tracked smoke changed orientation");
-    assert!(diff_pixels(&rotated, &translated, 4) > 100, "roll must change the directional texture");
+    assert!(
+        diff_pixels(&sun_left, &translated, 2) < 12,
+        "camera-tracked smoke changed orientation"
+    );
+    assert!(
+        diff_pixels(&rotated, &translated, 4) > 100,
+        "roll must change the directional texture"
+    );
 
     // 3. Verify nearby explosion point light scatters warm orange radiance through the dense smoke puff.
     frame.lighting.sun = Vec3::ZERO;
@@ -812,7 +865,14 @@ fn six_point_pyro_flipbooks_heat_haze_shockwaves_and_1080p_performance() {
     // 6. Full Stage 3 + Stage 4 1080p Metal Performance Benchmark (no CPU readback stall).
     let recipe = VfxRecipe::sample_detonation();
     let mut fx_out = VfxEmitOut::default();
-    recipe.evaluate(0.16, Vec3::new(0.0, 0.4, -4.0), Vec3::Y, 0.0, 42, &mut fx_out);
+    recipe.evaluate(
+        0.16,
+        Vec3::new(0.0, 0.4, -4.0),
+        Vec3::Y,
+        0.0,
+        42,
+        &mut fx_out,
+    );
     let floor_m = TerrainMeshBuilder::build(
         [8, 8],
         Vec2::new(-25.0, -25.0),
@@ -1346,8 +1406,14 @@ fn grazing_spotlight_illuminates_flat_floor_without_shadow_acne() {
     box_mesh.add_beveled_box(Vec3::ONE, 0.02);
     let mesh = gpu.register_mesh(box_mesh, asphalt).unwrap();
     let poses = [
-        pose(Mat4::from_translation(Vec3::new(20., -0.25, 0.)) * Mat4::from_scale(Vec3::new(60., 0.5, 24.))),
-        pose(Mat4::from_translation(Vec3::new(11., 1.8, 0.)) * Mat4::from_scale(Vec3::new(1.2, 3.6, 4.0))),
+        pose(
+            Mat4::from_translation(Vec3::new(20., -0.25, 0.))
+                * Mat4::from_scale(Vec3::new(60., 0.5, 24.)),
+        ),
+        pose(
+            Mat4::from_translation(Vec3::new(11., 1.8, 0.))
+                * Mat4::from_scale(Vec3::new(1.2, 3.6, 4.0)),
+        ),
     ];
     let cam = CameraDesc::perspective(
         Vec3::new(16., 6.5, 18.),
@@ -1970,10 +2036,7 @@ mod environment_regressions {
         let mean = sum / n;
         let rx = (lap_x / n) / mean.max(1.0);
         let ry = (lap_y / n) / mean.max(1.0);
-        let above = (72..88)
-            .map(|x| luma_at(x, 26))
-            .sum::<f64>()
-            / 16.0;
+        let above = (72..88).map(|x| luma_at(x, 26)).sum::<f64>() / 16.0;
         assert!(
             mean > 10.0 && rx < 0.025 && ry < 0.025,
             "directional lamp cone must be bright and smooth without IGN halftone shimmer (mean={mean:.2}, rx={rx:.4}, ry={ry:.4})"
@@ -1993,25 +2056,26 @@ mod environment_regressions {
         f.sky.zenith = Vec3::splat(0.002);
         f.lighting.sun = Vec3::ZERO;
         f.optics.volumetric_fog = 0.0;
-        let ripple_in = |pixels: &[u8], xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| -> (f64, f64) {
-            let luma_at = |x: u32, y: u32| -> f64 {
-                let o = ((y * W + x) * 4) as usize;
-                0.2126 * f64::from(pixels[o])
-                    + 0.7152 * f64::from(pixels[o + 1])
-                    + 0.0722 * f64::from(pixels[o + 2])
-            };
-            let (mut sum, mut lap, mut n) = (0.0, 0.0, 0.0);
-            for y in ys {
-                for x in xs.clone() {
-                    let c = luma_at(x, y);
-                    sum += c;
-                    lap += (0.5 * (luma_at(x - 1, y) + luma_at(x + 1, y)) - c).abs();
-                    n += 1.0;
+        let ripple_in =
+            |pixels: &[u8], xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| -> (f64, f64) {
+                let luma_at = |x: u32, y: u32| -> f64 {
+                    let o = ((y * W + x) * 4) as usize;
+                    0.2126 * f64::from(pixels[o])
+                        + 0.7152 * f64::from(pixels[o + 1])
+                        + 0.0722 * f64::from(pixels[o + 2])
+                };
+                let (mut sum, mut lap, mut n) = (0.0, 0.0, 0.0);
+                for y in ys {
+                    for x in xs.clone() {
+                        let c = luma_at(x, y);
+                        sum += c;
+                        lap += (0.5 * (luma_at(x - 1, y) + luma_at(x + 1, y)) - c).abs();
+                        n += 1.0;
+                    }
                 }
-            }
-            let mean = sum / n;
-            (mean, (lap / n) / mean.max(1.0))
-        };
+                let mean = sum / n;
+                (mean, (lap / n) / mean.max(1.0))
+            };
 
         let shadowed = [SpotlightDesc {
             origin: Vec3::new(-9., 2., 0.),
@@ -2076,7 +2140,12 @@ mod environment_regressions {
                 * Mat4::from_scale(Vec3::new(160., 1., 160.)),
         )];
         let ranges = [(floor, 0, 1)];
-        let mut f = frame(Vec3::new(-3.2, 6.2, 8.0), Vec3::new(2.0, 1.2, -32.0), 0.1, 600.);
+        let mut f = frame(
+            Vec3::new(-3.2, 6.2, 8.0),
+            Vec3::new(2.0, 1.2, -32.0),
+            0.1,
+            600.,
+        );
         f.poses = &poses;
         f.mesh_ranges = &ranges;
         f.sky.ridge_strength = 0.;
@@ -2120,12 +2189,11 @@ mod environment_regressions {
         for y in 42..72 {
             for x in 68..126 {
                 let c = luma_at(x, y);
-                let hp = c
-                    - 0.25
-                        * (luma_at(x - 1, y)
-                            + luma_at(x + 1, y)
-                            + luma_at(x, y - 1)
-                            + luma_at(x, y + 1));
+                let hp = c - 0.25
+                    * (luma_at(x - 1, y)
+                        + luma_at(x + 1, y)
+                        + luma_at(x, y - 1)
+                        + luma_at(x, y + 1));
                 sum += c;
                 lap += (0.5 * (luma_at(x - 1, y) + luma_at(x + 1, y)) - c).abs();
                 n += 1.0;
@@ -2137,11 +2205,7 @@ mod environment_regressions {
         let corr = |a: &[f64], b: &[f64]| -> f64 {
             let ma = a.iter().sum::<f64>() / a.len() as f64;
             let mb = b.iter().sum::<f64>() / b.len() as f64;
-            let num: f64 = a
-                .iter()
-                .zip(b)
-                .map(|(x, y)| (x - ma) * (y - mb))
-                .sum();
+            let num: f64 = a.iter().zip(b).map(|(x, y)| (x - ma) * (y - mb)).sum();
             let da = a.iter().map(|x| (x - ma).powi(2)).sum::<f64>().sqrt();
             let db = b.iter().map(|y| (y - mb).powi(2)).sum::<f64>().sqrt();
             num / (da * db).max(1e-12)
@@ -2227,12 +2291,32 @@ mod environment_regressions {
             );
         };
         // Inside spotlight cone looking forward along +axis (qa > 0, t0 = 0, near-apex h ≈ 0).
-        check_view(&mut gpu, Vec3::new(0.05, 3.05, -2.0), Vec3::new(0., 3., -25.), "inside_spot_fwd");
+        check_view(
+            &mut gpu,
+            Vec3::new(0.05, 3.05, -2.0),
+            Vec3::new(0., 3., -25.),
+            "inside_spot_fwd",
+        );
         // Inside spotlight cone looking backward straight at apex (qa > 0, da < 0).
-        check_view(&mut gpu, Vec3::new(0.15, 3.1, -6.0), Vec3::new(0., 3., 0.), "inside_spot_rev");
+        check_view(
+            &mut gpu,
+            Vec3::new(0.15, 3.1, -6.0),
+            Vec3::new(0., 3., 0.),
+            "inside_spot_rev",
+        );
         // Inside directional lamp cone looking straight up at apex and straight down along +axis.
-        check_view(&mut gpu, Vec3::new(0.1, 6.0, 0.1), Vec3::new(0., 10., 0.), "inside_lamp_up");
-        check_view(&mut gpu, Vec3::new(0.1, 8.5, 0.1), Vec3::new(0., 0., 0.1), "inside_lamp_down");
+        check_view(
+            &mut gpu,
+            Vec3::new(0.1, 6.0, 0.1),
+            Vec3::new(0., 10., 0.),
+            "inside_lamp_up",
+        );
+        check_view(
+            &mut gpu,
+            Vec3::new(0.1, 8.5, 0.1),
+            Vec3::new(0., 0., 0.1),
+            "inside_lamp_down",
+        );
     }
 
     #[test]
@@ -2248,7 +2332,8 @@ mod environment_regressions {
         );
         // Thin vertical pillar slicing across the center of the beam at x = 2.
         let poses = [pose(
-            Mat4::from_translation(Vec3::new(2., 2., 0.)) * Mat4::from_scale(Vec3::new(0.6, 12., 1.8)),
+            Mat4::from_translation(Vec3::new(2., 2., 0.))
+                * Mat4::from_scale(Vec3::new(0.6, 12., 1.8)),
         )];
         let ranges = [(pillar, 0, 1)];
         let mut f = frame(Vec3::new(0., 2.5, 22.), Vec3::new(2., 2.0, 0.), 0.1, 600.);

@@ -1,7 +1,6 @@
 mod passes;
 mod resources;
 pub(crate) mod ui_sdf;
-pub(crate) use ui_sdf::UiSource;
 use crate::{
     geometry::{MeshBuilder, Vertex44B},
     shading::*,
@@ -10,6 +9,7 @@ use crate::{
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use resources::*;
 use std::sync::Mutex;
+pub(crate) use ui_sdf::UiSource;
 use ui_sdf::{UiPlan, UiSdfGpu};
 use wgpu::{self as g, util::DeviceExt};
 pub(crate) const FORMAT: g::TextureFormat = g::TextureFormat::Rgba8UnormSrgb;
@@ -610,7 +610,15 @@ impl Pipes {
                 None,
                 None,
             ),
-            cabin_hdr: build("mesh", Some("cabin_hdr"), &[scene_hdr], 1, Some(true), None, None),
+            cabin_hdr: build(
+                "mesh",
+                Some("cabin_hdr"),
+                &[scene_hdr],
+                1,
+                Some(true),
+                None,
+                None,
+            ),
             glare: fullscreen_hdr("glare_filter"),
             extract: fullscreen_hdr("extract"),
             down: fullscreen_hdr("down"),
@@ -627,6 +635,8 @@ impl Pipes {
 pub(crate) struct Counts {
     pub calls: u32,
     pub triangles: u64,
+    pub deform_dispatches: u32,
+    pub deform_arena_full: u32,
 }
 
 impl Counts {
@@ -790,11 +800,16 @@ impl Graph {
             ]],
             g::BufferUsages::UNIFORM,
         );
-        let pyro_explo_rlt = upload_rgba8_view(d, q, "fallback explo rlt", &fallback_pyro.explo_rlt);
-        let pyro_explo_bbf = upload_rgba8_view(d, q, "fallback explo bbf", &fallback_pyro.explo_bbf);
-        let pyro_explo_fire = upload_rgba8_view(d, q, "fallback explo fire", &fallback_pyro.explo_fire);
-        let pyro_smoke_rlt = upload_rgba8_view(d, q, "fallback smoke rlt", &fallback_pyro.smoke_rlt);
-        let pyro_smoke_bbf = upload_rgba8_view(d, q, "fallback smoke bbf", &fallback_pyro.smoke_bbf);
+        let pyro_explo_rlt =
+            upload_rgba8_view(d, q, "fallback explo rlt", &fallback_pyro.explo_rlt);
+        let pyro_explo_bbf =
+            upload_rgba8_view(d, q, "fallback explo bbf", &fallback_pyro.explo_bbf);
+        let pyro_explo_fire =
+            upload_rgba8_view(d, q, "fallback explo fire", &fallback_pyro.explo_fire);
+        let pyro_smoke_rlt =
+            upload_rgba8_view(d, q, "fallback smoke rlt", &fallback_pyro.smoke_rlt);
+        let pyro_smoke_bbf =
+            upload_rgba8_view(d, q, "fallback smoke bbf", &fallback_pyro.smoke_bbf);
         let pyro_binding = bind(
             d,
             &layouts.pyro,
@@ -819,7 +834,8 @@ impl Graph {
             solid_float_view(d, q, "exposure state 0", [1., -2.47, 0., 1.]),
             solid_float_view(d, q, "exposure state 1", [1., -2.47, 0., 1.]),
         ];
-        let dummy_depth_tex = image_target(d, "empty csm depth", [1, 1], DEPTH, 1, 1, SHADOW_CASCADES);
+        let dummy_depth_tex =
+            image_target(d, "empty csm depth", [1, 1], DEPTH, 1, 1, SHADOW_CASCADES);
         let dummy_depth = dummy_depth_tex.create_view(&g::TextureViewDescriptor {
             dimension: Some(g::TextureViewDimension::D2Array),
             ..Default::default()
@@ -996,7 +1012,9 @@ struct SpotUniform {
 
 fn primary_spotlight(lights: &[SpotlightDesc]) -> Option<usize> {
     lights.iter().position(|s| {
-        s.length > 0.5 && s.end_radius > 0. && s.direction.try_normalize().is_some()
+        s.length > 0.5
+            && s.end_radius > 0.
+            && s.direction.try_normalize().is_some()
             && (s.intensity > 0.01 || s.density > 0.001)
     })
 }
@@ -1009,14 +1027,18 @@ impl SpotlightDesc {
             0.40
         };
         let outer = self.end_radius.atan2(self.length);
-        ((self.end_radius * ratio).atan2(self.length).cos(), outer.cos())
+        (
+            (self.end_radius * ratio).atan2(self.length).cos(),
+            outer.cos(),
+        )
     }
 
     fn shadow_uniform(&self) -> SpotUniform {
         let dir = self.direction.normalize();
         let up = if dir.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
         let (inner, outer) = self.cone_cosines();
-        let fov = (2.24 * self.end_radius.atan2(self.length)).clamp(0.001, std::f32::consts::PI - 0.001);
+        let fov =
+            (2.24 * self.end_radius.atan2(self.length)).clamp(0.001, std::f32::consts::PI - 0.001);
         let near = (self.length * 0.012).clamp(0.45, 0.75);
         let vp = Mat4::perspective_rh(fov, 1., near, self.length * 1.12)
             * Mat4::look_to_rh(self.origin, dir, up);
@@ -1072,6 +1094,7 @@ struct Uniform {
     grade: [f32; 4],
     shadow_tint: [f32; 4],
     highlight_tint: [f32; 4],
+    canopy: [f32; 4],
 }
 
 /// Stabilized 3-cascade directional shadow map matrices and split depths.
@@ -1235,6 +1258,12 @@ impl Uniform {
             ],
             shadow_tint: Vec3::from(grade.shadow_tint).extend(0.).into(),
             highlight_tint: Vec3::from(grade.highlight_tint).extend(0.).into(),
+            canopy: [
+                f.lighting.canopy.saturation,
+                f.lighting.canopy.energy,
+                0.0,
+                0.0,
+            ],
             vp: (c.proj * view).to_cols_array(),
             inv_vp: (view.inverse() * c.inv_proj).to_cols_array(),
             shadow0: cascades.matrices[0].to_cols_array(),
@@ -1290,11 +1319,20 @@ impl Uniform {
                 bloom_levels as f32,
                 if has_scene_hdr_copy { 1.0 } else { 0.0 },
             ],
-            celestial_dir_rad: s.celestial_direction.normalize_or(Vec3::Y)
-                .extend(s.celestial_radius.clamp(0.005, 0.25)).into(),
-            celestial_col_str: s.celestial_color.extend(s.celestial_strength.clamp(0., 5.)).into(),
-            spot: primary_spotlight(f.spotlights).filter(|_| mode != 2.)
-                .map_or_else(bytemuck::Zeroable::zeroed, |i| f.spotlights[i].shadow_uniform()),
+            celestial_dir_rad: s
+                .celestial_direction
+                .normalize_or(Vec3::Y)
+                .extend(s.celestial_radius.clamp(0.005, 0.25))
+                .into(),
+            celestial_col_str: s
+                .celestial_color
+                .extend(s.celestial_strength.clamp(0., 5.))
+                .into(),
+            spot: primary_spotlight(f.spotlights)
+                .filter(|_| mode != 2.)
+                .map_or_else(bytemuck::Zeroable::zeroed, |i| {
+                    f.spotlights[i].shadow_uniform()
+                }),
             landscape: [
                 s.ridge_strength.clamp(0., 1.),
                 s.panorama_horizon_crop.clamp(0., 1.),
@@ -1331,7 +1369,11 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
     }
     let primary = primary_spotlight(f.spotlights);
     for (i, s) in f.spotlights.iter().enumerate() {
-        if s.density <= 0. || s.length <= 0. || s.end_radius <= 0. || s.direction.try_normalize().is_none() {
+        if s.density <= 0.
+            || s.length <= 0.
+            || s.end_radius <= 0.
+            || s.direction.try_normalize().is_none()
+        {
             continue;
         }
         let (inner, outer) = s.cone_cosines();
@@ -1358,7 +1400,9 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
                 s.age,
                 s.rotation,
                 match s.kind {
-                    ParticleKind::Smoke | ParticleKind::ColdMist | ParticleKind::Blast => 0.11 * s.rotation.sin(),
+                    ParticleKind::Smoke | ParticleKind::ColdMist | ParticleKind::Blast => {
+                        0.11 * s.rotation.sin()
+                    }
                     _ => 0.,
                 },
             ],
@@ -1665,7 +1709,13 @@ mod uniform_tests {
         let (fields, span) = wgsl_members(&module, "Inst");
         assert_eq!(
             offsets(&fields),
-            [("geom", 0), ("param", 16), ("color", 32), ("clip", 48), ("tags", 64)]
+            [
+                ("geom", 0),
+                ("param", 16),
+                ("color", 32),
+                ("clip", 48),
+                ("tags", 64)
+            ]
         );
         assert_eq!(span as usize, size_of::<ui_sdf::UiSdfInstance>());
         assert_eq!(global_array_stride(&module, "insts"), 80);
@@ -1703,7 +1753,11 @@ mod uniform_tests {
             let levels = resources::response_mip_chain(img.clone(), srgb);
             assert_eq!(levels.len(), 2);
             assert_eq!(levels[0], img, "base RGB at alpha zero is never cleared");
-            assert_eq!(levels[1].get_pixel(0, 0).0, [red, red, red, 128], "srgb={srgb}");
+            assert_eq!(
+                levels[1].get_pixel(0, 0).0,
+                [red, red, red, 128],
+                "srgb={srgb}"
+            );
         }
         let mut row = RgbaImage::new(3, 1);
         row.put_pixel(2, 0, Rgba([0, 0, 0, 255]));

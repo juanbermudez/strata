@@ -1,5 +1,6 @@
 pub mod cluster;
 pub use cluster::*;
+pub mod deform;
 pub mod device;
 pub mod drs;
 pub use drs::*;
@@ -11,28 +12,34 @@ pub mod geometry;
 mod graph;
 pub mod media;
 pub use media::{AtmosphereMedia, CloudShadowParams, GradeParams, WindParams};
+pub mod clouds;
+pub mod gi;
+pub mod gpu_particles;
 pub mod ibl;
+pub mod meshlet;
+pub mod organic;
+pub mod pipeline;
 mod pyro;
 pub mod ui_style;
 mod ui_texture;
 pub mod vfx;
-pub mod clouds;
-pub mod gi;
-pub mod gpu_particles;
-pub mod meshlet;
 pub use clouds::*;
 pub use gi::*;
 pub use gpu_particles::*;
-pub use meshlet::*;
 pub use ibl::decode_radiance_hdr;
+pub use meshlet::*;
 pub use ui_style::{UiSurfaceParams, UiSurfaceStyle};
 pub use ui_texture::encode_ui_rgba;
 pub mod shading;
 pub use device::{GpuRecoveryState, RenderScaleConfig, RenderTelemetry, WgpuRenderer};
 pub use effects::*;
-pub use graph::{compute_shadow_cascades, ShadowCascades};
-pub use graph::ui_sdf::{compile_strata_ui_draw_list, measure_ui_sdf_gpu_ms, UiGpuTimingSample};
 use glam::{Mat4, Vec3};
+pub use graph::ui_sdf::{compile_strata_ui_draw_list, measure_ui_sdf_gpu_ms, UiGpuTimingSample};
+pub use graph::{compute_shadow_cascades, ShadowCascades};
+pub use strata_asset::abi::{
+    GroomVertex16B, MorphDelta16B, MorphTargetScale16B, OrganicDraw64, OrganicMat256B, SkinBatch48,
+    SkinInfluence12B, SkinInfluence8B, SkinJob16B,
+};
 pub use strata_core::PoseInstance80B;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Ord, PartialOrd)]
@@ -73,11 +80,38 @@ impl CameraDesc {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanopyLighting {
+    pub saturation: f32,
+    pub energy: f32,
+}
+impl Default for CanopyLighting {
+    fn default() -> Self {
+        Self {
+            saturation: 1.0,
+            energy: 1.0,
+        }
+    }
+}
+impl From<[f32; 2]> for CanopyLighting {
+    fn from(v: [f32; 2]) -> Self {
+        Self {
+            saturation: v[0],
+            energy: v[1],
+        }
+    }
+}
+impl From<CanopyLighting> for [f32; 2] {
+    fn from(c: CanopyLighting) -> Self {
+        [c.saturation, c.energy]
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub struct LightingParams {
     pub direction: Vec3,
     pub sun: Vec3,
     pub shadow_extent: f32,
+    pub canopy: CanopyLighting,
 }
 impl Default for LightingParams {
     fn default() -> Self {
@@ -85,6 +119,7 @@ impl Default for LightingParams {
             direction: Vec3::new(-0.45, 0.75, 0.48).normalize(),
             sun: Vec3::new(3.2, 2.8, 2.4),
             shadow_extent: 32.,
+            canopy: CanopyLighting::default(),
         }
     }
 }
@@ -284,7 +319,9 @@ impl SurfaceResponseDesc {
             || !unit(self.damage_scale)
             || !unit(self.wear_scale)
         {
-            return Err("surface response reflectance, metallic and scales must be in [0, 1]".into());
+            return Err(
+                "surface response reflectance, metallic and scales must be in [0, 1]".into(),
+            );
         }
         if !(self.substrate_roughness.is_finite()
             && (0.045..=1.).contains(&self.substrate_roughness))

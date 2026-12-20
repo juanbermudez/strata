@@ -27,6 +27,7 @@ pub mod delta;
 pub mod id;
 pub mod input;
 pub mod motion;
+pub mod presentation;
 pub mod replay;
 pub mod scene;
 pub mod smart_object;
@@ -36,6 +37,7 @@ pub mod ui_fate_adapter;
 pub mod visual_spring;
 mod vm;
 pub use vm::{Cause as FiringCause, RuleFiring};
+pub mod wetness;
 pub mod world;
 
 pub use behavior::{

@@ -1,5 +1,5 @@
-use super::*;
 use super::view as view_of;
+use super::*;
 use ui_sdf::{DisplayRef, PlanStep, ScreenRef, UiSdfPass};
 
 /// Borrowed per-frame UI state shared by every seam.
@@ -349,7 +349,12 @@ impl Graph {
                     dc.half_extents[2].max(0.01),
                     dc.slot as f32,
                 ],
-                params: [dc.opacity.clamp(0.0, 1.0), dc.emissive_gain.max(0.0), 0.0, 0.0],
+                params: [
+                    dc.opacity.clamp(0.0, 1.0),
+                    dc.emissive_gain.max(0.0),
+                    0.0,
+                    0.0,
+                ],
             })
             .collect();
         let bytes: &[u8] = bytemuck::cast_slice(&gpu_decals);
@@ -701,7 +706,14 @@ impl Graph {
             counts.simple(p, 6);
         };
         for o in f.ui_overlays {
-            quad(&mut p, overlay_matrix(o), o.tint, o.texture, f.sky.time, counts);
+            quad(
+                &mut p,
+                overlay_matrix(o),
+                o.tint,
+                o.texture,
+                f.sky.time,
+                counts,
+            );
         }
         for l in f.ui_lines {
             if let Some(m) = line_matrix(l, surface_size) {
@@ -711,9 +723,14 @@ impl Graph {
         for step in &ui.plan.screen {
             match step {
                 PlanStep::Op(i) => match ui.src.screen(*i as usize) {
-                    ScreenRef::Overlay(o) => {
-                        quad(&mut p, overlay_matrix(o), o.tint, o.texture, f.sky.time, counts)
-                    }
+                    ScreenRef::Overlay(o) => quad(
+                        &mut p,
+                        overlay_matrix(o),
+                        o.tint,
+                        o.texture,
+                        f.sky.time,
+                        counts,
+                    ),
                     ScreenRef::Line(l) => {
                         if let Some(m) = line_matrix(l, surface_size) {
                             quad(&mut p, m, l.tint, TextureHandle(0), 0., counts);
@@ -770,7 +787,12 @@ impl Graph {
             .as_ref()
             .is_none_or(|t| t.size != scene_size || t.samples != self.samples)
         {
-            *cache = Some(Targets::new(d, scene_size, self.samples, planar_reflections));
+            *cache = Some(Targets::new(
+                d,
+                scene_size,
+                self.samples,
+                planar_reflections,
+            ));
         }
         let targets = cache.as_mut().unwrap();
         if planar_reflections {
@@ -799,7 +821,10 @@ impl Graph {
 
         // Temporal auto-exposure ping-pong state (zero overhead & bit-deterministic when auto_exposure == 0).
         let auto_exp_active = f.optics.auto_exposure > 0.0001
-            && matches!(f.optics.mode, OpticsMode::Standard | OpticsMode::NightVision);
+            && matches!(
+                f.optics.mode,
+                OpticsMode::Standard | OpticsMode::NightVision
+            );
         let (dt_sec, prev_exp_idx, curr_exp_idx, reset_exposure) = {
             let mut st = self.exposure_state.lock().unwrap();
             let mode = auto_exp_active.then_some(f.optics.mode);
@@ -920,6 +945,7 @@ impl Graph {
 
         let scene = self.scene(d, q, 0, f.poses, f.lights, f.scars, &fx)?;
         let ground = self.scene(d, q, 1, &[], f.lights, &[], &[])?;
+        counts.deform_dispatches += crate::deform::encode_pass0(e, 0);
 
         // Pass 1: 3-Cascade Stabilized Directional Shadow Maps (3 x 1024x1024) + Spotlight Shadow Map (512x512).
         let shadow_bind = self.world(
@@ -934,7 +960,10 @@ impl Graph {
             },
         );
         let is_water = |mesh: MeshHandle| {
-            self.materials[self.meshes[mesh.0].material.0].desc.surface_kind == SurfaceKind::Water
+            self.materials[self.meshes[mesh.0].material.0]
+                .desc
+                .surface_kind
+                == SurfaceKind::Water
         };
         let casts_shadow = |mesh: MeshHandle| {
             let desc = &self.materials[self.meshes[mesh.0].material.0].desc;
@@ -953,7 +982,14 @@ impl Graph {
         let spot_frame = (uniform.spot.params[3] > 0.).then(|| {
             let mut spot = uniform;
             spot.shadow_splits[3] = 3.;
-            self.frame_binding(d, q, 5, sky_texture, sky_equirect, bytemuck::bytes_of(&spot))
+            self.frame_binding(
+                d,
+                q,
+                5,
+                sky_texture,
+                sky_equirect,
+                bytemuck::bytes_of(&spot),
+            )
         });
         let directional = [&main, &shadow_c1, &shadow_c2]
             .into_iter()
@@ -1113,6 +1149,7 @@ impl Graph {
                         f.mesh_ranges.iter(),
                         &mut counts,
                     );
+                    crate::organic::encode_prepass(&mut p, 0);
                     if let Some(t) = f.terrain {
                         p.set_pipeline(&pipes.depth_prepass);
                         p.set_bind_group(2, &ground, &[]);
@@ -1137,13 +1174,7 @@ impl Graph {
                     }
                     if need_frozen_depth {
                         let depth_grp = bind(d, depth_layout, &[view(&layer.depth)]);
-                        draw_screen(
-                            e,
-                            &self.p.nearest,
-                            &layer.frozen,
-                            depth_grp,
-                            &mut counts,
-                        );
+                        draw_screen(e, &self.p.nearest, &layer.frozen, depth_grp, &mut counts);
                     }
                 }
                 if gtao_active {
@@ -1302,10 +1333,14 @@ impl Graph {
                     world_ranges(mirrored),
                     &mut counts,
                 );
+                crate::organic::encode_main(&mut p, 0);
                 if !mirrored {
                     if let Some(t) = f.terrain {
                         let mesh = &self.meshes[t.mesh.0];
-                        let layers = mesh.terrain_layers_gpu.as_ref().filter(|_| !is_water(t.mesh));
+                        let layers = mesh
+                            .terrain_layers_gpu
+                            .as_ref()
+                            .filter(|_| !is_water(t.mesh));
                         if let Some(layered) = layers {
                             p.set_pipeline(&pipes.terrain_layered);
                             p.set_bind_group(1, &layered.binding, &[]);
@@ -1432,13 +1467,7 @@ impl Graph {
 
             // Stage 3: Half-Res Screen-Space Reflections (SSR) for wet puddles & glossy hulls (reflects opaque + decals + FX!).
             if pass_has_ssr {
-                let ssr_grp = post_bind(
-                    &layer.hdr,
-                    &layer.aux,
-                    &targets.half_gbuf,
-                    dummy,
-                    dummy,
-                );
+                let ssr_grp = post_bind(&layer.hdr, &layer.aux, &targets.half_gbuf, dummy, dummy);
                 draw_screen(e, &self.p.ssr, &targets.ssr, ssr_grp, &mut counts);
                 let comp_grp = post_bind(&targets.ssr, &layer.aux, dummy, dummy, dummy);
                 let mut p = begin(
@@ -1515,7 +1544,15 @@ impl Graph {
                 self.ranges(&mut p, cabin.mesh_ranges, &mut counts);
                 if !plan.glow.is_empty() {
                     let hdr = crate::shading::scene_hdr(d);
-                    self.draw_sdf(d, &mut p, hdr, UiSdfPass::Glow, &ui, &plan.glow, &mut counts);
+                    self.draw_sdf(
+                        d,
+                        &mut p,
+                        hdr,
+                        UiSdfPass::Glow,
+                        &ui,
+                        &plan.glow,
+                        &mut counts,
+                    );
                 }
             }
             Some((camera, local))
@@ -1607,7 +1644,13 @@ impl Graph {
 
         if !upscaling {
             if has_canopy {
-                draw_screen(e, &srgb_pipes.post, &targets.exterior, post_inputs, &mut counts);
+                draw_screen(
+                    e,
+                    &srgb_pipes.post,
+                    &targets.exterior,
+                    post_inputs,
+                    &mut counts,
+                );
                 draw_screen(
                     e,
                     &dest_pipes.copy,
@@ -1637,57 +1680,63 @@ impl Graph {
                 );
             }
         } else {
-            draw_screen(e, &srgb_pipes.post, &targets.exterior, post_inputs, &mut counts);
-            let upscale_src = if let (Some(cabin), Some((camera, local))) = (&f.cockpit, cabin_groups)
-            {
-                if has_canopy {
-                    let composed = targets.scene_composed.as_ref().unwrap();
-                    draw_screen(
-                        e,
-                        &srgb_pipes.copy,
-                        composed,
-                        post_bind(&targets.exterior, dummy, dummy, dummy, dummy),
-                        &mut counts,
-                    );
-                    self.render_near_field(
-                        d,
-                        q,
-                        e,
-                        f,
-                        cabin,
-                        &camera,
-                        &local,
-                        composed,
-                        &targets.exterior,
-                        &targets.near,
-                        srgb_pipes,
-                        &ui,
-                        &mut slots,
-                        &mut counts,
-                    );
-                    composed
+            draw_screen(
+                e,
+                &srgb_pipes.post,
+                &targets.exterior,
+                post_inputs,
+                &mut counts,
+            );
+            let upscale_src =
+                if let (Some(cabin), Some((camera, local))) = (&f.cockpit, cabin_groups) {
+                    if has_canopy {
+                        let composed = targets.scene_composed.as_ref().unwrap();
+                        draw_screen(
+                            e,
+                            &srgb_pipes.copy,
+                            composed,
+                            post_bind(&targets.exterior, dummy, dummy, dummy, dummy),
+                            &mut counts,
+                        );
+                        self.render_near_field(
+                            d,
+                            q,
+                            e,
+                            f,
+                            cabin,
+                            &camera,
+                            &local,
+                            composed,
+                            &targets.exterior,
+                            &targets.near,
+                            srgb_pipes,
+                            &ui,
+                            &mut slots,
+                            &mut counts,
+                        );
+                        composed
+                    } else {
+                        self.render_near_field(
+                            d,
+                            q,
+                            e,
+                            f,
+                            cabin,
+                            &camera,
+                            &local,
+                            &targets.exterior,
+                            dummy,
+                            &targets.near,
+                            srgb_pipes,
+                            &ui,
+                            &mut slots,
+                            &mut counts,
+                        );
+                        &targets.exterior
+                    }
                 } else {
-                    self.render_near_field(
-                        d,
-                        q,
-                        e,
-                        f,
-                        cabin,
-                        &camera,
-                        &local,
-                        &targets.exterior,
-                        dummy,
-                        &targets.near,
-                        srgb_pipes,
-                        &ui,
-                        &mut slots,
-                        &mut counts,
-                    );
                     &targets.exterior
-                }
-            } else {
-                &targets.exterior
-            };
+                };
             draw_screen(
                 e,
                 &dest_pipes.upscale,
@@ -1901,7 +1950,15 @@ impl Graph {
                 );
                 self.ranges(&mut p, cabin.mesh_ranges, &mut counts);
                 if std_optics && !ui.plan.glow.is_empty() {
-                    self.draw_sdf(d, &mut p, HDR, UiSdfPass::Glow, ui, &ui.plan.glow, &mut counts);
+                    self.draw_sdf(
+                        d,
+                        &mut p,
+                        HDR,
+                        UiSdfPass::Glow,
+                        ui,
+                        &ui.plan.glow,
+                        &mut counts,
+                    );
                 }
             }
         }
@@ -1916,7 +1973,12 @@ impl Graph {
                         t.comp.size(),
                     );
                 } else {
-                    begin(e, "diagnostic exterior", &color(&t.frozen_view, g::LoadOp::Clear(field)), None);
+                    begin(
+                        e,
+                        "diagnostic exterior",
+                        &color(&t.frozen_view, g::LoadOp::Clear(field)),
+                        None,
+                    );
                 }
             }
             let world = near_world(&t.frozen_view);
@@ -1938,7 +2000,17 @@ impl Graph {
                 p.set_pipeline(&self.diagnostic_canopy(d));
                 counts.draw(&mut p, &self.meshes[m.0], idx, 1);
             }
-            self.draw_displays(d, q, &mut p, f, cabin, &float_pipes, ui, &mut slots, &mut counts);
+            self.draw_displays(
+                d,
+                q,
+                &mut p,
+                f,
+                cabin,
+                &float_pipes,
+                ui,
+                &mut slots,
+                &mut counts,
+            );
         }
         // Resample to native size with the production kernel, in float.
         let native = match &t.native {
@@ -2058,10 +2130,7 @@ fn quad_homography_matrix(corners: [[f32; 2]; 4]) -> Mat4 {
     let dy3 = y0 - y1 + y2 - y3;
     let det = dx1 * dy2 - dx2 * dy1;
     let (g, h) = if det.abs() > 1e-8 {
-        (
-            (dx3 * dy2 - dx2 * dy3) / det,
-            (dx1 * dy3 - dx3 * dy1) / det,
-        )
+        ((dx3 * dy2 - dx2 * dy3) / det, (dx1 * dy3 - dx3 * dy1) / det)
     } else {
         (0.0, 0.0)
     };

@@ -13,7 +13,11 @@ use core::fmt;
 use serde::{de::DeserializeOwned, Deserialize};
 pub use serde_json::Value;
 
+pub mod assets;
+pub mod dcc;
+pub mod font_metrics;
 mod location;
+pub mod qa;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -35,7 +39,7 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    fn new(source: &str, path: String, kind: ErrorKind, message: String) -> Self {
+    pub(crate) fn new(source: &str, path: String, kind: ErrorKind, message: String) -> Self {
         Self {
             source: source.into(),
             path,
