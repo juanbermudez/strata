@@ -1,0 +1,158 @@
+name: Cross-Backend Determinism Matrix
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * *"
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: determinism-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TARGET_DIR: target
+  DETERMINISM_SEEDS: "1000"
+  DETERMINISM_TICKS: "120"
+  DETERMINISM_START_SEED: "1"
+
+jobs:
+  run-matrix:
+    name: Run (${{ matrix.backend }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: metal
+            os: macos-14
+            wasm_check: false
+          - backend: dx12
+            os: windows-latest
+            wasm_check: false
+          - backend: vulkan
+            os: ubuntu-latest
+            wasm_check: false
+          # Note (G1): webgpu-wasm compile-checks wasm32-unknown-unknown and smoke-checks
+          # Node V8 WebAssembly while running native x86_64 parity (not wasm32 runtime parity).
+          # Full 1,000-seed Native aarch64 vs Node V8 Bare WASM parity runs in the downstream
+          # host game repository's determinism CLI (kept outside this engine-only repo).
+          - backend: webgpu-wasm
+            os: ubuntu-latest
+            wasm_check: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.wasm_check && 'wasm32-unknown-unknown' || '' }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux audio headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
+
+      - name: Install Node.js for wasm32 V8 check
+        if: matrix.wasm_check
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Verify wasm32 build and Node V8 smoke check (G1 - native x86_64 parity only; full wasm parity runs in downstream host game CLI)
+        if: matrix.wasm_check
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --target wasm32-unknown-unknown -p strata-core -p strata-world
+          node -e '
+            const wasmBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+            WebAssembly.instantiate(wasmBytes).then(() => {
+              console.log("Node V8 WebAssembly runtime OK:", process.version);
+            });
+          '
+
+      # Note (G1): for backend=webgpu-wasm this step runs the native x86_64 binary, not wasm32.
+      # Full 1,000-seed Native aarch64 vs Node V8 Bare WASM parity runs in the downstream host game CLI.
+      - name: Run 1000-seed determinism suite (${{ matrix.backend }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --release -p strata-cli --bin strata -- determinism run \
+            --seeds "${DETERMINISM_SEEDS}" \
+            --start-seed "${DETERMINISM_START_SEED}" \
+            --ticks "${DETERMINISM_TICKS}" \
+            --backend "${{ matrix.backend }}" \
+            --out "determinism-${{ matrix.backend }}.json"
+
+      - name: Upload determinism artifact (${{ matrix.backend }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: determinism-${{ matrix.backend }}
+          path: determinism-${{ matrix.backend }}.json
+          if-no-files-found: error
+          retention-days: 14
+
+  compare:
+    name: Compare all backends against metal
+    runs-on: ubuntu-latest
+    needs: run-matrix
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux audio headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
+
+      - name: Download all backend determinism artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: determinism-*
+          merge-multiple: true
+
+      - name: Verify all 4 backend reports are present
+        shell: bash
+        run: |
+          set -euo pipefail
+          for backend in metal dx12 vulkan webgpu-wasm; do
+            test -f "artifacts/determinism-${backend}.json"
+          done
+          ls -lh artifacts/
+
+      - name: Compare dx12, vulkan, and webgpu-wasm against metal
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p strata-cli --bin strata
+          BIN="target/release/strata"
+          status=0
+          for backend in dx12 vulkan webgpu-wasm; do
+            echo "=== Comparing metal vs ${backend} ==="
+            if ! "${BIN}" determinism compare \
+              --left "artifacts/determinism-metal.json" \
+              --right "artifacts/determinism-${backend}.json" \
+              --json; then
+              status=1
+            fi
+          done
+          exit "${status}"
