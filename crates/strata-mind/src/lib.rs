@@ -18,11 +18,13 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod adapter;
 pub mod coordinator;
 pub mod decision;
 pub mod legality;
 pub mod perception;
 
+pub use adapter::*;
 pub use coordinator::*;
 pub use decision::*;
 pub use legality::*;
