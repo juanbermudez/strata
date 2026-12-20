@@ -40,6 +40,10 @@ jobs:
           - backend: vulkan
             os: ubuntu-latest
             wasm_check: false
+          # Note (G1): webgpu-wasm compile-checks wasm32-unknown-unknown and smoke-checks
+          # Node V8 WebAssembly while running native x86_64 parity (not wasm32 runtime parity).
+          # Full 1,000-seed Native aarch64 vs Node V8 Bare WASM parity runs in the downstream
+          # host game repository's determinism CLI (kept outside this engine-only repo).
           - backend: webgpu-wasm
             os: ubuntu-latest
             wasm_check: true
@@ -56,13 +60,17 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install Linux audio headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
+
       - name: Install Node.js for wasm32 V8 check
         if: matrix.wasm_check
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: Verify wasm32 crate build and Node V8 WebAssembly runtime
+      - name: Verify wasm32 build and Node V8 smoke check (G1 - native x86_64 parity only; full wasm parity runs in downstream host game CLI)
         if: matrix.wasm_check
         shell: bash
         run: |
@@ -75,6 +83,8 @@ jobs:
             });
           '
 
+      # Note (G1): for backend=webgpu-wasm this step runs the native x86_64 binary, not wasm32.
+      # Full 1,000-seed Native aarch64 vs Node V8 Bare WASM parity runs in the downstream host game CLI.
       - name: Run 1000-seed determinism suite (${{ matrix.backend }})
         shell: bash
         run: |
@@ -108,6 +118,10 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux audio headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
 
       - name: Download all backend determinism artifacts
         uses: actions/download-artifact@v4

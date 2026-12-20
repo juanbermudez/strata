@@ -227,6 +227,15 @@ fn fnv1a_update(mut acc: u64, bytes: &[u8]) -> u64 {
     acc
 }
 
+fn compute_matrix_digest(sorted_seeds: &[SeedReport]) -> String {
+    let mut matrix_acc = FNV_OFFSET;
+    for sr in sorted_seeds {
+        matrix_acc = fnv1a_update(matrix_acc, &sr.seed.to_le_bytes());
+        matrix_acc = fnv1a_update(matrix_acc, sr.final_hash.as_bytes());
+    }
+    hex64(matrix_acc)
+}
+
 fn core_fixture_digest() -> Result<u64, String> {
     let mut occupancy = BuildingState16B::new_planar(1, 2, Bitboard64::<Planar8x8>::full().bits);
     let damage = occupancy.damage_and_collapse(0xff00);
@@ -626,14 +635,12 @@ fn run_cmd(mut args: &[&str]) -> Result<(), String> {
         .map_err(|e| format!("failed to parse canonical scene: {e}"))?;
 
     let mut seed_reports = Vec::with_capacity(seed_count as usize);
-    let mut matrix_acc = FNV_OFFSET;
     for offset in 0..seed_count {
         let seed = start + offset;
         let sr = run_seed(&doc, core_digest, seed, tick_count)?;
-        matrix_acc = fnv1a_update(matrix_acc, &seed.to_le_bytes());
-        matrix_acc = fnv1a_update(matrix_acc, sr.final_hash.as_bytes());
         seed_reports.push(sr);
     }
+    let matrix_digest = compute_matrix_digest(&seed_reports);
 
     let report = DeterminismReport {
         schema: REPORT_SCHEMA.into(),
@@ -642,7 +649,7 @@ fn run_cmd(mut args: &[&str]) -> Result<(), String> {
         start_seed: start,
         seed_count,
         ticks: tick_count,
-        matrix_digest: hex64(matrix_acc),
+        matrix_digest,
         seeds: seed_reports,
     };
 
@@ -669,7 +676,7 @@ fn run_cmd(mut args: &[&str]) -> Result<(), String> {
 
 fn load_report(path: &str) -> Result<DeterminismReport, String> {
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let report: DeterminismReport =
+    let mut report: DeterminismReport =
         serde_json::from_slice(&bytes).map_err(|e| format!("{path}: invalid report JSON: {e}"))?;
     if report.schema != REPORT_SCHEMA {
         return Err(format!(
@@ -677,6 +684,13 @@ fn load_report(path: &str) -> Result<DeterminismReport, String> {
             report.schema
         ));
     }
+    if report.seed_count == 0 {
+        return Err(format!("{path}: seed_count must be >= 1"));
+    }
+    let last_seed = report
+        .start_seed
+        .checked_add(report.seed_count - 1)
+        .ok_or_else(|| format!("{path}: start_seed + seed_count overflows u64"))?;
     if report.seeds.len() as u64 != report.seed_count {
         return Err(format!(
             "{path}: seed_count {} does not match seeds array length {}",
@@ -684,11 +698,72 @@ fn load_report(path: &str) -> Result<DeterminismReport, String> {
             report.seeds.len()
         ));
     }
+    report.seeds.sort_by_key(|s| s.seed);
+    let expected_ticks = report.ticks as usize;
+    for (offset, sr) in report.seeds.iter().enumerate() {
+        let expected_seed = report.start_seed + offset as u64;
+        if sr.seed != expected_seed {
+            return Err(format!(
+                "{path}: seed IDs must form contiguous range {}..={last_seed}; expected seed {expected_seed}, got {}",
+                report.start_seed, sr.seed
+            ));
+        }
+        if sr.tick_columns.len() != expected_ticks {
+            return Err(format!(
+                "{path}: seed {} tick_columns length {} does not match ticks {}",
+                sr.seed,
+                sr.tick_columns.len(),
+                report.ticks
+            ));
+        }
+    }
+    let expected_digest = compute_matrix_digest(&report.seeds);
+    if report.matrix_digest != expected_digest {
+        return Err(format!(
+            "{path}: matrix_digest '{}' does not match recomputed digest '{expected_digest}'",
+            report.matrix_digest
+        ));
+    }
     Ok(report)
 }
 
+fn emit_compare_error_json(as_json: bool, msg: String) -> String {
+    if as_json {
+        let payload = json!({
+            "schema": COMPARE_SCHEMA,
+            "ok": false,
+            "error": msg,
+        });
+        println!("{payload}");
+    }
+    msg
+}
+
 fn compare_seed(left: &SeedReport, right: &SeedReport) -> Option<Divergence> {
-    let mut seed_div: Option<Divergence> = None;
+    for (lt, rt) in left.tick_columns.iter().zip(right.tick_columns.iter()) {
+        if lt.tick != rt.tick {
+            return Some(Divergence {
+                seed: left.seed,
+                tick: Some(lt.tick),
+                column: "tick".into(),
+                left_value: lt.tick.to_string(),
+                right_value: rt.tick.to_string(),
+            });
+        }
+        for col in COLUMN_NAMES {
+            let lv = lt.column(col);
+            let rv = rt.column(col);
+            if lv != rv {
+                return Some(Divergence {
+                    seed: left.seed,
+                    tick: Some(lt.tick),
+                    column: col.into(),
+                    left_value: lv.into(),
+                    right_value: rv.into(),
+                });
+            }
+        }
+    }
     if left.tick_columns.len() != right.tick_columns.len() {
         return Some(Divergence {
             seed: left.seed,
@@ -698,37 +773,8 @@ fn compare_seed(left: &SeedReport, right: &SeedReport) -> Option<Divergence> {
             right_value: right.tick_columns.len().to_string(),
         });
     }
-    for (lt, rt) in left.tick_columns.iter().zip(right.tick_columns.iter()) {
-        if lt.tick != rt.tick {
-            seed_div = Some(Divergence {
-                seed: left.seed,
-                tick: Some(lt.tick),
-                column: "tick".into(),
-                left_value: lt.tick.to_string(),
-                right_value: rt.tick.to_string(),
-            });
-            break;
-        }
-        for col in COLUMN_NAMES {
-            let lv = lt.column(col);
-            let rv = rt.column(col);
-            if lv != rv {
-                seed_div = Some(Divergence {
-                    seed: left.seed,
-                    tick: Some(lt.tick),
-                    column: col.into(),
-                    left_value: lv.into(),
-                    right_value: rv.into(),
-                });
-                break;
-            }
-        }
-        if seed_div.is_some() {
-            break;
-        }
-    }
-    if seed_div.is_none() && left.final_hash != right.final_hash {
-        seed_div = Some(Divergence {
+    if left.final_hash != right.final_hash {
+        return Some(Divergence {
             seed: left.seed,
             tick: None,
             column: "final_hash".into(),
@@ -736,7 +782,7 @@ fn compare_seed(left: &SeedReport, right: &SeedReport) -> Option<Divergence> {
             right_value: right.final_hash.clone(),
         });
     }
-    seed_div
+    None
 }
 
 fn compare_cmd(mut args: &[&str]) -> Result<(), String> {
@@ -764,26 +810,27 @@ fn compare_cmd(mut args: &[&str]) -> Result<(), String> {
 
     let left_path = left_path.ok_or(USAGE)?;
     let right_path = right_path.ok_or(USAGE)?;
-    let mut left = load_report(left_path)?;
-    let mut right = load_report(right_path)?;
+    let mut left = load_report(left_path).map_err(|e| emit_compare_error_json(as_json, e))?;
+    let mut right = load_report(right_path).map_err(|e| emit_compare_error_json(as_json, e))?;
 
     if left.start_seed != right.start_seed
         || left.seed_count != right.seed_count
         || left.ticks != right.ticks
     {
-        return Err(format!(
-            "metadata mismatch: left(start_seed={}, seed_count={}, ticks={}) != right(start_seed={}, seed_count={}, ticks={})",
-            left.start_seed,
-            left.seed_count,
-            left.ticks,
-            right.start_seed,
-            right.seed_count,
-            right.ticks
+        return Err(emit_compare_error_json(
+            as_json,
+            format!(
+                "metadata mismatch: left(start_seed={}, seed_count={}, ticks={}) != right(start_seed={}, seed_count={}, ticks={})",
+                left.start_seed,
+                left.seed_count,
+                left.ticks,
+                right.start_seed,
+                right.seed_count,
+                right.ticks
+            ),
         ));
     }
 
-    left.seeds.sort_by_key(|s| s.seed);
-    right.seeds.sort_by_key(|s| s.seed);
     for sr in &mut left.seeds {
         sr.tick_columns.sort_by_key(|t| t.tick);
     }
@@ -879,5 +926,48 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         ["run", rest @ ..] => run_cmd(rest),
         ["compare", rest @ ..] => compare_cmd(rest),
         _ => Err(USAGE.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_tick(tick: u64, tag: &str) -> TickColumns {
+        TickColumns {
+            tick,
+            world_hash: format!("w{tag}"),
+            rng_hash: format!("r{tag}"),
+            motion_hash: format!("m{tag}"),
+            entity_hash: format!("e{tag}"),
+            event_hash: format!("v{tag}"),
+        }
+    }
+
+    #[test]
+    fn compare_seed_scans_common_prefix_before_len_mismatch() {
+        let left = SeedReport {
+            seed: 7,
+            final_hash: "0000000000000001".into(),
+            tick_columns: (0..6).map(|t| sample_tick(t, "a")).collect(),
+        };
+        let mut right = SeedReport {
+            seed: 7,
+            final_hash: "0000000000000001".into(),
+            tick_columns: (0..4).map(|t| sample_tick(t, "a")).collect(),
+        };
+        let len_div = compare_seed(&left, &right).expect("expected length divergence");
+        assert_eq!(len_div.tick, None);
+        assert_eq!(len_div.column, "tick_columns_len");
+        assert_eq!(len_div.left_value, "6");
+        assert_eq!(len_div.right_value, "4");
+
+        right.tick_columns[2].event_hash = "tampered".into();
+        let prefix_div = compare_seed(&left, &right).expect("expected prefix divergence");
+        assert_eq!(prefix_div.seed, 7);
+        assert_eq!(prefix_div.tick, Some(2));
+        assert_eq!(prefix_div.column, "event_hash");
+        assert_eq!(prefix_div.left_value, "va");
+        assert_eq!(prefix_div.right_value, "tampered");
     }
 }
