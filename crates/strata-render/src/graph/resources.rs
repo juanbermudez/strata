@@ -49,9 +49,9 @@ impl Texture {
 
     pub(super) fn dimensions(&self) -> (u32, u32) {
         match &self.data {
-            TextureData::Rgba8 { levels, .. } => levels
-                .first()
-                .map_or((1, 1), RgbaImage::dimensions),
+            TextureData::Rgba8 { levels, .. } => {
+                levels.first().map_or((1, 1), RgbaImage::dimensions)
+            }
             TextureData::Hdr { width, height, .. } => (*width, *height),
         }
     }
@@ -134,104 +134,93 @@ pub(super) const SHADOW_MAP_SIZE: u32 = 1024;
 pub(super) const SHADOW_CASCADES: u32 = 3;
 
 pub(super) struct Layouts {
-    pub frame: g::BindGroupLayout,
+    pub frame_mesh: g::BindGroupLayout,
+    pub frame_sky: g::BindGroupLayout,
     pub material: g::BindGroupLayout,
     pub terrain_layers: g::BindGroupLayout,
     pub decal_atlas: g::BindGroupLayout,
     pub pyro: g::BindGroupLayout,
     pub scene: g::BindGroupLayout,
     pub world: g::BindGroupLayout,
+    pub sky_cloud: g::BindGroupLayout,
     pub depth_1x: g::BindGroupLayout,
     pub depth_msaa: g::BindGroupLayout,
     pub post: g::BindGroupLayout,
     pub empty: g::BindGroupLayout,
+    additional: Vec<(LayoutId, g::BindGroupLayout)>,
 }
 
 impl Layouts {
     pub fn new(d: &g::Device) -> Self {
-        let tex = sampled(g::TextureViewDimension::D2, false);
-        let tex_arr = sampled(g::TextureViewDimension::D2Array, false);
-        let samp = g::BindingType::Sampler(g::SamplerBindingType::Filtering);
+        use LayoutId::*;
+        let mut layouts: Vec<_> = ledger::LAYOUT_DESCS
+            .iter()
+            .map(|desc| (desc.id, desc.build(d)))
+            .collect();
+        let mut take = |id| {
+            let index = layouts
+                .iter()
+                .position(|(key, _)| *key == id)
+                .expect("missing layout");
+            layouts.swap_remove(index).1
+        };
         Self {
-            frame: layout(d, &[buffer(false), tex, samp]),
-            material: layout(
-                d,
-                &[
-                    buffer(false),
-                    tex,
-                    tex,
-                    tex,
-                    tex,
-                    tex,
-                    samp,
-                    sampled(g::TextureViewDimension::Cube, false),
-                    tex,
-                    buffer(false),
-                ],
-            ),
-            terrain_layers: layout(
-                d,
-                &[
-                    buffer(false),
-                    tex_arr,
-                    tex_arr,
-                    tex_arr,
-                    tex_arr,
-                    tex,
-                    samp,
-                    sampled(g::TextureViewDimension::Cube, false),
-                    tex,
-                    buffer(false),
-                ],
-            ),
-            decal_atlas: layout(
-                d,
-                &[
-                    buffer(true),
-                    tex,
-                    tex,
-                    tex,
-                    tex,
-                    buffer(false),
-                    samp,
-                    sampled(g::TextureViewDimension::Cube, false),
-                    tex,
-                    buffer(false),
-                ],
-            ),
-            pyro: layout(d, &[buffer(false), tex, tex, tex, tex, tex, samp]),
-            scene: layout(d, &[buffer(true); 4]),
-            world: layout(
-                d,
-                &[
-                    sampled(g::TextureViewDimension::D2Array, true),
-                    g::BindingType::Sampler(g::SamplerBindingType::Comparison),
-                    tex,
-                    samp,
-                    tex,
-                    sampled(g::TextureViewDimension::D3, false),
-                    tex,
-                    tex,
-                    tex,
-                    sampled(g::TextureViewDimension::D2, true),
-                ],
-            ),
-            depth_1x: layout(d, &[sampled(g::TextureViewDimension::D2, true)]),
-            depth_msaa: layout(
-                d,
-                &[g::BindingType::Texture {
-                    sample_type: g::TextureSampleType::Depth,
-                    view_dimension: g::TextureViewDimension::D2,
-                    multisampled: true,
-                }],
-            ),
-            post: layout(d, &[tex, tex, tex, samp, tex, tex]),
-            empty: layout(d, &[]),
+            frame_mesh: take(FrameMesh),
+            frame_sky: take(FrameSky),
+            material: take(Material),
+            terrain_layers: take(TerrainLayers),
+            decal_atlas: take(DecalAtlas),
+            pyro: take(Pyro),
+            scene: take(Scene),
+            world: take(World),
+            sky_cloud: take(SkyCloud),
+            depth_1x: take(Depth1x),
+            depth_msaa: take(DepthMsaa),
+            post: take(Post),
+            empty: take(Empty),
+            additional: layouts,
         }
+    }
+
+    fn get(&self, id: LayoutId) -> &g::BindGroupLayout {
+        match id {
+            LayoutId::FrameMesh => &self.frame_mesh,
+            LayoutId::FrameSky => &self.frame_sky,
+            LayoutId::Material => &self.material,
+            LayoutId::TerrainLayers => &self.terrain_layers,
+            LayoutId::DecalAtlas => &self.decal_atlas,
+            LayoutId::Pyro => &self.pyro,
+            LayoutId::Scene => &self.scene,
+            LayoutId::World => &self.world,
+            LayoutId::SkyCloud => &self.sky_cloud,
+            LayoutId::Depth1x => &self.depth_1x,
+            LayoutId::DepthMsaa => &self.depth_msaa,
+            LayoutId::Post => &self.post,
+            LayoutId::Empty => &self.empty,
+            _ => {
+                &self
+                    .additional
+                    .iter()
+                    .find(|(key, _)| *key == id)
+                    .expect("missing layout")
+                    .1
+            }
+        }
+    }
+
+    pub fn pipeline(&self, d: &g::Device, name: &str) -> g::PipelineLayout {
+        let (_, groups) = ledger::PIPELINE_LAYOUTS
+            .iter()
+            .find(|(pipeline, _)| *pipeline == name)
+            .expect("missing pipeline layout");
+        let count = groups
+            .iter()
+            .rposition(|&id| id != LayoutId::Empty)
+            .map_or(0, |i| i + 1);
+        pipeline_layout(d, &groups.map(|id| self.get(id))[..count])
     }
 }
 
-// One wrapped cell on each axis lets the clamp sampler interpolate across the seam.
 pub(super) fn noise_volume(d: &g::Device, q: &g::Queue) -> g::TextureView {
     const PERIOD: u32 = 64;
     const EDGE: u32 = PERIOD + 1;
@@ -676,7 +665,10 @@ pub(super) fn response_mip_chain(base: RgbaImage, srgb: bool) -> Vec<RgbaImage> 
 /// Source texels and integer overlap weights (in units of 1/dst source texels) for one
 /// destination texel. The weights for a destination texel sum to `src`.
 fn box_taps(src: u32, dst: u32, i: u32) -> impl Iterator<Item = (u32, u64)> {
-    let (lo, hi) = (u64::from(i) * u64::from(src), u64::from(i + 1) * u64::from(src));
+    let (lo, hi) = (
+        u64::from(i) * u64::from(src),
+        u64::from(i + 1) * u64::from(src),
+    );
     let dst = u64::from(dst);
     ((lo / dst) as u32..hi.div_ceil(dst) as u32).filter_map(move |j| {
         let overlap = hi.min((u64::from(j) + 1) * dst) - lo.max(u64::from(j) * dst);
@@ -724,7 +716,6 @@ fn box_downsample(src: &RgbaImage, srgb: bool) -> RgbaImage {
                 }
             }
         }
-        // Round to nearest, ties up, in exact integer arithmetic.
         let round = |sum: u64| ((2 * sum + total) / (2 * total)).min(255) as u8;
         let mut out = sums.map(round);
         if srgb {
@@ -941,7 +932,10 @@ impl Graph {
         {
             return Err("invalid HDR texture dimensions".into());
         }
-        let slot = self.textures.get_mut(id.0).ok_or("unknown texture handle")?;
+        let slot = self
+            .textures
+            .get_mut(id.0)
+            .ok_or("unknown texture handle")?;
         if slot.response {
             return Err("surface response textures are immutable".into());
         }
@@ -1247,7 +1241,12 @@ impl Graph {
                 .into(),
             Vec3::from(variation.macro_tints[1]).extend(0.).into(),
         ];
-        let u = upload(d, "terrain layer constants", &uniform_data, g::BufferUsages::UNIFORM);
+        let u = upload(
+            d,
+            "terrain layer constants",
+            &uniform_data,
+            g::BufferUsages::UNIFORM,
+        );
         let splat_view = &self.textures[desc.splat_mask.map_or(0, |h| h.0)].view;
         let env = self.environment.get_mut().unwrap();
         let binding = bind(
@@ -1357,7 +1356,6 @@ impl Graph {
         replacement.ui_style = style;
         replacement.backdrop = backdrop;
         self.textures[id.0] = replacement;
-        // Material bind groups capture a view of the previous allocation.
         for i in 0..self.materials.len() {
             let (m, response) = (self.materials[i].desc, self.materials[i].response);
             if [m.albedo, m.normal, m.metal_rough, m.occlusion, m.emissive].contains(&Some(id)) {
@@ -1406,7 +1404,6 @@ impl Graph {
                     if premul_rgba.len() != levels[0].len() {
                         return Err("invalid UI texture byte length".into());
                     }
-                    // Reuse pre-allocated recovery buffer in place without reallocating Vec<u8>.
                     encode_ui_rgba(premul_rgba, &mut levels[0]);
                     true
                 } else {
@@ -1569,7 +1566,12 @@ impl Graph {
                 Vec3::from(r.substrate_rgb)
                     .extend(r.substrate_roughness)
                     .into(),
-                [r.substrate_metallic, r.damage_scale, r.wear_scale, r.thermal_gain],
+                [
+                    r.substrate_metallic,
+                    r.damage_scale,
+                    r.wear_scale,
+                    r.thermal_gain,
+                ],
                 Vec3::from(r.flash_rgb).extend(1.).into(),
             ),
         };

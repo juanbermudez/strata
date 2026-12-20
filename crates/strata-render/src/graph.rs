@@ -1,3 +1,4 @@
+pub(crate) mod ledger;
 mod passes;
 mod resources;
 pub(crate) mod ui_sdf;
@@ -7,10 +8,11 @@ use crate::{
     *,
 };
 use glam::{Mat4, Vec2, Vec3, Vec4};
+use ledger::LayoutId;
 use resources::*;
 use std::sync::Mutex;
 pub(crate) use ui_sdf::UiSource;
-use ui_sdf::{UiPlan, UiSdfGpu};
+use ui_sdf::{UiPlan, UiSdfGpu, UiSdfPass};
 use wgpu::{self as g, util::DeviceExt};
 pub(crate) const FORMAT: g::TextureFormat = g::TextureFormat::Rgba8UnormSrgb;
 fn view(v: &g::TextureView) -> g::BindingResource<'_> {
@@ -187,9 +189,9 @@ impl OutputPipes {
         quad: &g::ShaderModule,
         format: g::TextureFormat,
     ) -> Self {
-        let wl = pipeline_layout(d, &[&l.frame, &l.material, &l.scene, &l.world]);
-        let pl = pipeline_layout(d, &[&l.frame, &l.empty, &l.empty, &l.post]);
-        let single = pipeline_layout(d, &[&l.frame]);
+        let wl = l.pipeline(d, "pbr_opaque");
+        let pl = l.pipeline(d, "post");
+        let single = l.pipeline(d, "ui");
         let target = [format];
         let fullscreen = |fs| {
             Pipeline {
@@ -307,12 +309,13 @@ struct Pipes {
 
 impl Pipes {
     fn new(d: &g::Device, l: &Layouts, m: &Modules, samples: u32) -> Self {
-        let wl = pipeline_layout(d, &[&l.frame, &l.material, &l.scene, &l.world]);
-        let tl = pipeline_layout(d, &[&l.frame, &l.terrain_layers, &l.scene, &l.world]);
-        let dl = pipeline_layout(d, &[&l.frame, &l.decal_atlas, &l.scene, &l.world]);
-        let fl = pipeline_layout(d, &[&l.frame, &l.pyro, &l.scene, &l.world]);
-        let vl = pipeline_layout(d, &[&l.frame, &l.empty, &l.scene, &l.world]);
-        let pl = pipeline_layout(d, &[&l.frame, &l.empty, &l.empty, &l.post]);
+        let wl = l.pipeline(d, "pbr_opaque");
+        let sky_layout = l.pipeline(d, "sky");
+        let tl = l.pipeline(d, "terrain_layered");
+        let dl = l.pipeline(d, "decal");
+        let fl = l.pipeline(d, "fx");
+        let vl = l.pipeline(d, "volumetric_raymarch");
+        let pl = l.pipeline(d, "post");
         let scene_hdr = crate::shading::scene_hdr(d);
         let pair = [scene_hdr, AUX];
         let build = |vs, fs, targets: &[g::TextureFormat], samples, depth, cull, blend| {
@@ -387,7 +390,16 @@ impl Pipes {
                     None,
                     None,
                 ),
-                sky: build("screen", Some("sky"), &pair, s, Some(false), None, None),
+                sky: Pipeline {
+                    vertex: "screen",
+                    fragment: Some("sky"),
+                    targets: &pair,
+                    samples: s,
+                    depth: Some(false),
+                    cull: None,
+                    blend: None,
+                }
+                .build(d, &sky_layout, &m.world),
                 mesh: build(
                     "mesh",
                     Some(opaque_fs),
@@ -483,7 +495,7 @@ impl Pipes {
             }
             .build(d, &pl, &m.gtao)
         };
-        let dl_1x = pipeline_layout(d, &[&l.frame, &l.empty, &l.empty, &l.depth_1x]);
+        let dl_1x = l.pipeline(d, "depth_downsample_1x");
         let nearest_1x = Pipeline {
             vertex: "screen",
             fragment: Some("nearest_depth"),
@@ -495,7 +507,7 @@ impl Pipes {
         }
         .build(d, &dl_1x, &m.depth_downsample_1x);
         let (depth_downsample, nearest) = if samples > 1 {
-            let dl_msaa = pipeline_layout(d, &[&l.frame, &l.empty, &l.empty, &l.depth_msaa]);
+            let dl_msaa = l.pipeline(d, "depth_downsample_msaa");
             let ds = Pipeline {
                 vertex: "screen",
                 fragment: Some("depth_downsample"),
@@ -540,7 +552,7 @@ impl Pipes {
             .build(d, &dl_1x, &m.depth_downsample_1x);
             (ds, nd)
         };
-        let single = pipeline_layout(d, &[&l.frame]);
+        let single = l.pipeline(d, "ibl");
         let bake = |fs| {
             Pipeline {
                 vertex: "screen",
@@ -631,6 +643,16 @@ impl Pipes {
     }
 }
 
+/// Builds the pipelines used by the scene renderer on a caller-provided device.
+pub fn build_boot_pipelines(d: &g::Device, q: &g::Queue, sample_count: u32) {
+    let graph = Graph::new(d, q, sample_count);
+    let _diagnostic_canopy = graph.diagnostic_canopy(d);
+    let mut ui = graph.ui_gpu.lock().unwrap();
+    let _native = ui.pipeline(d, FORMAT, UiSdfPass::Native);
+    let _display = ui.pipeline(d, FORMAT, UiSdfPass::Display);
+    let _glow = ui.pipeline(d, HDR, UiSdfPass::Glow);
+}
+
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Counts {
     pub calls: u32,
@@ -657,11 +679,17 @@ impl Counts {
     }
 }
 
+#[derive(Clone)]
+struct FrameGroups {
+    mesh_group: g::BindGroup,
+    sky_group: g::BindGroup,
+}
+
 struct FrameBinding {
     texture: g::TextureView,
     equirect: bool,
     uniform: g::Buffer,
-    group: g::BindGroup,
+    groups: FrameGroups,
     bytes: Vec<u8>,
 }
 
@@ -702,6 +730,7 @@ pub(crate) struct Graph {
     environment: Mutex<Environment>,
     targets: Mutex<Option<Targets>>,
     lattice: g::TextureView,
+    sky_cloud: g::BindGroup,
     dummy_depth: g::TextureView,
     dummy_spot_depth: g::TextureView,
     quad: Mesh,
@@ -735,6 +764,21 @@ impl Graph {
         let repeat = sampler(g::AddressMode::Repeat, g::AddressMode::Repeat);
         let equirect = sampler(g::AddressMode::Repeat, g::AddressMode::ClampToEdge);
         let empty = bind(d, &layouts.empty, &[]);
+        let lattice = noise_volume(d, q);
+        let sky_cloud = d.create_bind_group(&g::BindGroupDescriptor {
+            label: Some("sky cloud"),
+            layout: &layouts.sky_cloud,
+            entries: &[
+                g::BindGroupEntry {
+                    binding: 3,
+                    resource: g::BindingResource::Sampler(&clamp),
+                },
+                g::BindGroupEntry {
+                    binding: 5,
+                    resource: view(&lattice),
+                },
+            ],
+        });
         let mut sphere = MeshBuilder::default();
         sphere.add_icosphere(1., 3);
         let mut geo = MeshBuilder::default();
@@ -761,14 +805,9 @@ impl Graph {
             ]
             .map(|p| Vertex44B::new(Vec3::from(p), Vec3::from(p).normalize(), Vec2::ZERO))
             .to_vec(),
-            // Outward-facing CCW triangles so front-face culling renders the far faces of the decal volume.
             indices: vec![
-                4, 5, 6, 4, 6, 7, // +Z
-                1, 0, 3, 1, 3, 2, // -Z
-                5, 1, 2, 5, 2, 6, // +X
-                0, 4, 7, 0, 7, 3, // -X
-                7, 6, 2, 7, 2, 3, // +Y
-                0, 1, 5, 0, 5, 4, // -Y
+                4, 5, 6, 4, 6, 7, 1, 0, 3, 1, 3, 2, 5, 1, 2, 5, 2, 6, 0, 4, 7, 0, 7, 3, 7, 6, 2, 7,
+                2, 3, 0, 1, 5, 0, 5, 4,
             ],
         };
         let quad = MeshBuilder {
@@ -787,7 +826,6 @@ impl Graph {
         let neutral_arm = solid_rgba8_view(d, q, "neutral arm", [255, 200, 0, 255]);
         let white_ao = solid_rgba8_view(d, q, "white ao contact", [255, 255, 255, 255]);
 
-        // Procedural 6-way pyro flipbook fallback so explosions & smoke look great out of the box.
         let fallback_pyro = crate::pyro::generate_fallback_sheets();
         let pyro_u = upload(
             d,
@@ -882,7 +920,8 @@ impl Graph {
             exposure_state: Mutex::new(ExposureState::default()),
             environment: Mutex::new(Environment::new(d)),
             targets: Mutex::new(None),
-            lattice: noise_volume(d, q),
+            lattice,
+            sky_cloud,
             dummy_depth,
             dummy_spot_depth: subview(&dummy_depth_tex, 0, 0),
             sphere: m(geo),
@@ -940,7 +979,7 @@ impl Graph {
             .unwrap()
             .get_or_insert_with(|| {
                 let l = &self.layouts;
-                let wl = pipeline_layout(d, &[&l.frame, &l.material, &l.scene, &l.world]);
+                let wl = l.pipeline(d, "pbr_opaque");
                 Pipeline {
                     vertex: "mesh",
                     fragment: Some("canopy_diagnostic"),
@@ -1122,7 +1161,6 @@ pub fn compute_shadow_cascades(camera: CameraDesc, lighting: LightingParams) -> 
     let s1 = 105.0_f32.min(max_dist).max(s0);
     let s2 = max_dist.max(s1);
 
-    // Unproject the 4 far NDC corners into view-space unit-Z rays (`z = -1`).
     let ndc_corners = [
         Vec4::new(-1.0, -1.0, 1.0, 1.0),
         Vec4::new(1.0, -1.0, 1.0, 1.0),
@@ -1135,7 +1173,6 @@ pub fn compute_shadow_cascades(camera: CameraDesc, lighting: LightingParams) -> 
         p / (-p.z).max(0.0001)
     });
 
-    // Overlap cascade near planes by 15% to guarantee seamless cross-cascade PCF blending.
     let ranges = [
         (near, s0),
         ((s0 * 0.85).max(near), s1),
@@ -1157,7 +1194,6 @@ pub fn compute_shadow_cascades(camera: CameraDesc, lighting: LightingParams) -> 
             .iter()
             .map(|c| c.distance(center_vs))
             .fold(0.0_f32, f32::max);
-        // Quantize bounding-sphere radius in view space so it is invariant to camera pose.
         let radius = ((raw_radius * 16.0).ceil() / 16.0).max(1.0);
         radii[k] = radius;
 
@@ -1440,7 +1476,6 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
     let drops =
         default_drops.max((160. * f.sky.weather.rain_intensity.clamp(0., 1.)).ceil() as u32);
     for i in 0..drops {
-        // Wrap a deterministic field around the camera as it crosses cells.
         let hash = |salt: u32| {
             let mut n = i.wrapping_mul(0x85ebca6b) ^ salt;
             n = (n ^ (n >> 16)).wrapping_mul(0xc2b2ae35);
@@ -1470,7 +1505,7 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod uniform_tests {
     use super::*;
     use g::naga::{
@@ -1574,8 +1609,6 @@ mod uniform_tests {
         );
         assert_eq!(span, 80);
         assert_eq!(global_array_stride(&module, "poses"), 80);
-        // m0 = [mesh_id, damage, thermal_heat, hit_flash]; m1 = [coat_wear, burn_flags,
-        // entity_packed, scar]. Distinct sentinels must land in their own lanes.
         let pose = PoseInstance80B {
             meta0: [11., 0.25, 0.5, 0.75],
             meta1: [0.125, 3., 4097., 0.875],
@@ -1636,7 +1669,6 @@ mod uniform_tests {
             [0.1, 0.2, 0.3, 0.25, 0.9, 0.6, 0.4, 2.5, 7., 8., 9., 1.]
         );
         assert_eq!(enabled.response_lanes()[2][3], 1.);
-        // An explicitly neutral response is still mode 1.
         let neutral = SurfaceResponseDesc {
             substrate_rgb: [0.; 3],
             substrate_roughness: 0.045,
@@ -1744,7 +1776,6 @@ mod uniform_tests {
     fn response_mips_keep_channels_independent() {
         use image::{Rgba, RgbaImage};
         let mut img = RgbaImage::new(2, 2);
-        // Bright RGB only where alpha is zero; black RGB where alpha is full.
         img.put_pixel(0, 0, Rgba([255, 255, 255, 0]));
         img.put_pixel(1, 0, Rgba([255, 255, 255, 0]));
         img.put_pixel(0, 1, Rgba([0, 0, 0, 255]));
@@ -1764,14 +1795,11 @@ mod uniform_tests {
         let levels = resources::response_mip_chain(row, false);
         assert_eq!(levels.len(), 2);
         assert_eq!(levels[1].get_pixel(0, 0).0[3], 85);
-        // Odd 5x3 chain reaches 1x1 with exact area weights (5 -> 2 -> 1, 3 -> 1).
         let mut odd = RgbaImage::new(5, 3);
         odd.put_pixel(2, 1, Rgba([0, 0, 0, 255]));
         let levels = resources::response_mip_chain(odd, false);
         let dims: Vec<_> = levels.iter().map(|l| l.dimensions()).collect();
         assert_eq!(dims, [(5, 3), (2, 1), (1, 1)]);
-        // Each destination texel covers 2.5 x 3 source texels; half the centre texel lies in
-        // each, so coverage = 255 * 0.5 / 7.5 = 17.
         assert_eq!(levels[1].get_pixel(0, 0).0[3], 17);
         assert_eq!(levels[1].get_pixel(1, 0).0[3], 17);
         assert_eq!(levels[2].get_pixel(0, 0).0[3], 17);

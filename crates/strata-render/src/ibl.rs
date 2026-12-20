@@ -1,11 +1,30 @@
 use crate::{LightingParams, SkyAtmosphereParams};
 use glam::Vec3;
 use image::RgbaImage;
+use wgpu as g;
 
 /// Maximum HDR luminance allowed into prefiltered specular & diffuse SH IBL
 /// so extreme single-pixel sun fireflies do not destabilize mip convolution
 /// while preserving true 10:1–50:1 outdoor sun-to-sky dynamic range.
 pub(crate) const IBL_FIREFLY_CLAMP: f32 = 64.0;
+
+pub(crate) fn bind_frame_sky(
+    d: &g::Device,
+    frame_sky: &g::BindGroupLayout,
+    uniform: &g::Buffer,
+    panorama: &g::TextureView,
+    sampler: &g::Sampler,
+) -> g::BindGroup {
+    crate::shading::bind(
+        d,
+        frame_sky,
+        &[
+            uniform.as_entire_binding(),
+            g::BindingResource::TextureView(panorama),
+            g::BindingResource::Sampler(sampler),
+        ],
+    )
+}
 
 pub(crate) enum PanoramaSource<'a> {
     Sdr(&'a RgbaImage),
@@ -58,7 +77,6 @@ pub fn decode_radiance_hdr(bytes: &[u8]) -> Result<(u32, u32, Vec<[f32; 4]>), St
             }
         }
     }
-    // Some legacy RGBE files omit FORMAT; accept them, reject explicit non-RGBE above.
     let _ = format_seen;
 
     let res_line = read_hdr_line(bytes, &mut pos)?;
@@ -145,11 +163,10 @@ fn decode_scanline(bytes: &[u8], pos: &mut usize, out: &mut [[u8; 4]]) -> Result
     let b2 = bytes[*pos + 2];
     let b3 = bytes[*pos + 3];
 
-    let is_new_rle =
-        (8..=0x7fff).contains(&w) && b0 == 2 && b1 == 2 && (b2 & 0x80) == 0 && {
-            let encoded_w = ((b2 as usize) << 8) | (b3 as usize);
-            encoded_w == w
-        };
+    let is_new_rle = (8..=0x7fff).contains(&w) && b0 == 2 && b1 == 2 && (b2 & 0x80) == 0 && {
+        let encoded_w = ((b2 as usize) << 8) | (b3 as usize);
+        encoded_w == w
+    };
 
     if is_new_rle {
         *pos += 4;
@@ -191,7 +208,6 @@ fn decode_scanline(bytes: &[u8], pos: &mut usize, out: &mut [[u8; 4]]) -> Result
         return Ok(());
     }
 
-    // Uncompressed or old-style RLE scanline.
     let mut x = 0usize;
     let mut rshift = 0u32;
     while x < w {
@@ -247,7 +263,7 @@ fn rgbe_to_linear_rgba(rgbe: [u8; 4], inv_exposure: f32) -> [f32; 4] {
 pub(crate) fn f32_to_f16(value: f32) -> u16 {
     if !value.is_finite() {
         return if value.is_sign_positive() {
-            0x7bff // max finite f16 (65504.0)
+            0x7bff
         } else {
             0x0000
         };
@@ -275,7 +291,6 @@ pub(crate) fn f32_to_f16(value: f32) -> u16 {
         let sub = ((mant + round) >> shift) as u16;
         return sign | sub;
     }
-    // Round-to-nearest-even in the 10-bit significand.
     let mut half_exp = new_exp as u16;
     let mut half_frac = (frac + 0x0000_0fff + ((frac >> 13) & 1)) >> 13;
     if half_frac >= 0x0400 {
@@ -376,12 +391,13 @@ pub(crate) fn diffuse(
                     + light.sun * n.dot(sun_dir).max(0.).powi(700)
             }
         };
-        // Match the panorama night exposure and integrate the static disc and corona into diffuse SH.
         let mut color = if panorama.is_some() && daylight < 1. {
             let target = sky.horizon.lerp(sky.zenith, smooth(y.abs() / 0.72));
             let luminance = color.dot(Vec3::new(0.2126, 0.7152, 0.0722));
-            let norm_chroma = (color / luminance.max(0.004)).clamp(Vec3::splat(0.30), Vec3::splat(1.75));
-            let cloud_mod = Vec3::splat(0.60).lerp(norm_chroma, smooth((luminance - 0.0005) / 0.0055));
+            let norm_chroma =
+                (color / luminance.max(0.004)).clamp(Vec3::splat(0.30), Vec3::splat(1.75));
+            let cloud_mod =
+                Vec3::splat(0.60).lerp(norm_chroma, smooth((luminance - 0.0005) / 0.0055));
             let cloud_detail = 0.48 + 0.88 * (luminance / (0.015 + luminance));
             (target * cloud_mod * cloud_detail).lerp(color, daylight)
         } else {
@@ -392,7 +408,8 @@ pub(crate) fn diffuse(
             let edge = smooth((r - 0.92) / 0.04);
             let corona = 0.24 * (-1.35 * (r - 1.).max(0.)).exp();
             let rim = 1.5 * (-((r - 0.98) / 0.08).powi(2)).exp();
-            color = color * edge + sky.celestial_color * sky.celestial_strength * (rim + corona * edge);
+            color =
+                color * edge + sky.celestial_color * sky.celestial_strength * (rim + corona * edge);
         }
         let basis = [
             0.282095,
@@ -441,10 +458,8 @@ mod tests {
     }
 
     fn encode_hdr_uncompressed(width: u32, height: u32, pixels: &[[f32; 3]]) -> Vec<u8> {
-        let mut out = format!(
-            "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {height} +X {width}\n"
-        )
-        .into_bytes();
+        let mut out =
+            format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {height} +X {width}\n").into_bytes();
         for &rgb in pixels {
             out.extend_from_slice(&linear_to_rgbe(rgb));
         }
@@ -472,7 +487,6 @@ mod tests {
                 .map(|&rgb| linear_to_rgbe(rgb))
                 .collect();
             for ch in 0..4 {
-                // Mix an RLE run (first half) and literal bytes (second half).
                 let mut x = 0;
                 while x < w {
                     let val = encoded[x][ch];
@@ -512,7 +526,6 @@ mod tests {
     fn decode_radiance_hdr_uncompressed_and_rle_preserve_high_dynamic_range() {
         let (w, h) = (16u32, 8u32);
         let mut src = vec![[0.25f32, 0.45, 0.85]; (w * h) as usize];
-        // Bright solar disc well above 8-bit SDR ceiling (1.0), plus black pixel.
         src[0] = [0.0, 0.0, 0.0];
         src[5] = [32.0, 24.0, 14.0];
         src[6] = [48.0, 36.0, 18.0];
@@ -544,33 +557,33 @@ mod tests {
             );
         }
 
-        // Verify EXPOSURE scaling divides stored radiance cleanly.
         let exposed = encode_hdr_new_rle(w, h, Some(2.0), &src);
         let (_, _, decoded_exp) = decode_radiance_hdr(&exposed).unwrap();
         assert!((decoded_exp[5][0] - 16.0).abs() < 0.5);
 
-        // Verify invalid headers fail cleanly instead of panicking.
         assert!(decode_radiance_hdr(b"not an hdr").is_err());
         assert!(decode_radiance_hdr(b"#?RADIANCE\nFORMAT=32-bit_rle_xyze\n\n-Y 2 +X 2\n").is_err());
     }
 
     #[test]
     fn f32_to_f16_preserves_hdr_sun_values_without_overflow() {
-        let encoded = encode_rgba16f(&[[0.0, 1.0, 32.0, 1.0], [f32::INFINITY, f32::NAN, 100_000.0, 1.0]]);
-        assert_eq!(encoded[0], 0x0000); // 0.0
-        assert_eq!(encoded[1], 0x3c00); // 1.0
-        assert_eq!(encoded[2], 0x5000); // 32.0
-        assert_eq!(encoded[3], 0x3c00); // 1.0
-        assert_eq!(encoded[4], 0x7bff); // +Inf -> max finite f16
-        assert_eq!(encoded[5], 0x0000); // NaN -> 0.0
-        assert_eq!(encoded[6], 0x7bff); // > 65504 -> max finite f16
+        let encoded = encode_rgba16f(&[
+            [0.0, 1.0, 32.0, 1.0],
+            [f32::INFINITY, f32::NAN, 100_000.0, 1.0],
+        ]);
+        assert_eq!(encoded[0], 0x0000);
+        assert_eq!(encoded[1], 0x3c00);
+        assert_eq!(encoded[2], 0x5000);
+        assert_eq!(encoded[3], 0x3c00);
+        assert_eq!(encoded[4], 0x7bff);
+        assert_eq!(encoded[5], 0x0000);
+        assert_eq!(encoded[6], 0x7bff);
     }
 
     #[test]
     fn diffuse_sh_preserves_hdr_sun_energy() {
         let (w, h) = (32u32, 16u32);
         let mut pixels = vec![[0.2f32, 0.3, 0.5, 1.0]; (w * h) as usize];
-        // Bright HDR upper-hemisphere sun patch (> 20.0 radiance).
         for y in 2..6 {
             for x in 12..18 {
                 pixels[(y * w + x) as usize] = [28.0, 22.0, 14.0, 1.0];
@@ -585,7 +598,10 @@ mod tests {
                 pixels: &pixels,
             }),
         );
-        // DC band (sh[0]) should reflect significant HDR energy well above SDR sky average.
-        assert!(sh[0][0] > 3.0, "expected HDR DC band > 3.0, got {:?}", sh[0]);
+        assert!(
+            sh[0][0] > 3.0,
+            "expected HDR DC band > 3.0, got {:?}",
+            sh[0]
+        );
     }
 }
