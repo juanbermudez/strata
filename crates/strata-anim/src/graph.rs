@@ -4,11 +4,13 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use strata_core::math::{atan2_f32, floor_f32, max_f32, min_f32, smootherstep_f32};
-use strata_core::{DetHasher, Quat, Vec3};
+use strata_core::math::{atan2_f32, floor_f32, lerp_f32, max_f32, min_f32, smootherstep_f32};
+use strata_core::{canon_f32, DetHasher, Quat, Vec3};
 
 use crate::clip::{blend_alpha, lerp_duration, AnimClip, AnimClipEvent};
+use crate::morph::{MorphRig, MorphSample, MorphWeights};
 use crate::skeleton::{JointId, LocalPose, ModelPose, Skeleton, SkinningPalette};
+use crate::twist::{apply_twist_links, TwistLink};
 use crate::xform::{
     hash_str, hash_vec3, quat_from_scaled_axis, quat_neg, quat_slerp, quat_to_scaled_axis,
     JointTransform,
@@ -61,10 +63,6 @@ impl AnimParamValue {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Blend spaces
-// ---------------------------------------------------------------------------
-
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BlendSample1D {
     pub threshold: f32,
@@ -81,7 +79,6 @@ pub struct BlendSpace1D {
 
 impl BlendSpace1D {
     pub fn new(param: impl Into<String>, mut samples: Vec<BlendSample1D>) -> Self {
-        // Stable insertion sort keeps equal thresholds in declaration order.
         for i in 1..samples.len() {
             let mut j = i;
             while j > 0 && samples[j - 1].threshold > samples[j].threshold {
@@ -114,10 +111,6 @@ impl BlendSpace1D {
         (lo, hi, blend_alpha(s[lo].threshold, s[hi].threshold, v))
     }
 }
-
-// ---------------------------------------------------------------------------
-// Bone masks
-// ---------------------------------------------------------------------------
 
 /// Per-joint layer weights in `[0, 1]`.
 #[derive(Clone, Debug, PartialEq)]
@@ -169,10 +162,6 @@ fn clamp01(v: f32) -> f32 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Inertialization
-// ---------------------------------------------------------------------------
-
 /// Quintic decay of one scalar offset (Bollo, "Inertialization", GDC 2018).
 ///
 /// `x(0) = x0`, `x'(0) = v0`, and `x`, `x'`, `x''` all reach zero at `t1`,
@@ -193,7 +182,6 @@ impl InertialCurve {
         if !(x0.is_finite() && duration.is_finite()) || x0 <= 0.0 || duration <= 1e-6 {
             return Self::default();
         }
-        // Moving away from the target is clamped (the offset can only decay).
         let v0 = if v0.is_finite() {
             min_f32(v0, 0.0)
         } else {
@@ -206,11 +194,15 @@ impl InertialCurve {
         if t1 <= 1e-6 {
             return Self::default();
         }
+        let a0 = max_f32(0.0, (-8.0 * v0 * t1 - 20.0 * x0) / (t1 * t1));
+        Self::from_boundary(x0, v0, a0, t1)
+    }
+
+    fn from_boundary(x0: f32, v0: f32, a0: f32, t1: f32) -> Self {
         let t2 = t1 * t1;
         let t3 = t2 * t1;
         let t4 = t3 * t1;
         let t5 = t4 * t1;
-        let a0 = max_f32(0.0, (-8.0 * v0 * t1 - 20.0 * x0) / t2);
         Self {
             x0,
             v0,
@@ -232,11 +224,23 @@ impl InertialCurve {
         ((((self.k5 * t + self.k4) * t + self.k3) * t + 0.5 * self.a0) * t + self.v0) * t + self.x0
     }
 
+    fn sample(&self, t: f32) -> MorphSample {
+        if self.t1 <= 0.0 || t >= self.t1 {
+            return MorphSample::default();
+        }
+        MorphSample {
+            value: self.eval(t),
+            velocity: (((5.0 * self.k5 * t + 4.0 * self.k4) * t + 3.0 * self.k3) * t + self.a0) * t
+                + self.v0,
+            acceleration: ((20.0 * self.k5 * t + 12.0 * self.k4) * t + 6.0 * self.k3) * t + self.a0,
+        }
+    }
+
     fn hash_into(&self, h: &mut DetHasher) {
         for v in [
             self.x0, self.v0, self.a0, self.t1, self.k5, self.k4, self.k3,
         ] {
-            h.write_f32(v);
+            h.write_u32(canon_f32(v));
         }
     }
 }
@@ -313,7 +317,6 @@ impl Inertializer {
         tgt: &JointTransform,
         duration: f32,
     ) -> JointOffset {
-        // Translation.
         let off = src.translation - tgt.translation;
         let x0 = off.len();
         let (pos_dir, pos) = if x0 > 1e-6 {
@@ -327,7 +330,6 @@ impl Inertializer {
             (Vec3::ZERO, InertialCurve::default())
         };
 
-        // Rotation: q_off * target == source.
         let tgt_inv = tgt.rotation.normalize().conjugate();
         let q_off = positive_w((src.rotation.normalize() * tgt_inv).normalize());
         let scaled = quat_to_scaled_axis(q_off);
@@ -407,10 +409,6 @@ fn positive_w(q: Quat) -> Quat {
         q
     }
 }
-
-// ---------------------------------------------------------------------------
-// Graph definition
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StateMotion {
@@ -536,6 +534,8 @@ impl AnimLayer {
 pub struct AnimGraph {
     pub clips: Vec<AnimClip>,
     pub layers: Vec<AnimLayer>,
+    /// Links are applied in this order after blending local poses.
+    pub twist_links: Vec<TwistLink>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -554,11 +554,17 @@ impl AnimGraph {
         Self {
             clips,
             layers: Vec::new(),
+            twist_links: Vec::new(),
         }
     }
 
     pub fn with_layer(mut self, layer: AnimLayer) -> Self {
         self.layers.push(layer);
+        self
+    }
+
+    pub fn with_twist_links(mut self, links: Vec<TwistLink>) -> Self {
+        self.twist_links = links;
         self
     }
 
@@ -654,24 +660,34 @@ impl AnimGraph {
         params: &BTreeMap<String, AnimParamValue>,
         rest: &[JointTransform],
         out: &mut [JointTransform],
-    ) {
+        morphs: &MorphRig,
+    ) -> Vec<MorphSample> {
         match motion {
             StateMotion::Clip { clip, .. } => {
                 let c = &self.clips[*clip];
                 c.sample(phase * c.duration_sec, rest, out);
+                morphs.sample_clip(*clip, c, phase)
             }
             StateMotion::BlendSpace1D(bs) => {
                 let (lo, hi, a) = bs.weights(param_f32(params, &bs.param));
-                let ca = &self.clips[bs.samples[lo].clip];
+                let left = bs.samples[lo].clip;
+                let ca = &self.clips[left];
                 ca.sample(phase * ca.duration_sec, rest, out);
+                let mut samples = morphs.sample_clip(left, ca, phase);
                 if lo != hi && a > 0.0 {
-                    let cb = &self.clips[bs.samples[hi].clip];
+                    let right = bs.samples[hi].clip;
+                    let cb = &self.clips[right];
                     let mut other = rest.to_vec();
                     cb.sample(phase * cb.duration_sec, rest, &mut other);
                     for (o, b) in out.iter_mut().zip(other.iter()) {
                         *o = o.lerp(b, a);
                     }
+                    let other = morphs.sample_clip(right, cb, phase);
+                    for (o, b) in samples.iter_mut().zip(other) {
+                        *o = o.lerp(b, a);
+                    }
                 }
+                samples
             }
         }
     }
@@ -716,10 +732,6 @@ fn condition_met(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Runtime instance
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Debug, PartialEq)]
 struct LayerRuntime {
     state: usize,
@@ -730,6 +742,65 @@ struct LayerRuntime {
     prev_pose: Vec<JointTransform>,
     last_dt: f32,
     history: u8,
+    morphs: MorphLayer,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct MorphLayer {
+    samples: Vec<MorphSample>,
+    offsets: Vec<InertialCurve>,
+}
+
+impl MorphLayer {
+    fn update(
+        &mut self,
+        mut samples: Vec<MorphSample>,
+        phase_rate: f32,
+        switched: bool,
+        inertializer: &Inertializer,
+    ) {
+        for sample in &mut samples {
+            *sample = sample.at_rate(phase_rate);
+        }
+        if !inertializer.is_active()
+            || inertializer.blend_duration_sec <= 1e-6
+            || self.samples.len() != samples.len()
+        {
+            self.offsets.clear();
+        } else if switched {
+            let duration = inertializer.blend_duration_sec;
+            self.offsets.clear();
+            self.offsets
+                .extend(self.samples.iter().zip(&samples).map(|(source, target)| {
+                    InertialCurve::from_boundary(
+                        source.value - target.value,
+                        source.velocity - target.velocity,
+                        source.acceleration - target.acceleration,
+                        duration,
+                    )
+                }));
+        }
+        for (sample, offset) in samples.iter_mut().zip(&self.offsets) {
+            let offset = offset.sample(inertializer.elapsed());
+            sample.value += offset.value;
+            sample.velocity += offset.velocity;
+            sample.acceleration += offset.acceleration;
+        }
+        self.samples = samples;
+    }
+
+    fn hash_into(&self, h: &mut DetHasher) {
+        h.write_u64(self.samples.len() as u64);
+        for sample in &self.samples {
+            for v in [sample.value, sample.velocity, sample.acceleration] {
+                h.write_u32(canon_f32(v));
+            }
+        }
+        h.write_u64(self.offsets.len() as u64);
+        for offset in &self.offsets {
+            offset.hash_into(h);
+        }
+    }
 }
 
 /// Everything produced by one [`AnimGraphInstance::step`].
@@ -769,6 +840,7 @@ impl AnimGraphInstance {
                 prev_pose: Vec::new(),
                 last_dt: 0.0,
                 history: 0,
+                morphs: MorphLayer::default(),
             })
             .collect();
         Ok(Self {
@@ -828,13 +900,36 @@ impl AnimGraphInstance {
 
     /// Advances every layer by `dt` seconds and produces the skinning palette.
     pub fn step(&mut self, graph: &AnimGraph, skeleton: &Skeleton, dt: f32) -> AnimStepOutput {
+        self.step_with_morphs(
+            graph,
+            skeleton,
+            &MorphRig::default(),
+            dt,
+            &mut MorphWeights::default(),
+        )
+    }
+
+    /// Advances joints and morphs together. Bone masks apply only to joints.
+    /// The base layer supplies morph values and other layers blend by their layer weight.
+    pub fn step_with_morphs(
+        &mut self,
+        graph: &AnimGraph,
+        skeleton: &Skeleton,
+        morphs: &MorphRig,
+        dt: f32,
+        weights: &mut MorphWeights,
+    ) -> AnimStepOutput {
         let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         let rest = skeleton.rest_locals();
         let mut events = Vec::new();
         let mut transitioned = false;
         let mut layer_poses: Vec<Vec<JointTransform>> = Vec::with_capacity(graph.layers.len());
+        let target_count = morphs.target_names.len();
+        weights.reset(target_count);
 
-        for (layer, rt) in graph.layers.iter().zip(self.layers.iter_mut()) {
+        for (layer_index, (layer, rt)) in
+            graph.layers.iter().zip(self.layers.iter_mut()).enumerate()
+        {
             let params = &mut self.params;
             let state = &layer.states[rt.state];
             let (rate, looping, event_clip) = graph.motion_timing(&state.motion, params);
@@ -866,13 +961,8 @@ impl AnimGraphInstance {
             }
 
             let mut pose = rest.clone();
-            graph.sample_motion(
-                &layer.states[rt.state].motion,
-                rt.phase,
-                params,
-                &rest,
-                &mut pose,
-            );
+            let motion = &layer.states[rt.state].motion;
+            let samples = graph.sample_motion(motion, rt.phase, params, &rest, &mut pose, morphs);
             match blend {
                 Some(d) if rt.history >= 1 => {
                     let prev_pose = (rt.history >= 2 && rt.last_dt > 0.0)
@@ -883,6 +973,31 @@ impl AnimGraphInstance {
                 None => rt.inertializer.advance(dt),
             }
             rt.inertializer.apply(&mut pose);
+            if target_count != 0 {
+                let phase_rate = if blend.is_some() {
+                    graph.motion_timing(motion, params).0
+                } else if !looping && rt.phase >= 1.0 {
+                    0.0
+                } else {
+                    rate
+                };
+                rt.morphs
+                    .update(samples, phase_rate, blend.is_some(), &rt.inertializer);
+                for (weight, sample) in weights.0.iter_mut().zip(&rt.morphs.samples) {
+                    if layer_index == 0 {
+                        *weight = sample.value;
+                    } else if rt.weight > 0.0 {
+                        match layer.blend_mode {
+                            LayerBlendMode::Override => {
+                                *weight = lerp_f32(*weight, sample.value, rt.weight);
+                            }
+                            LayerBlendMode::Additive => *weight += sample.value * rt.weight,
+                        }
+                    }
+                }
+            } else if !rt.morphs.samples.is_empty() {
+                rt.morphs = MorphLayer::default();
+            }
             rt.prev_pose = core::mem::replace(&mut rt.last_pose, pose.clone());
             rt.last_dt = dt;
             rt.history = rt.history.saturating_add(1).min(2);
@@ -917,6 +1032,7 @@ impl AnimGraphInstance {
             }
         }
 
+        apply_twist_links(&graph.twist_links, &rest, &mut base);
         let local_pose = LocalPose { joints: base };
         let model_pose = skeleton.model_pose(&local_pose);
         let palette = skeleton.skinning_palette(&model_pose);
@@ -959,6 +1075,11 @@ impl AnimGraphInstance {
                 for j in pose {
                     j.hash_into(h);
                 }
+            }
+        }
+        if self.layers.iter().any(|l| !l.morphs.samples.is_empty()) {
+            for layer in &self.layers {
+                layer.morphs.hash_into(h);
             }
         }
     }
