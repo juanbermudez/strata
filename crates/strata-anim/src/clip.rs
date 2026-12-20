@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use strata_core::math::{clamp_f32, floor_f32, lerp_f32};
 use strata_core::{Quat, Vec3};
 
+pub use crate::clip_bank::{decode_bank, encode_bank, ClipBankError, ClipBankV1};
 use crate::skeleton::JointId;
 use crate::xform::{quat_slerp, JointTransform};
 
@@ -12,15 +13,27 @@ use crate::xform::{quat_slerp, JointTransform};
 pub const MAX_EVENT_CYCLES_PER_QUERY: i64 = 1024;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct KeyVec3 {
+pub struct Key<T> {
     pub time: f32,
-    pub value: Vec3,
+    pub value: T,
 }
 
+pub type KeyVec3 = Key<Vec3>;
+pub type KeyQuat = Key<Quat>;
+
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct KeyQuat {
-    pub time: f32,
-    pub value: Quat,
+pub struct SplineTangents<T> {
+    pub incoming: T,
+    pub outgoing: T,
+}
+
+/// Cubic channels supply one tangent pair per key, in key order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ChannelInterpolation<T> {
+    Step,
+    #[default]
+    Linear,
+    CubicSpline(Vec<SplineTangents<T>>),
 }
 
 /// Keyframe channels for one joint. Empty channels keep the rest value.
@@ -31,6 +44,9 @@ pub struct AnimTrack {
     pub translation: Vec<KeyVec3>,
     pub rotation: Vec<KeyQuat>,
     pub scale: Vec<KeyVec3>,
+    pub translation_interpolation: ChannelInterpolation<Vec3>,
+    pub rotation_interpolation: ChannelInterpolation<Quat>,
+    pub scale_interpolation: ChannelInterpolation<Vec3>,
 }
 
 impl AnimTrack {
@@ -58,27 +74,35 @@ impl AnimTrack {
 
     /// Overwrites the animated channels of `out` at `t` seconds.
     pub fn sample_into(&self, t: f32, out: &mut JointTransform) {
-        if let Some(v) = sample_vec3(&self.translation, t) {
+        if let Some(v) = sample_vec3(&self.translation, &self.translation_interpolation, t) {
             out.translation = v;
         }
-        if let Some(q) = sample_quat(&self.rotation, t) {
+        if let Some(q) = sample_quat(&self.rotation, &self.rotation_interpolation, t) {
             out.rotation = q;
         }
-        if let Some(v) = sample_vec3(&self.scale, t) {
+        if let Some(v) = sample_vec3(&self.scale, &self.scale_interpolation, t) {
             out.scale = v;
         }
     }
 }
 
 /// Returns `(lo, hi, alpha)` for the segment bracketing `t`.
-fn segment(times: impl Fn(usize) -> f32, len: usize, t: f32) -> (usize, usize, f32) {
-    if len == 1 || t <= times(0) {
+pub(crate) fn segment(times: impl Fn(usize) -> f32, len: usize, t: f32) -> (usize, usize, f32) {
+    bracket(times, len, t, false)
+}
+
+pub(crate) fn bracket(
+    times: impl Fn(usize) -> f32,
+    len: usize,
+    t: f32,
+    right_at_start: bool,
+) -> (usize, usize, f32) {
+    if len == 1 || t < times(0) || (!right_at_start && t == times(0)) {
         return (0, 0, 0.0);
     }
     if t >= times(len - 1) {
         return (len - 1, len - 1, 0.0);
     }
-    // Binary search for the first key with time > t.
     let (mut lo, mut hi) = (0usize, len - 1);
     while hi - lo > 1 {
         let mid = (lo + hi) / 2;
@@ -97,23 +121,82 @@ fn segment(times: impl Fn(usize) -> f32, len: usize, t: f32) -> (usize, usize, f
     (lo, hi, alpha)
 }
 
-fn sample_vec3(keys: &[KeyVec3], t: f32) -> Option<Vec3> {
+fn sample_vec3(keys: &[KeyVec3], interp: &ChannelInterpolation<Vec3>, t: f32) -> Option<Vec3> {
     if keys.is_empty() {
         return None;
     }
     let (a, b, alpha) = segment(|i| keys[i].time, keys.len(), t);
-    Some(keys[a].value.lerp(keys[b].value, alpha))
+    match interp {
+        ChannelInterpolation::Step => Some(keys[a].value),
+        ChannelInterpolation::Linear => Some(keys[a].value.lerp(keys[b].value, alpha)),
+        ChannelInterpolation::CubicSpline(tangents) => {
+            if a == b {
+                return Some(keys[a].value);
+            }
+            let span = keys[b].time - keys[a].time;
+            let p = keys[a].value;
+            let q = keys[b].value;
+            let m = tangents.get(a)?.outgoing.scale(span);
+            let n = tangents.get(b)?.incoming.scale(span);
+            Some(Vec3::new(
+                hermite(p.x, m.x, q.x, n.x).eval(alpha),
+                hermite(p.y, m.y, q.y, n.y).eval(alpha),
+                hermite(p.z, m.z, q.z, n.z).eval(alpha),
+            ))
+        }
+    }
 }
 
-fn sample_quat(keys: &[KeyQuat], t: f32) -> Option<Quat> {
+fn sample_quat(keys: &[KeyQuat], interp: &ChannelInterpolation<Quat>, t: f32) -> Option<Quat> {
     if keys.is_empty() {
         return None;
     }
     let (a, b, alpha) = segment(|i| keys[i].time, keys.len(), t);
-    if a == b {
+    if a == b || matches!(interp, ChannelInterpolation::Step) {
         return Some(keys[a].value.normalize());
     }
-    Some(quat_slerp(keys[a].value, keys[b].value, alpha))
+    match interp {
+        ChannelInterpolation::CubicSpline(tangents) => {
+            let span = keys[b].time - keys[a].time;
+            let p = keys[a].value;
+            let q = keys[b].value;
+            let m = tangents.get(a)?.outgoing;
+            let n = tangents.get(b)?.incoming;
+            Some(
+                Quat::new(
+                    hermite(p.x, m.x * span, q.x, n.x * span).eval(alpha),
+                    hermite(p.y, m.y * span, q.y, n.y * span).eval(alpha),
+                    hermite(p.z, m.z * span, q.z, n.z * span).eval(alpha),
+                    hermite(p.w, m.w * span, q.w, n.w * span).eval(alpha),
+                )
+                .normalize(),
+            )
+        }
+        _ => Some(quat_slerp(keys[a].value, keys[b].value, alpha)),
+    }
+}
+
+pub(crate) struct Hermite {
+    pub(crate) cubic: f32,
+    pub(crate) quadratic: f32,
+    pub(crate) linear: f32,
+    initial: f32,
+}
+
+impl Hermite {
+    pub(crate) fn eval(&self, t: f32) -> f32 {
+        ((self.cubic * t + self.quadratic) * t + self.linear) * t + self.initial
+    }
+}
+
+pub(crate) fn hermite(p: f32, m: f32, q: f32, n: f32) -> Hermite {
+    let delta = q - p;
+    Hermite {
+        cubic: -2.0 * delta + m + n,
+        quadratic: 3.0 * delta - 2.0 * m - n,
+        linear: m,
+        initial: p,
+    }
 }
 
 /// A named marker fired when playback crosses `normalized_time` (`0..=1`).
@@ -130,7 +213,7 @@ pub struct AnimClip {
     pub duration_sec: f32,
     pub looping: bool,
     pub tracks: Vec<AnimTrack>,
-    events: Vec<AnimClipEvent>,
+    pub(crate) events: Vec<AnimClipEvent>,
 }
 
 impl AnimClip {
