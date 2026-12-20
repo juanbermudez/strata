@@ -4,10 +4,13 @@ use alloc::{string::String, vec::Vec};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    MindAgentSpec, MindRejectReason, PerceptionPacket, UtilityFallbackPolicy, ValidatedDecision,
+    sanitize_utterance, DecisionLimits, DecisionSource, MindAgentSpec, MindRejectReason,
+    PerceptionPacket, UtilityFallbackPolicy, ValidatedDecision,
 };
 
 pub const ADAPTER_SCHEMA_VERSION: u32 = 1;
+
+const MAX_KEY_BYTES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdapterError {
@@ -46,6 +49,39 @@ pub struct CalibrationAdapterTable {
     pub source_tape_digest: String,
     pub entries: Vec<AdapterRuleEntry>,
     pub sha256: String,
+}
+
+fn valid_key(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let ab = if i < a.len() { a[i] } else { 0 };
+        let bb = if i < b.len() { b[i] } else { 0 };
+        diff |= usize::from(ab ^ bb);
+    }
+    diff == 0
+}
+
+fn sort_entries_canonical(entries: &mut [AdapterRuleEntry]) {
+    entries.sort_by(|a, b| {
+        a.bucket_key
+            .cmp(&b.bucket_key)
+            .then_with(|| a.var_name.cmp(&b.var_name))
+            .then_with(|| a.min_value.cmp(&b.min_value))
+            .then_with(|| a.max_value.cmp(&b.max_value))
+            .then_with(|| a.action.cmp(&b.action))
+            .then_with(|| a.target_tag.cmp(&b.target_tag))
+            .then_with(|| a.value_i64.cmp(&b.value_i64))
+            .then_with(|| a.score_delta_milli.cmp(&b.score_delta_milli))
+            .then_with(|| a.utterance.cmp(&b.utterance))
+    });
 }
 
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
@@ -200,17 +236,44 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 impl CalibrationAdapterTable {
+    fn validate_structure(&self) -> Result<(), AdapterError> {
+        if self.schema_version != ADAPTER_SCHEMA_VERSION {
+            return Err(AdapterError::InvalidSchema(self.schema_version));
+        }
+        if self.entries.is_empty() {
+            return Err(AdapterError::EmptyTable);
+        }
+        if !valid_key(&self.adapter_id, MAX_KEY_BYTES) {
+            return Err(AdapterError::InvalidKey(self.adapter_id.clone()));
+        }
+        for entry in &self.entries {
+            if entry.bucket_key != "*" && !valid_key(&entry.bucket_key, MAX_KEY_BYTES) {
+                return Err(AdapterError::InvalidKey(entry.bucket_key.clone()));
+            }
+            if let Some(var_name) = &entry.var_name {
+                if !valid_key(var_name, MAX_KEY_BYTES) {
+                    return Err(AdapterError::InvalidKey(var_name.clone()));
+                }
+            }
+            if let Some(target_tag) = &entry.target_tag {
+                if !valid_key(target_tag, MAX_KEY_BYTES) {
+                    return Err(AdapterError::InvalidKey(target_tag.clone()));
+                }
+            }
+            if entry.min_value > entry.max_value {
+                return Err(AdapterError::InvalidKey(entry.bucket_key.clone()));
+            }
+            if !valid_key(&entry.action, MAX_KEY_BYTES) {
+                return Err(AdapterError::DisallowedAction(entry.action.clone()));
+            }
+        }
+        Ok(())
+    }
+
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut payload = self.clone();
         payload.sha256.clear();
-        payload.entries.sort_by(|a, b| {
-            a.bucket_key
-                .cmp(&b.bucket_key)
-                .then_with(|| a.var_name.cmp(&b.var_name))
-                .then_with(|| a.min_value.cmp(&b.min_value))
-                .then_with(|| a.max_value.cmp(&b.max_value))
-                .then_with(|| a.action.cmp(&b.action))
-        });
+        sort_entries_canonical(&mut payload.entries);
         serde_json::to_vec(&payload).unwrap_or_default()
     }
 
@@ -224,15 +287,23 @@ impl CalibrationAdapterTable {
     }
 
     pub fn verify_digest(&self) -> Result<(), AdapterError> {
-        if self.schema_version != ADAPTER_SCHEMA_VERSION {
-            return Err(AdapterError::InvalidSchema(self.schema_version));
-        }
+        self.validate_structure()?;
         let actual = self.compute_digest();
-        if actual != self.sha256 {
+        if !ct_eq(actual.as_bytes(), self.sha256.as_bytes()) {
             return Err(AdapterError::DigestMismatch {
                 expected: self.sha256.clone(),
                 actual,
             });
+        }
+        Ok(())
+    }
+
+    pub fn validate_for_spec(&self, spec: &MindAgentSpec) -> Result<(), AdapterError> {
+        self.verify_digest()?;
+        for entry in &self.entries {
+            if !spec.allowed_actions.contains(&entry.action) {
+                return Err(AdapterError::DisallowedAction(entry.action.clone()));
+            }
         }
         Ok(())
     }
@@ -249,6 +320,14 @@ impl CalibrationAdapterTable {
     }
 }
 
+struct Candidate {
+    score: i64,
+    action: String,
+    target: Option<String>,
+    value_i64: i64,
+    utterance: String,
+}
+
 pub struct AdapterLookupPolicy {
     table: CalibrationAdapterTable,
     fallback: UtilityFallbackPolicy,
@@ -257,13 +336,11 @@ pub struct AdapterLookupPolicy {
 
 impl AdapterLookupPolicy {
     pub fn new(
-        table: CalibrationAdapterTable,
+        mut table: CalibrationAdapterTable,
         fallback: UtilityFallbackPolicy,
     ) -> Result<Self, AdapterError> {
         table.verify_digest()?;
-        if table.entries.is_empty() {
-            return Err(AdapterError::EmptyTable);
-        }
+        sort_entries_canonical(&mut table.entries);
         Ok(Self {
             table,
             fallback,
@@ -286,6 +363,113 @@ impl AdapterLookupPolicy {
         packet: &PerceptionPacket,
     ) -> Result<ValidatedDecision, MindRejectReason> {
         self.lookups.set(self.lookups.get().saturating_add(1));
-        self.fallback.decide(request_id, spec, packet)
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for rule in &self.fallback.rules {
+            if !spec.allowed_actions.contains(&rule.action) {
+                continue;
+            }
+            let target = match &rule.target_tag {
+                Some(tag) => match packet.nearest_with_tag(tag) {
+                    Some(e) => Some(e.key.clone()),
+                    None => continue,
+                },
+                None => None,
+            };
+            candidates.push(Candidate {
+                score: rule.score(packet),
+                action: rule.action.clone(),
+                target,
+                value_i64: rule.value_i64,
+                utterance: rule.utterance.clone(),
+            });
+        }
+
+        for entry in &self.table.entries {
+            if !spec.allowed_actions.contains(&entry.action) {
+                continue;
+            }
+            let bucket_match = entry.bucket_key == "*"
+                || entry.bucket_key == spec.agent_id
+                || packet.knows(&entry.bucket_key)
+                || packet.nearest_with_tag(&entry.bucket_key).is_some();
+            if !bucket_match {
+                continue;
+            }
+            let var_match = match &entry.var_name {
+                None => true,
+                Some(var_name) => {
+                    let value = packet.self_var(var_name).unwrap_or(0);
+                    value >= entry.min_value && value <= entry.max_value
+                }
+            };
+            if !var_match {
+                continue;
+            }
+            let resolved_target = match &entry.target_tag {
+                Some(tag) => match packet.nearest_with_tag(tag) {
+                    Some(e) => Some(e.key.clone()),
+                    None => continue,
+                },
+                None => None,
+            };
+
+            let mut matched_existing = false;
+            for candidate in &mut candidates {
+                if candidate.action == entry.action {
+                    candidate.score = candidate.score.saturating_add(entry.score_delta_milli);
+                    if candidate.target.is_none() && resolved_target.is_some() {
+                        candidate.target.clone_from(&resolved_target);
+                    }
+                    if entry.value_i64 != 0 {
+                        candidate.value_i64 = entry.value_i64;
+                    }
+                    if !entry.utterance.is_empty() {
+                        candidate.utterance.clone_from(&entry.utterance);
+                    }
+                    matched_existing = true;
+                }
+            }
+            if !matched_existing {
+                candidates.push(Candidate {
+                    score: entry.score_delta_milli,
+                    action: entry.action.clone(),
+                    target: resolved_target,
+                    value_i64: entry.value_i64,
+                    utterance: entry.utterance.clone(),
+                });
+            }
+        }
+
+        candidates.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.action.cmp(&b.action))
+                .then_with(|| a.target.cmp(&b.target))
+        });
+
+        let limits = DecisionLimits::default();
+        let (action, target, raw_value, raw_utterance) = match candidates.into_iter().next() {
+            Some(best) => (best.action, best.target, best.value_i64, best.utterance),
+            None => (
+                spec.allowed_actions
+                    .first()
+                    .ok_or(MindRejectReason::NoFallback)?
+                    .clone(),
+                None,
+                0,
+                String::new(),
+            ),
+        };
+        let value_i64 = raw_value.clamp(limits.value_min, limits.value_max);
+        Ok(ValidatedDecision {
+            request_id,
+            action,
+            target,
+            value_i64,
+            utterance: sanitize_utterance(&raw_utterance, limits.max_utterance_bytes),
+            source: DecisionSource::Fallback,
+            clamped: value_i64 != raw_value,
+        })
     }
 }
