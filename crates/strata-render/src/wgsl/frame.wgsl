@@ -47,6 +47,7 @@ struct Frame {
     grade: vec4f,
     shadow_tint: vec4f,
     highlight_tint: vec4f,
+    canopy: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> f: Frame;

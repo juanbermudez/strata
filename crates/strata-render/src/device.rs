@@ -83,6 +83,8 @@ pub struct RenderTelemetry {
     pub surface_size: [u32; 2],
     pub adapter_name: String,
     pub backend_name: String,
+    pub deform_dispatches: u32,
+    pub deform_arena_full: u32,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GpuRecoveryState {
@@ -154,8 +156,8 @@ impl WgpuRenderer {
             .request_adapter(&gpu::RequestAdapterOptions::default())
             .await
             .ok_or("no graphics adapter")?;
-        let required_features =
-            physical.features() & (gpu::Features::RG11B10UFLOAT_RENDERABLE | gpu::Features::TIMESTAMP_QUERY);
+        let required_features = physical.features()
+            & (gpu::Features::RG11B10UFLOAT_RENDERABLE | gpu::Features::TIMESTAMP_QUERY);
         let (device, queue) = physical
             .request_device(
                 &gpu::DeviceDescriptor {
@@ -201,13 +203,7 @@ impl WgpuRenderer {
     pub fn telemetry(&self) -> RenderTelemetry {
         self.stats.lock().unwrap().clone()
     }
-    fn record(
-        &self,
-        start: Instant,
-        counts: Counts,
-        scene_size: [u32; 2],
-        surface_size: [u32; 2],
-    ) {
+    fn record(&self, start: Instant, counts: Counts, scene_size: [u32; 2], surface_size: [u32; 2]) {
         *self.stats.lock().unwrap() = RenderTelemetry {
             draw_calls: counts.calls,
             triangle_count: counts.triangles,
@@ -217,6 +213,8 @@ impl WgpuRenderer {
             surface_size,
             adapter_name: self.adapter.name.clone(),
             backend_name: format!("{:?}", self.adapter.backend),
+            deform_dispatches: counts.deform_dispatches,
+            deform_arena_full: counts.deform_arena_full,
         };
     }
     pub fn recovery_state(&self) -> GpuRecoveryState {
@@ -235,8 +233,8 @@ impl WgpuRenderer {
             _ => {}
         }
         self.attempts += 1;
-        let required_features =
-            self.physical.features() & (gpu::Features::RG11B10UFLOAT_RENDERABLE | gpu::Features::TIMESTAMP_QUERY);
+        let required_features = self.physical.features()
+            & (gpu::Features::RG11B10UFLOAT_RENDERABLE | gpu::Features::TIMESTAMP_QUERY);
         let (d, q) = pollster::block_on(self.physical.request_device(
             &gpu::DeviceDescriptor {
                 required_features,
@@ -244,7 +242,7 @@ impl WgpuRenderer {
             },
             None,
         ))
-            .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?;
         let samples = resolve_sample_count(&self.physical, self.scale_config.msaa_samples);
         let graph = self.graph.restore(&d, &q, samples)?;
         let pipeline = make_pipeline(&d, FORMAT);
@@ -630,6 +628,7 @@ impl WgpuRenderer {
             Counts {
                 calls: 1,
                 triangles: (f.vertices.len() / 3 * f.poses.len().max(1)) as u64,
+                ..Default::default()
             },
             surface_size,
         ))
@@ -813,6 +812,123 @@ impl WgpuRenderer {
         out.unmap();
         self.record(start, counts, scene_size, surface_size);
         Ok(pixels)
+    }
+    /// Benchmark `warmup + frames` offscreen encodes, recording GPU frame
+    /// duration via `TIMESTAMP_QUERY_INSIDE_ENCODERS` when available or
+    /// per-submission GPU completion wait otherwise.
+    pub fn benchmark_frame_gpu_ms(
+        &self,
+        frame: &FramePacket<'_>,
+        width: u32,
+        height: u32,
+        warmup: usize,
+        frames: usize,
+    ) -> Result<(Vec<f64>, &'static str, RenderTelemetry), String> {
+        let _serial = self.submission.lock().unwrap();
+        let texture = self.device.create_texture(&gpu::TextureDescriptor {
+            label: Some("rigid_ab_color"),
+            size: gpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: gpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let has_ts = self
+            .device
+            .features()
+            .contains(gpu::Features::TIMESTAMP_QUERY)
+            && self
+                .device
+                .features()
+                .contains(gpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        let period_ns = f64::from(self.queue.get_timestamp_period());
+        let ts = has_ts.then(|| {
+            let query_set = self.device.create_query_set(&gpu::QuerySetDescriptor {
+                label: Some("rigid_ab_ts"),
+                ty: gpu::QueryType::Timestamp,
+                count: 2,
+            });
+            let resolve_buf = self.device.create_buffer(&gpu::BufferDescriptor {
+                label: Some("rigid_ab_ts_resolve"),
+                size: 16,
+                usage: gpu::BufferUsages::QUERY_RESOLVE | gpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let readback_buf = self.device.create_buffer(&gpu::BufferDescriptor {
+                label: Some("rigid_ab_ts_readback"),
+                size: 16,
+                usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            (query_set, resolve_buf, readback_buf)
+        });
+        let mut last_counts = Counts::default();
+        let mut last_scene = [0u32; 2];
+        let mut samples = Vec::with_capacity(frames);
+        let surface_size = [width, height];
+        for i in 0..(warmup + frames) {
+            let start = Instant::now();
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            if let Some((qs, _, _)) = &ts {
+                enc.write_timestamp(qs, 0);
+            }
+            let (counts, scene_size) = self.encode(
+                &mut enc,
+                frame,
+                &UiComposition::default(),
+                surface_size,
+                &view,
+                FORMAT,
+                &self.pipeline,
+            )?;
+            if let Some((qs, rb, rd)) = &ts {
+                enc.write_timestamp(qs, 1);
+                enc.resolve_query_set(qs, 0..2, rb, 0);
+                enc.copy_buffer_to_buffer(rb, 0, rd, 0, 16);
+            }
+            let sub = self.queue.submit(Some(enc.finish()));
+            last_counts = counts;
+            last_scene = scene_size;
+            if let Some((_, _, rd)) = &ts {
+                let slice = rd.slice(..);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(gpu::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+                self.device.poll(gpu::Maintain::WaitForSubmissionIndex(sub));
+                rx.recv()
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                let raw = slice.get_mapped_range();
+                let t0 = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                let t1 = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                drop(raw);
+                rd.unmap();
+                if i >= warmup {
+                    let delta = t1.wrapping_sub(t0) as f64;
+                    samples.push((delta * period_ns) / 1_000_000.0);
+                }
+            } else {
+                self.device.poll(gpu::Maintain::WaitForSubmissionIndex(sub));
+                if i >= warmup {
+                    samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+        }
+        self.record(Instant::now(), last_counts, last_scene, surface_size);
+        let source = if has_ts {
+            "timestamp_query_inside_encoders"
+        } else {
+            "submit_wait_ms"
+        };
+        Ok((samples, source, self.telemetry()))
     }
     /// Linear float capture of a transmission diagnostic frame (`frame.diagnostic_exterior`
     /// must be `Some`): native-size RGBA, top-left row-major, values above 1 retained.
@@ -1387,7 +1503,9 @@ mod tests {
         let mut builder = MeshBuilder::default();
         builder.add_beveled_box(glam::Vec3::new(1., 1., 0.1), 0.02);
         let mesh = gpu.register_mesh(builder, mat).unwrap();
-        let glyph = gpu.upload_ui_rgba_texture(1, 1, &[200, 100, 50, 255]).unwrap();
+        let glyph = gpu
+            .upload_ui_rgba_texture(1, 1, &[200, 100, 50, 255])
+            .unwrap();
         let camera =
             CameraDesc::perspective(glam::Vec3::Z * 3., glam::Vec3::ZERO, 0.85, 1., 0.1, 12.);
         let poses = [PoseInstance80B {
@@ -1402,13 +1520,27 @@ mod tests {
         let mut list = UiDisplayList::default();
         let shapes = list
             .push_commands(&[
-                UiSdfCmd::Quad { rect: [4., 4., 20., 12.], radius: 3., paint: paint([0.2, 0., 0., 0.5]) },
-                UiSdfCmd::Ring { center: [40., 40.], radius: 10., width: 3., paint: paint([0., 0.4, 0., 0.4]) },
+                UiSdfCmd::Quad {
+                    rect: [4., 4., 20., 12.],
+                    radius: 3.,
+                    paint: paint([0.2, 0., 0., 0.5]),
+                },
+                UiSdfCmd::Ring {
+                    center: [40., 40.],
+                    radius: 10.,
+                    width: 3.,
+                    paint: paint([0., 0.4, 0., 0.4]),
+                },
             ])
             .unwrap();
-        list.push_screen(UiScreenOp::Shapes(shapes.clone())).unwrap();
-        list.push_screen(UiScreenOp::Overlay(UiOverlayQuad::new([0.5, 0.5, 0.2, 0.2], glyph, [0.5; 4])))
+        list.push_screen(UiScreenOp::Shapes(shapes.clone()))
             .unwrap();
+        list.push_screen(UiScreenOp::Overlay(UiOverlayQuad::new(
+            [0.5, 0.5, 0.2, 0.2],
+            glyph,
+            [0.5; 4],
+        )))
+        .unwrap();
         list.push_screen(UiScreenOp::Shapes(shapes)).unwrap();
         let mut packet = FramePacket::scene(camera);
         packet.poses = &poses;
@@ -1419,6 +1551,9 @@ mod tests {
         gpu.device.poll(gpu::Maintain::Wait);
         assert_eq!(gpu.recovery_state(), GpuRecoveryState::Lost);
         gpu.recover().unwrap();
-        assert_eq!(gpu.render_offscreen_rgba(&packet, 64, 64).unwrap(), expected);
+        assert_eq!(
+            gpu.render_offscreen_rgba(&packet, 64, 64).unwrap(),
+            expected
+        );
     }
 }

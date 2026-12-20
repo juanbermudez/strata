@@ -1,4 +1,8 @@
-use std::{f32::consts::{FRAC_PI_2, PI, TAU}, fs, path::Path};
+use std::{
+    f32::consts::{FRAC_PI_2, PI, TAU},
+    fs,
+    path::Path,
+};
 
 use glam::{Mat4, Vec3};
 use strata_app::{
@@ -292,10 +296,16 @@ fn render_showcase(
     };
 
     let header_tex = upload_styled(&mut gpu, &header_canvas, UiSurfaceStyle::MetallicBezel)?;
-    let left_holo_tex =
-        upload_styled(&mut gpu, &left_holo_canvas, UiSurfaceStyle::HolographicGlass)?;
-    let right_holo_tex =
-        upload_styled(&mut gpu, &right_holo_canvas, UiSurfaceStyle::HolographicGlass)?;
+    let left_holo_tex = upload_styled(
+        &mut gpu,
+        &left_holo_canvas,
+        UiSurfaceStyle::HolographicGlass,
+    )?;
+    let right_holo_tex = upload_styled(
+        &mut gpu,
+        &right_holo_canvas,
+        UiSurfaceStyle::HolographicGlass,
+    )?;
     let reticle_tex = upload_styled(&mut gpu, &reticle_canvas, UiSurfaceStyle::Standard)?;
     let console_tex = upload_styled(&mut gpu, &console_canvas, UiSurfaceStyle::MetallicBezel)?;
     let crt_left_tex = upload_styled(&mut gpu, &crt_left_canvas, UiSurfaceStyle::CrtPhosphor)?;
@@ -381,6 +391,7 @@ fn render_showcase(
         direction: Vec3::new(-0.48, 0.24, -0.84).normalize(),
         sun: Vec3::new(3.1, 2.1, 1.45),
         shadow_extent: 44.0,
+        ..Default::default()
     };
     frame.sky = SkyAtmosphereParams {
         aerial_activity: 0.25,
@@ -617,12 +628,24 @@ fn render_left_holo_panel() -> Result<VectorCanvas, String> {
     }
 
     // Smooth multi-stop load bar.
-    c.text([18.0, 174.0], "LOAD PROFILE", FontFace::Display, 10.0, STEEL_TEXT);
+    c.text(
+        [18.0, 174.0],
+        "LOAD PROFILE",
+        FontFace::Display,
+        10.0,
+        STEEL_TEXT,
+    );
     c.text([232.0, 174.0], "78%", FontFace::MonospaceBold, 10.5, AMBER);
     c.gradient_bar(rect(18.0, 190.0, 250.0, 12.0), 0.78, 0, &THERMAL_STOPS);
 
     // Keycap binding cluster.
-    c.text([18.0, 214.0], "CONTROL BINDINGS", FontFace::DisplayBold, 10.5, ICE_CYAN);
+    c.text(
+        [18.0, 214.0],
+        "CONTROL BINDINGS",
+        FontFace::DisplayBold,
+        10.5,
+        ICE_CYAN,
+    );
     let bindings = [
         ("C", "OPTICS", true, CYAN, 18.0, 234.0),
         ("G", "RADAR", false, CYAN, 152.0, 234.0),
@@ -699,50 +722,38 @@ fn render_right_holo_panel() -> Result<VectorCanvas, String> {
     c.graph_connector(right_mid(n_drv), left_mid(n_shd), AMBER, 1.6, false);
     c.graph_connector(right_mid(n_drv), left_mid(n_pls), AMBER, 2.0, true);
 
-    let draw_node = |canvas: &mut VectorCanvas,
-                     r: Rect,
-                     title: &str,
-                     sub: &str,
-                     accent: Rgba,
-                     active: bool| {
-        let top = if active {
-            [24, 42, 52, 232]
-        } else {
-            [18, 24, 30, 195]
+    let draw_node =
+        |canvas: &mut VectorCanvas, r: Rect, title: &str, sub: &str, accent: Rgba, active: bool| {
+            let top = if active {
+                [24, 42, 52, 232]
+            } else {
+                [18, 24, 30, 195]
+            };
+            let bot = if active {
+                [11, 22, 28, 240]
+            } else {
+                [10, 14, 18, 200]
+            };
+            let border = if active { accent } else { [72, 92, 108, 145] };
+            let corner = if active { accent } else { [92, 114, 130, 110] };
+            canvas.beveled_panel_styled(r, 6.0, top, bot, border, [160, 215, 225, 110], corner);
+            let tw = VectorCanvas::text_width(title, FontFace::DisplayBold, 9.5);
+            canvas.text(
+                [r.left() + (r.width() - tw) * 0.5, r.top() + 9.0],
+                title,
+                FontFace::DisplayBold,
+                9.5,
+                if active { WHITE_INK } else { STEEL_TEXT },
+            );
+            let sw = VectorCanvas::text_width(sub, FontFace::Monospace, 8.0);
+            canvas.text(
+                [r.left() + (r.width() - sw) * 0.5, r.top() + 25.0],
+                sub,
+                FontFace::Monospace,
+                8.0,
+                if active { accent } else { [112, 134, 150, 175] },
+            );
         };
-        let bot = if active {
-            [11, 22, 28, 240]
-        } else {
-            [10, 14, 18, 200]
-        };
-        let border = if active {
-            accent
-        } else {
-            [72, 92, 108, 145]
-        };
-        let corner = if active {
-            accent
-        } else {
-            [92, 114, 130, 110]
-        };
-        canvas.beveled_panel_styled(r, 6.0, top, bot, border, [160, 215, 225, 110], corner);
-        let tw = VectorCanvas::text_width(title, FontFace::DisplayBold, 9.5);
-        canvas.text(
-            [r.left() + (r.width() - tw) * 0.5, r.top() + 9.0],
-            title,
-            FontFace::DisplayBold,
-            9.5,
-            if active { WHITE_INK } else { STEEL_TEXT },
-        );
-        let sw = VectorCanvas::text_width(sub, FontFace::Monospace, 8.0);
-        canvas.text(
-            [r.left() + (r.width() - sw) * 0.5, r.top() + 25.0],
-            sub,
-            FontFace::Monospace,
-            8.0,
-            if active { accent } else { [112, 134, 150, 175] },
-        );
-    };
 
     draw_node(&mut c, n_core, "CORE I", "ONLINE", CYAN, true);
     draw_node(&mut c, n_opt, "OPTICS II", "SYNCED", CYAN, true);
@@ -759,7 +770,13 @@ fn render_right_holo_panel() -> Result<VectorCanvas, String> {
         9.5,
         ICE_CYAN,
     );
-    c.text([252.0, 272.0], "67%", FontFace::MonospaceBold, 10.0, EMERALD);
+    c.text(
+        [252.0, 272.0],
+        "67%",
+        FontFace::MonospaceBold,
+        10.0,
+        EMERALD,
+    );
     c.gradient_bar(rect(16.0, 290.0, 282.0, 14.0), 0.67, 14, &THERMAL_STOPS);
 
     Ok(c)
@@ -849,7 +866,13 @@ fn render_lower_console() -> Result<VectorCanvas, String> {
         ICE_CYAN,
     );
     // Thermal gradient bar beneath Left CRT (CRT occupies y = 40..196).
-    c.text([32.0, 204.0], "THERMAL BUS", FontFace::Display, 9.5, STEEL_TEXT);
+    c.text(
+        [32.0, 204.0],
+        "THERMAL BUS",
+        FontFace::Display,
+        9.5,
+        STEEL_TEXT,
+    );
     c.glow_text(
         [358.0, 204.0],
         "74%",
@@ -869,7 +892,13 @@ fn render_lower_console() -> Result<VectorCanvas, String> {
     ];
     for (k, lbl, active, col, x) in bay_keys {
         c.keycap_badge([x, 242.0], k, active, col);
-        c.text([x + 34.0, 247.5], lbl, FontFace::MonospaceBold, 10.0, STEEL_TEXT);
+        c.text(
+            [x + 34.0, 247.5],
+            lbl,
+            FontFace::MonospaceBold,
+            10.0,
+            STEEL_TEXT,
+        );
     }
 
     // --- BAY 02: Center Command Deck (Dual Analog Gauges + 4 Backlit Pushbuttons) ---
@@ -1159,12 +1188,7 @@ fn render_crt_radar() -> Result<VectorCanvas, String> {
     );
 
     // Compass cardinal glyphs around radar rim.
-    for (ang, lbl) in [
-        (-FRAC_PI_2, "N"),
-        (0.0, "E"),
-        (FRAC_PI_2, "S"),
-        (PI, "W"),
-    ] {
+    for (ang, lbl) in [(-FRAC_PI_2, "N"), (0.0, "E"), (FRAC_PI_2, "S"), (PI, "W")] {
         let tx = r_center[0] + ang.cos() * (r_rad + 9.0) - 3.0;
         let ty = r_center[1] + ang.sin() * (r_rad + 9.0) - 4.0;
         c.text([tx, ty], lbl, FontFace::MonospaceBold, 8.0, EMERALD);
@@ -1206,7 +1230,13 @@ fn render_crt_radar() -> Result<VectorCanvas, String> {
             2.0,
         );
         c.text([col_x + 56.0, y], rng, FontFace::Monospace, 9.0, WHITE_INK);
-        c.text([col_x, y + 14.0], status, FontFace::Display, 8.5, STEEL_TEXT);
+        c.text(
+            [col_x, y + 14.0],
+            status,
+            FontFace::Display,
+            8.5,
+            STEEL_TEXT,
+        );
         c.gradient_bar(
             rect(col_x + 56.0, y + 15.0, 92.0, 6.0),
             match i {

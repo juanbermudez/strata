@@ -2,6 +2,7 @@
 extern crate alloc;
 pub mod bitboard;
 pub mod buffers;
+pub mod canon;
 pub mod damage;
 pub mod dim;
 pub mod math;
@@ -9,6 +10,7 @@ pub mod rng;
 pub mod wire;
 pub use bitboard::*;
 pub use buffers::*;
+pub use canon::canon_f32;
 pub use damage::*;
 pub use dim::*;
 pub use rng::*;

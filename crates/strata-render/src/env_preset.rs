@@ -109,11 +109,17 @@ impl EnvironmentPreset {
                 p.ridge_strength,
                 p.panorama_horizon_crop,
             ]
-                .iter()
-                .any(|x| !(0. ..=1.).contains(x))
-            || [p.horizon, p.zenith, p.sun_color, p.celestial_color, p.backdrop_tint]
-                .iter()
-                .any(|c| c.min_element() < 0.)
+            .iter()
+            .any(|x| !(0. ..=1.).contains(x))
+            || [
+                p.horizon,
+                p.zenith,
+                p.sun_color,
+                p.celestial_color,
+                p.backdrop_tint,
+            ]
+            .iter()
+            .any(|c| c.min_element() < 0.)
         {
             return Err("invalid environment color, direction, extent, weather or optics".into());
         }
@@ -148,6 +154,7 @@ impl EnvironmentPreset {
             direction: self.sun_direction.normalize_or(Vec3::Y),
             sun: self.sun_color,
             shadow_extent: self.shadow_extent,
+            ..Default::default()
         };
         frame.optics.exposure = self.exposure;
         frame.optics.bloom = self.bloom;
