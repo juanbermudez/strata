@@ -19,7 +19,7 @@ const SANDBOX: &str = "/usr/bin/sandbox-exec";
 const BASE: &str = r#"(version 1)
 (deny default)
 (deny network*)
-(deny syscall-unix (syscall-number SYS_setpgid SYS_setsid))
+(deny syscall-unix (syscall-number SYS_setpgid SYS_setsid SYS_posix_spawn))
 (allow sysctl-read process-fork)
 (allow file-read* (literal "/") (literal "/dev/null"))
 (allow file-read* file-map-executable (subpath "/usr/lib") (subpath "/System/Library"))
@@ -193,9 +193,22 @@ fn check_memory(group: u32, cap: u64) -> Result<()> {
 fn output_size(root: &Path, mut total: u64, cap: u64) -> Result<()> {
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let meta = entry.metadata()?;
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
             if meta.is_dir() {
                 dirs.push(entry.path());
             } else if meta.is_file() && meta.nlink() == 1 {

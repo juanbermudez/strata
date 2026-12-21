@@ -11,10 +11,56 @@ use std::{
 };
 
 const MOCK: &str = r#"
-use std::{env, fs, net::TcpStream, path::PathBuf, process::Command, thread::sleep, time::Duration};
+use std::{env, fs, net::TcpStream, path::PathBuf, thread::sleep, time::Duration};
+
+#[cfg(target_os = "macos")]
+fn check_spawn_denied(executable: &str) {
+    use std::{ffi::{c_char, c_void, CString}, ptr};
+
+    type Attr = *mut c_void;
+    const POSIX_SPAWN_SETPGROUP: i16 = 0x0002;
+    const POSIX_SPAWN_SETSID: i16 = 0x0400;
+    const EPERM: i32 = 1;
+    const ECHILD: i32 = 10;
+    const WNOHANG: i32 = 1;
+    unsafe extern "C" {
+        fn posix_spawnattr_init(attr: *mut Attr) -> i32;
+        fn posix_spawnattr_setflags(attr: *mut Attr, flags: i16) -> i32;
+        fn posix_spawnattr_setpgroup(attr: *mut Attr, group: i32) -> i32;
+        fn posix_spawnattr_destroy(attr: *mut Attr) -> i32;
+        fn posix_spawn(pid: *mut i32, path: *const c_char, actions: *const c_void,
+                       attr: *const Attr, argv: *const *const c_char, envp: *const *const c_char) -> i32;
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    }
+
+    let path = CString::new(executable).unwrap();
+    let argv = [path.as_ptr(), c"probe".as_ptr(), ptr::null()];
+    let envp = [ptr::null()];
+    for flag in [POSIX_SPAWN_SETSID, POSIX_SPAWN_SETPGROUP] {
+        let mut attr = ptr::null_mut();
+        let mut pid = 0;
+        unsafe {
+            assert_eq!(posix_spawnattr_init(&mut attr), 0);
+            assert_eq!(posix_spawnattr_setflags(&mut attr, flag), 0);
+            assert_eq!(posix_spawnattr_setpgroup(&mut attr, 0), 0);
+            let rc = posix_spawn(&mut pid, path.as_ptr(), ptr::null(), &attr,
+                                 argv.as_ptr(), envp.as_ptr());
+            if rc == 0 {
+                assert_eq!(waitpid(pid, ptr::null_mut(), 0), pid);
+            }
+            assert_eq!(posix_spawnattr_destroy(&mut attr), 0);
+            assert_eq!(rc, EPERM, "posix_spawn flag {flag:#x}");
+            assert_eq!(waitpid(-1, ptr::null_mut(), WNOHANG), -1);
+            assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(ECHILD));
+        }
+    }
+}
 
 fn main() {
     let args: Vec<_> = env::args().collect();
+    if args.get(1).is_some_and(|s| s == "probe") {
+        return;
+    }
     if args.get(1).is_some_and(|s| s == "child") {
         sleep(Duration::from_secs(30));
         return;
@@ -78,10 +124,42 @@ fn main() {
             std::hint::black_box(bytes);
         }
         "exceed_cpu" => loop { std::hint::spin_loop(); },
+        #[cfg(target_os = "macos")]
+        "spawn_new_session" => {
+            check_spawn_denied(&args[0]);
+            fs::write(result, "denied").unwrap();
+        }
         "sleep_with_child" => {
-            let mut child = Command::new(&args[0]).arg("child").spawn().unwrap();
-            fs::write(result, child.id().to_string()).unwrap();
-            child.wait().unwrap();
+            #[cfg(unix)]
+            {
+                use std::{ffi::{c_char, CString}, ptr};
+                unsafe extern "C" {
+                    fn fork() -> i32;
+                    fn execv(path: *const c_char, argv: *const *const c_char) -> i32;
+                    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+                    fn _exit(status: i32) -> !;
+                }
+                let path = CString::new(args[0].as_str()).unwrap();
+                let arg1 = c"child";
+                let argv = [path.as_ptr(), arg1.as_ptr(), ptr::null()];
+                let pid = unsafe { fork() };
+                assert!(pid >= 0, "fork failed");
+                if pid == 0 {
+                    unsafe {
+                        execv(path.as_ptr(), argv.as_ptr());
+                        _exit(127);
+                    }
+                }
+                fs::write(result, pid.to_string()).unwrap();
+                let mut status = 0;
+                unsafe { assert_eq!(waitpid(pid, &mut status, 0), pid) };
+            }
+            #[cfg(not(unix))]
+            {
+                let mut child = std::process::Command::new(&args[0]).arg("child").spawn().unwrap();
+                fs::write(result, child.id().to_string()).unwrap();
+                child.wait().unwrap();
+            }
         }
         _ => panic!("unknown mode"),
     }
@@ -359,6 +437,11 @@ mod seatbelt {
             &["--max-cpu-secs", "1", "--timeout-secs", "10"],
             "CPU limit",
         );
+    }
+
+    #[test]
+    fn denies_spawn_into_new_session_or_process_group() {
+        assert_eq!(Fixture::new("spawn_new_session").success(), "denied");
     }
 
     #[test]
