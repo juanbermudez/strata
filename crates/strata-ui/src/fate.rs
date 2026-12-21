@@ -49,6 +49,8 @@ pub struct UiFateLog {
     entries: Vec<UiFateEntry>,
     capacity: usize,
     dropped: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ordinals: Vec<(usize, u64)>,
 }
 
 impl Default for UiFateLog {
@@ -63,6 +65,7 @@ impl UiFateLog {
             entries: Vec::new(),
             capacity: capacity.max(1),
             dropped: 0,
+            ordinals: Vec::new(),
         }
     }
 
@@ -74,9 +77,42 @@ impl UiFateLog {
         self.push_entry(UiFateEntry { fate, kind });
     }
 
+    /// Only simulation admissions have ordinals. Local interactions use push.
+    pub fn push_with_ordinal(
+        &mut self,
+        node: UiNodeId,
+        layer: i32,
+        kind: UiFateKind,
+        admission_ordinal: Option<u64>,
+    ) {
+        self.push(node, layer, kind);
+        if let Some(ordinal) = admission_ordinal {
+            self.ordinals.push((self.entries.len() - 1, ordinal));
+        }
+    }
+
+    /// Returns the admission join for resolve_snapshot in retained log order.
+    pub fn fate_ordinals(&self) -> Vec<(UiNodeId, u64)> {
+        self.ordinals
+            .iter()
+            .filter_map(|&(index, ordinal)| {
+                self.entries
+                    .get(index)
+                    .map(|entry| (UiNodeId(entry.fate.node), ordinal))
+            })
+            .collect()
+    }
+
     pub fn push_entry(&mut self, entry: UiFateEntry) {
         if self.entries.len() >= self.capacity {
             self.entries.remove(0);
+            self.ordinals.retain_mut(|(index, _)| {
+                if *index == 0 {
+                    return false;
+                }
+                *index -= 1;
+                true
+            });
             self.dropped = self.dropped.saturating_add(1);
         }
         self.entries.push(entry);
@@ -107,10 +143,12 @@ impl UiFateLog {
     }
 
     pub fn clear(&mut self) {
+        self.ordinals.clear();
         self.entries.clear();
     }
 
     pub fn drain_all(&mut self) -> Vec<UiFateEntry> {
+        self.ordinals.clear();
         core::mem::take(&mut self.entries)
     }
 }
