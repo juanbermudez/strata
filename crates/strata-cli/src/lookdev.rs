@@ -262,8 +262,16 @@ fn report_albedo_calibration(sheet: &RgbaImage) {
 }
 
 pub fn run(mut args: &[&str]) -> Result<(), String> {
-    let (mut output, mut glb, mut hdr_path, mut reference, mut interior, mut debug_albedo, mut tonemap) =
-        (None, None, None, None, false, false, None);
+    let (
+        mut output,
+        mut glb,
+        mut hdr_path,
+        mut reference,
+        mut interior,
+        mut debug_albedo,
+        mut gate_strict,
+        mut tonemap,
+    ) = (None, None, None, None, false, false, false, None);
     while !args.is_empty() {
         args = match args {
             ["--out", p, rest @ ..] if output.is_none() => {
@@ -299,8 +307,15 @@ pub fn run(mut args: &[&str]) -> Result<(), String> {
                 debug_albedo = true;
                 rest
             }
+            ["--gate-strict", rest @ ..] if !gate_strict => {
+                gate_strict = true;
+                rest
+            }
             _ => return Err(crate::USAGE.into()),
         }
+    }
+    if gate_strict {
+        return Err("UNIMPLEMENTED: lookdev --gate-strict".into());
     }
     let path = output.ok_or("missing --out")?;
     let mut stage = Stage::open()?;

@@ -6,8 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["native", "vector-ui-cpu"]
+default = ["native", "vector-ui-cpu", "a11y-native"]
 native = ["strata-render/native", "dep:winit", "dep:rodio"]
+a11y-native = ["native", "dep:accesskit", "dep:accesskit_winit"]
 web = ["strata-render/web", "dep:winit", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys", "dep:js-sys", "dep:web-time"]
 vector-ui-cpu = ["dep:resvg", "dep:usvg", "dep:tiny-skia", "dep:ab_glyph"]
 
@@ -22,6 +23,8 @@ web-sys = { workspace = true, optional = true }
 js-sys = { workspace = true, optional = true }
 web-time = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
+accesskit = { workspace = true, optional = true }
+accesskit_winit = { workspace = true, optional = true }
 rodio = { workspace = true, optional = true }
 resvg = { workspace = true, optional = true }
 usvg = { workspace = true, optional = true }

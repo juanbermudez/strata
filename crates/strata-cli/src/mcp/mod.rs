@@ -151,7 +151,7 @@ pub const TOOLS: &[ToolSpec] = &[
         r#"{"type":"object","properties":{}}"#),
     tool!("ui_tree", Ui, extra::ui_tree,
         "UI nodes top-down with the node that would consume each action.",
-        r#"{"type":"object","properties":{"scene":{"type":"string"}}}"#),
+        r#"{"type":"object","properties":{"scene":{"type":"string"},"view":{"type":"string","enum":["authored","resolved"]}}}"#),
     tool!("critic_check_ui", Ui, extra::critic_check_ui,
         "UI layout lints for one viewport: offscreen, zero area, modal without exit.",
         r#"{"type":"object","properties":{"scene":{"type":"string"},"viewport":{"type":"array"}}}"#),

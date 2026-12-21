@@ -2,6 +2,8 @@
 //! harness reporting exact `first_divergent_seed`, `first_divergent_tick`, and
 //! `first_divergent_column`.
 
+mod organic;
+
 use std::{
     fs,
     io::Write,
@@ -30,7 +32,7 @@ const MAX_TICKS: u32 = 100_000;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-const USAGE: &str = "usage: strata determinism run --seeds N [--start-seed S] [--ticks T] [--backend NAME] [--out FILE] [--json] | compare --left FILE --right FILE [--json]";
+const USAGE: &str = "usage: strata determinism run --seeds N [--start-seed S] [--ticks T] [--backend NAME] [--out FILE] [--json] [--suite organic] [--shard K/N] | compare --left FILE --right FILE [--json]";
 
 const COLUMN_NAMES: [&str; 5] = [
     "world_hash",
@@ -922,6 +924,13 @@ fn compare_cmd(mut args: &[&str]) -> Result<(), String> {
 
 /// Dispatches `strata determinism run|compare`.
 pub fn run(args: &[&str]) -> Result<(), String> {
+    if args.first() == Some(&"run")
+        && args
+            .windows(2)
+            .any(|pair| matches!(pair, ["--suite", "organic"]))
+    {
+        return organic::run(&args[1..]);
+    }
     match args {
         ["run", rest @ ..] => run_cmd(rest),
         ["compare", rest @ ..] => compare_cmd(rest),

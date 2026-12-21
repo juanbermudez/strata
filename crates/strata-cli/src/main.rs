@@ -1,6 +1,10 @@
+mod cook;
+mod dcc;
 mod determinism;
+mod import;
 mod lookdev;
 mod mcp;
+mod qa_gate;
 mod relay_bench;
 mod stage;
 mod ui_lab;
@@ -20,7 +24,7 @@ use strata_server::{ServerConfig, ShardDrainState};
 const FIXTURE_TICKS: u32 = 120;
 const FIXTURE_HASH: u64 = 0xce55_a5f5_6b9e_bc2f;
 const USAGE: &str =
-    "usage: strata verify | sim [--ticks N] | pack [--lint] PATH | init DIR | dev [--port PORT] [--headless [--ticks N]] | ui-lab --out PNG [--width W] [--height H] | vfx-lab <FILE | --builtin energy-beam|detonation> --out PNG [--tonemap aces|agx|agx-punchy] | lookdev --out PNG [--glb FILE] [--hdr FILE] [--tonemap aces|agx|agx-punchy] [--interior] [--debug-albedo] [--ref IMAGE] | mcp [--project DIR] [--dump-tools] | tool NAME [--project DIR] [--args JSON] | relay-bench [--sessions N] [--rooms R] [--seats S] [--ticks T] [--json] | determinism run|compare ...";
+    "usage: strata verify | sim [--ticks N] | pack [--lint] PATH | init DIR | dev [--port PORT] [--headless [--ticks N]] | ui-lab --out PNG [--width W] [--height H] | vfx-lab <FILE | --builtin energy-beam|detonation> --out PNG [--tonemap aces|agx|agx-punchy] | lookdev --out PNG [--glb FILE] [--hdr FILE] [--tonemap aces|agx|agx-punchy] [--interior] [--debug-albedo] [--ref IMAGE] [--gate-strict] | import ... | cook [--target TARGET] [--profile PROFILE] [--verify-lock] ... | qa-gate ... | dcc run ... | mcp [--project DIR] [--dump-tools] | tool NAME [--project DIR] [--args JSON] | relay-bench [--sessions N] [--rooms R] [--seats S] [--ticks T] [--json] | determinism run|compare [--suite organic] [--shard K/N] ...";
 use strata_render::FramePacket;
 fn fixture(ticks: u32) -> u64 {
     let mut rng = Pcg32::from_seed(1);
@@ -200,6 +204,10 @@ fn main() -> Result<(), String> {
         ["verify"] => verify(),
         ["vfx-lab", rest @ ..] => vfx_lab::run(rest),
         ["lookdev", rest @ ..] => lookdev::run(rest),
+        ["import", rest @ ..] => import::run(rest),
+        ["cook", rest @ ..] => cook::run(rest),
+        ["qa-gate", rest @ ..] => qa_gate::run(rest),
+        ["dcc", rest @ ..] => dcc::run(rest),
         ["sim"] => {
             println!("{:016x}", fixture(FIXTURE_TICKS));
             Ok(())
