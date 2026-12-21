@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+pub use super::NullAudioOutput;
 use crate::platform::FrameClock;
 
 #[derive(Clone, Debug)]
