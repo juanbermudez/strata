@@ -89,6 +89,24 @@ pub fn replay_verify(s: &mut Session, _: &Value) -> ToolResult {
 // ----------------------------------------------------------------------- ui
 
 pub fn ui_tree(s: &mut Session, a: &Value) -> ToolResult {
+    let view: Option<String> = opt(a, "view")?;
+    match view.as_deref() {
+        None | Some("authored") => {}
+        Some("resolved") => {
+            return Err(fail(
+                "UNIMPLEMENTED: ui_tree view=resolved",
+                None,
+                "Implemented in WP-O4.5",
+            ));
+        }
+        Some(other) => {
+            return Err(fail(
+                &format!("invalid view '{other}' (expected authored|resolved)"),
+                None,
+                "Pass view=\"authored\" or view=\"resolved\"",
+            ));
+        }
+    }
     let scene: Option<String> = opt(a, "scene")?;
     let (name, st) = s.project()?.scene(scene.as_deref())?;
     let doc = st.history.head_doc();

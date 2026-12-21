@@ -1,3 +1,4 @@
+pub mod a11y;
 pub mod audio;
 #[cfg(any(feature = "native", feature = "web"))]
 pub mod host;
