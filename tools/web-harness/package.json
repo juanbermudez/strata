@@ -1,0 +1,10 @@
+{
+  "name": "strata-web-harness",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/ledger.test.mjs",
+    "smoke": "node smoke.mjs",
+    "cold": "node cold_route.mjs"
+  }
+}
