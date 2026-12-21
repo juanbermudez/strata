@@ -102,6 +102,23 @@ fn axis_constrained_y(idx: usize, nodes: &[ResolvedUiNode], vh: f32) -> bool {
     false
 }
 
+/// Check a text run before shaping, retaining each feature's source position.
+pub fn check_text_features(node_id: u32, features: &[&str]) -> Vec<DiagnosticFinding> {
+    features
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &tag)| {
+            let error = strata_ui::text::validate_ltr_features(&[tag]).err()?;
+            Some(finding(
+                DiagCode::UI_TEXT_FEATURE_NOT_WHITELISTED,
+                node_id,
+                format!("/ui/{node_id}/text/features/{index}"),
+                error.detail,
+            ))
+        })
+        .collect()
+}
+
 pub fn check_resolved_ui(nodes: &[ResolvedUiNode], viewport: [u32; 2]) -> Vec<DiagnosticFinding> {
     let mut out = Vec::new();
     let vw = viewport[0] as f32;
@@ -249,6 +266,19 @@ mod tests {
     use super::*;
     use strata_ui::hit::apply_resolved_hit_rects;
     use strata_ui::UiNodeId;
+
+    #[test]
+    fn text_run_reports_each_unsupported_feature_at_its_source_index() {
+        let findings = check_text_features(7, &["liga", "kern", "calt"]);
+        assert_eq!(findings.len(), 2);
+        for (finding, index) in findings.iter().zip([0, 2]) {
+            assert_eq!(finding.code, DiagCode::UI_TEXT_FEATURE_NOT_WHITELISTED);
+            assert_eq!(finding.severity, finding.code.severity());
+            assert_eq!(finding.entity.as_deref(), Some("ui_node:7"));
+            assert_eq!(finding.path, format!("/ui/7/text/features/{index}"));
+        }
+        assert!(check_text_features(7, &["tnum", "lnum", "case", "zero"]).is_empty());
+    }
 
     fn make_node(
         id: u32,
