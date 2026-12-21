@@ -178,6 +178,121 @@ impl DrsGovernor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TimerSource {
+    GpuBoundary,
+    CpuWait,
+    Proxy,
+    Missing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DrsSample {
+    GpuTimestamp(f32),
+    Proxy(f32),
+}
+
+impl DrsSample {
+    pub fn ms(self) -> f32 {
+        match self {
+            Self::GpuTimestamp(ms) | Self::Proxy(ms) => ms,
+        }
+    }
+
+    pub fn timer_source(self) -> TimerSource {
+        match self {
+            Self::GpuTimestamp(_) => TimerSource::GpuBoundary,
+            Self::Proxy(_) => TimerSource::Proxy,
+        }
+    }
+
+    pub fn counts_for_gpu_budget(self) -> bool {
+        matches!(self, Self::GpuTimestamp(_))
+    }
+}
+
+pub const GPU_TS_RING_SLOTS: usize = 3;
+pub const GPU_TS_MAX_PASSES: usize = 8;
+pub const GPU_TS_QUERIES_PER_SLOT: u32 = (GPU_TS_MAX_PASSES * 2) as u32;
+pub const FRAME_SPIKE_RING_CAP: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuPassTiming {
+    pub pass_name: &'static str,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub raw_span_ms: f64,
+    pub marginal_added_ms: f64,
+    pub overlapped: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GpuTimestampRing {
+    pub slots_filled: u64,
+    pub last_timer_source: Option<TimerSource>,
+    pub last_passes: Vec<GpuPassTiming>,
+}
+
+impl GpuTimestampRing {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn slot_count(&self) -> usize {
+        GPU_TS_RING_SLOTS
+    }
+
+    pub fn max_passes(&self) -> usize {
+        GPU_TS_MAX_PASSES
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameSpikeEntry {
+    pub frame_index: u64,
+    pub timer_source: TimerSource,
+    pub frame_ms: f64,
+    pub over_budget_ms: f64,
+    pub top_pass_name: &'static str,
+    pub top_pass_ms: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FrameSpikeRing {
+    entries: Vec<FrameSpikeEntry>,
+    capacity: usize,
+}
+
+impl Default for FrameSpikeRing {
+    fn default() -> Self {
+        Self::new(FRAME_SPIKE_RING_CAP)
+    }
+}
+
+impl FrameSpikeRing {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn entries(&self) -> &[FrameSpikeEntry] {
+        &self.entries
+    }
+
+    pub fn push(&mut self, entry: FrameSpikeEntry) {
+        if self.entries.len() >= self.capacity {
+            self.entries.remove(0);
+        }
+        self.entries.push(entry);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

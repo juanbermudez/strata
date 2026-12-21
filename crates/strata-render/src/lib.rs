@@ -1,3 +1,4 @@
+pub mod bundles;
 pub mod cluster;
 pub use cluster::*;
 pub mod deform;
@@ -10,6 +11,7 @@ pub mod effects;
 pub mod env_preset;
 pub mod geometry;
 mod graph;
+pub mod lifecycle;
 pub mod media;
 pub use media::{AtmosphereMedia, CloudShadowParams, GradeParams, WindParams};
 pub mod clouds;
@@ -21,12 +23,19 @@ pub mod organic;
 pub mod pipeline;
 pub mod pixels;
 pub use pixels::Pixels;
+pub mod portrait;
 mod pyro;
 #[cfg(feature = "image-codecs")]
 pub use pyro::{generate_fallback_sheets, ProceduralPyroSheets};
+pub mod quality;
+pub mod readback;
+pub mod text;
+pub mod texture;
+pub mod ui_scene;
 pub mod ui_style;
 mod ui_texture;
 pub mod vfx;
+pub mod warmup;
 pub use clouds::*;
 pub use gi::*;
 pub use gpu_particles::*;
@@ -38,9 +47,9 @@ pub mod shading;
 pub use device::{GpuRecoveryState, RenderScaleConfig, RenderTelemetry, WgpuRenderer};
 pub use effects::*;
 use glam::{Mat4, Vec3};
-pub use graph::ui_sdf::{compile_strata_ui_draw_list, UiGpuTimingSample};
 #[cfg(feature = "native")]
 pub use graph::ui_sdf::measure_ui_sdf_gpu_ms;
+pub use graph::ui_sdf::{compile_strata_ui_draw_list, UiGpuTimingSample};
 pub use graph::{compute_shadow_cascades, ShadowCascades};
 pub use strata_asset::abi::{
     GroomVertex16B, MorphDelta16B, MorphTargetScale16B, OrganicDraw64, OrganicMat256B, SkinBatch48,

@@ -55,5 +55,6 @@ pub struct SceneSubmission<'a> {
     pub packet: &'a FramePacket<'a>,
     pub deform: &'a [DeformInstance<'a>],
     pub views: &'a [ViewRequest],
+    pub ui: &'a strata_ui::UiScene,
     pub view_time: ViewTime,
 }
