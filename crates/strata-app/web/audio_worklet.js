@@ -1,6 +1,7 @@
 export function postStereoBlock(port, buf) {
-  if (!(buf instanceof Float32Array) || buf.length % 2) {
-    throw new TypeError("Expected interleaved stereo frames");
+  if (!(buf instanceof Float32Array) || buf.length % 2 ||
+      buf.byteOffset !== 0 || buf.byteLength !== buf.buffer.byteLength) {
+    throw new TypeError("Expected interleaved stereo frames spanning the entire buffer");
   }
   port.postMessage(buf, [buf.buffer]);
 }

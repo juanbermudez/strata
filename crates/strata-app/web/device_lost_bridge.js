@@ -5,14 +5,11 @@ export function assertNoSubmittedWorkDone(callCount) {
 }
 
 function observe(lost, slot) {
-  return lost.then(
-    ({ reason, message }) => {
-      const notify = slot.onLost;
-      slot.onLost = null;
-      notify?.({ gen: slot.gen, reason, message });
-    },
-    () => { slot.onLost = null; },
-  );
+  return lost.then(({ reason, message }) => {
+    const notify = slot.onLost;
+    slot.onLost = null;
+    return notify?.({ gen: slot.gen, reason, message });
+  }).catch(() => { slot.onLost = null; });
 }
 
 export class DeviceLostBridge {
@@ -20,7 +17,7 @@ export class DeviceLostBridge {
   #active = null;
 
   attach(device, gen, onLost) {
-    if (gen <= this.#generation) return;
+    if ((typeof gen !== "bigint" && !Number.isFinite(gen)) || gen <= this.#generation) return;
     this.detach();
     const slot = { gen, onLost };
     this.#generation = gen;

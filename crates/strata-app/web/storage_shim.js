@@ -13,9 +13,14 @@ export function createAssetCache({
   const memory = new Map();
   const persisted = new Set();
 
-  async function verify(key, bytes) {
+  async function matches(key, bytes) {
     const hash = new Uint8Array(await digest(bytes));
-    if (productKey(hash) !== key) throw new Error("SHA-256 mismatch");
+    return productKey(hash) === key;
+  }
+
+  async function remove(directory, key) {
+    persisted.delete(key);
+    try { await directory.removeEntry(key); } catch {}
   }
 
   async function admit(key, source, memoryOnly) {
@@ -24,16 +29,16 @@ export function createAssetCache({
     else if (source instanceof ArrayBuffer) bytes = new Uint8Array(source.slice(0));
     else if (source instanceof Uint8Array) bytes = new Uint8Array(source);
     else throw new TypeError("Expected binary asset data");
-    await verify(key, bytes);
+    if (!await matches(key, bytes)) throw new Error("SHA-256 mismatch");
     if (memoryOnly) {
       memory.set(key, bytes);
       return bytes;
     }
 
-    let stream;
+    let directory, file, stream;
     try {
-      const directory = await getDirectory();
-      const file = await directory.getFileHandle(key, { create: true });
+      directory = await getDirectory();
+      file = await directory.getFileHandle(key, { create: true });
       stream = await file.createWritable();
       await stream.write(bytes);
       await stream.close();
@@ -41,7 +46,8 @@ export function createAssetCache({
       memory.delete(key);
     } catch {
       memory.set(key, bytes);
-      await stream?.abort().catch(() => {});
+      try { await stream?.abort(); } catch {}
+      if (file) await remove(directory, key);
     }
     return bytes;
   }
@@ -53,21 +59,26 @@ export function createAssetCache({
   async function get(id, refill) {
     const key = productKey(id);
     if (memory.has(key)) return memory.get(key).slice();
-    let bytes;
+    let directory, bytes;
+    let memoryOnly = false;
     try {
-      const directory = await getDirectory();
+      directory = await getDirectory();
       const handle = await directory.getFileHandle(key);
       const file = await handle.getFile();
       bytes = new Uint8Array(await file.arrayBuffer());
     } catch (error) {
       if (!refill) return undefined;
-      const memoryOnly = persisted.has(key) || error.name !== "NotFoundError";
-      bytes = await admit(key, await refill(), memoryOnly);
-      return bytes.slice();
+      memoryOnly = persisted.has(key) || error.name !== "NotFoundError";
     }
-    await verify(key, bytes);
-    persisted.add(key);
-    return bytes;
+    if (bytes) {
+      if (await matches(key, bytes)) {
+        persisted.add(key);
+        return bytes;
+      }
+      if (!refill) throw new Error("SHA-256 mismatch");
+      await remove(directory, key);
+    }
+    return (await admit(key, await refill(), memoryOnly)).slice();
   }
 
   return { put, get };

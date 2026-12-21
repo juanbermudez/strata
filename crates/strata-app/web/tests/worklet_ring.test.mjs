@@ -55,6 +55,9 @@ test("the worklet requests a refill at half capacity and retries while starved",
   assert.deepEqual(await once(port2, "message"), [notice]);
 
   const buf = Float32Array.of(1, 2, 3, 4, 5, 6, 7, 8);
+  assert.throws(() => postStereoBlock(port2, buf.subarray(0, 4)), TypeError);
+  assert.throws(() => postStereoBlock(port2, buf.subarray(4)), TypeError);
+  assert.equal(buf.length, 8);
   const received = once(port1, "message");
   postStereoBlock(port2, buf);
   assert.equal(buf.byteLength, 0);

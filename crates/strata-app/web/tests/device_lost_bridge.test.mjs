@@ -47,11 +47,26 @@ test("replacement suppresses an already queued loss and ignores stale reattachme
 test("detach is idempotent and silences a pending observer", async t => {
   const bridge = new DeviceLostBridge();
   const device = fakeDevice(t);
-  const pending = bridge.attach(device, 3, assert.fail);
+  let calls = 0;
+  const pending = bridge.attach(device, 3, () => calls++);
   bridge.detach();
   bridge.detach();
   device.resolve(info);
   await pending;
+  assert.equal(calls, 0);
+});
+
+test("non-finite generations cannot replace an observer and handler throws are contained", async t => {
+  const bridge = new DeviceLostBridge();
+  const device = fakeDevice(t);
+  let calls = 0;
+  const pending = bridge.attach(device, 1, () => { calls++; throw new Error("handler failed"); });
+  for (const gen of [NaN, Infinity, -Infinity]) {
+    assert.equal(bridge.attach(device, gen, assert.fail), undefined);
+  }
+  device.resolve(info);
+  await assert.doesNotReject(pending);
+  assert.equal(calls, 1);
 });
 
 test("a rejected loss promise is handled and the next device can report loss", async t => {

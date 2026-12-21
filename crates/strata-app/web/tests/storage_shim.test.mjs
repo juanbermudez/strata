@@ -7,22 +7,31 @@ const sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
 function fakeDirectory() {
   const files = new Map();
-  return {
+  const dir = {
     files,
+    async removeEntry(key) { files.delete(key); },
     async getFileHandle(key, options) {
-      if (!options?.create && !files.has(key)) throw new DOMException("Missing", "NotFoundError");
+      if (!files.has(key)) {
+        if (!options?.create) throw new DOMException("Missing", "NotFoundError");
+        files.set(key, new Blob());
+      }
       return {
         getFile: async () => files.get(key),
         async createWritable() {
           let pending;
           return {
             async write(bytes) { pending = new Blob([bytes]); },
-            async close() { files.set(key, pending); },
+            async close() {
+              if (dir.full) throw new DOMException("Full", "QuotaExceededError");
+              files.set(key, pending);
+            },
+            async abort() { dir.aborted = true; },
           };
         },
       };
     },
   };
+  return dir;
 }
 
 test("Web Crypto verifies the complete blob before OPFS admission and on read", async () => {
@@ -60,19 +69,39 @@ test("unavailable OPFS keeps a private snapshot even if the caller reuses its bu
   assert.deepEqual(await cache.get(sha), abc);
 });
 
-test("quota failure at close aborts the stream and falls back to memory", async () => {
-  let aborted = false;
-  const stream = {
-    async write() {},
-    async close() { throw new DOMException("Full", "QuotaExceededError"); },
-    async abort() { aborted = true; },
-  };
-  const cache = createAssetCache({
-    getDirectory: () => ({ getFileHandle: () => ({ createWritable: () => stream }) }),
-  });
+test("quota failure at close removes the empty file and a fresh session can refill", async () => {
+  const dir = fakeDirectory();
+  const session = () => createAssetCache({ getDirectory: () => dir });
+  const cache = session();
+  dir.full = true;
   await cache.put(sha, abc);
-  assert.equal(aborted, true);
+  assert.equal(dir.aborted, true);
+  assert.equal(dir.files.has(sha), false);
   assert.deepEqual(await cache.get(sha), abc);
+  dir.full = false;
+  assert.deepEqual(await session().get(sha, () => abc), abc);
+  assert.equal(await dir.files.get(sha).text(), "abc");
+});
+
+test("a leftover empty file rejects without refill and is replaced only with verified bytes", async () => {
+  const dir = fakeDirectory();
+  const session = () => createAssetCache({ getDirectory: () => dir });
+  const remove = dir.removeEntry;
+  dir.removeEntry = async () => { throw new Error("Busy"); };
+  dir.full = true;
+  await session().put(sha, abc);
+  assert.equal(dir.files.get(sha).size, 0);
+
+  const cache = session();
+  await assert.rejects(cache.get(sha), /SHA-256 mismatch/);
+  await assert.rejects(cache.get(sha, () => new Blob(["bad"])), /SHA-256 mismatch/);
+  dir.removeEntry = remove;
+  dir.full = false;
+  assert.deepEqual(await cache.get(sha, () => {
+    assert.equal(dir.files.has(sha), false);
+    return abc;
+  }), abc);
+  assert.equal(await dir.files.get(sha).text(), "abc");
 });
 
 test("an evicted file refills into memory only after re-verification", async () => {
