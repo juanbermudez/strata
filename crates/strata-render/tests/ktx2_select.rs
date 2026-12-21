@@ -193,3 +193,184 @@ fn two_thousand_truncations_and_bit_flips_never_panic() {
         }
     }
 }
+
+#[cfg(all(feature = "ktx2-zstd", not(target_arch = "wasm32")))]
+mod zstd_bounds {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const FRAME: [u8; 6] = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x38];
+    const LIMIT: usize = 128 * 1024;
+
+    fn level(frame: &[u8], expected: usize) -> Vec<u8> {
+        let mut bytes = fixture(ZSTD);
+        bytes.truncate(220);
+        bytes[40..44].copy_from_slice(&1u32.to_le_bytes());
+        bytes[80..88].copy_from_slice(&220u64.to_le_bytes());
+        bytes[88..96].copy_from_slice(&(frame.len() as u64).to_le_bytes());
+        bytes[96..104].copy_from_slice(&(expected as u64).to_le_bytes());
+        bytes.extend_from_slice(frame);
+        bytes
+    }
+
+    fn block(frame: &mut Vec<u8>, kind: u32, size: usize, last: bool, payload: &[u8]) {
+        let header = ((size as u32) << 3) | (kind << 1) | u32::from(last);
+        frame.extend_from_slice(&header.to_le_bytes()[..3]);
+        frame.extend_from_slice(payload);
+    }
+
+    fn compressed(frame: &mut Vec<u8>, last: bool, payload: &[u8]) {
+        block(frame, 2, payload.len(), last, payload);
+    }
+
+    /// The first block supplies history for 8192 matches of length 65539.
+    /// Widening the window also exercises the decoded limit independently.
+    #[test]
+    fn rejects_oversized_rle_sequences_before_streaming() {
+        let mut frame = FRAME.to_vec();
+        frame[5] = 0;
+        block(&mut frame, 0, 4, false, b"AAAA");
+        let mut payload = vec![0, 0xa0, 0, 0x54, 0, 0, 52];
+        payload.extend_from_slice(&[0; 8192 * 2]);
+        payload.push(1);
+        compressed(&mut frame, true, &payload);
+        let bytes = level(&frame, 64);
+        let start = Instant::now();
+        let result = decode_ktx2_levels(&bytes);
+        let elapsed = start.elapsed();
+        eprintln!("{} B RLE frame rejected in {elapsed:?}", frame.len());
+        assert_eq!(result, Err(Ktx2Error::LevelTooLarge));
+        assert!(elapsed < Duration::from_millis(50));
+
+        frame[5] = FRAME[5];
+        assert_eq!(
+            decode_ktx2_levels(&level(&frame, 2 * LIMIT)),
+            Err(Ktx2Error::LevelTooLarge)
+        );
+    }
+
+    /// The ML distribution assigns 16 states each to codes 0 and 52.
+    /// States 4 and 3 both select 52, exceeding the block cap by six bytes.
+    #[test]
+    fn rejects_oversized_fse_matches_within_the_level_budget() {
+        let mut frame = FRAME.to_vec();
+        block(&mut frame, 0, 4, false, b"AAAA");
+        compressed(
+            &mut frame,
+            true,
+            &[
+                0, 2, 0xa8, 0x10, 0x3f, 0x10, 0x3f, 0x10, 0xe3, 0xff, 0xff, 0xff, 0xdf, 0x0f, 0, 0,
+                2, 0, 0x20, 0, 4,
+            ],
+        );
+        assert_eq!(
+            decode_ktx2_levels(&level(&frame, 4 + 2 * 65539)),
+            Err(Ktx2Error::LevelTooLarge)
+        );
+    }
+
+    /// Each 0x103f distribution splits 32 states equally between codes 0
+    /// and 1. Both sequences together copy one literal and match six bytes.
+    #[test]
+    fn mixed_blocks_reuse_fse_tables_and_decode_exact_bytes() {
+        let mut frame = FRAME.to_vec();
+        block(&mut frame, 0, 4, false, b"AAAA");
+        compressed(
+            &mut frame,
+            false,
+            &[
+                8, b'A', 2, 0xa8, 0x10, 0x3f, 0x10, 0x3f, 0x10, 0x3f, 0x12, 0x40, 4,
+            ],
+        );
+        block(&mut frame, 1, 46, false, b"A");
+        compressed(&mut frame, false, &[8, b'A', 2, 0xfc, 0x12, 0x40, 4]);
+        let fixture = fixture(ZSTD);
+        compressed(&mut frame, true, &fixture[248..]);
+        let mut expected = vec![b'A'; 64];
+        expected.extend([16, 32, 64, 255].repeat(16));
+        assert_eq!(
+            decode_ktx2_levels(&level(&frame, 128)).unwrap().levels,
+            [expected]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_frame_headers_and_truncated_checksum() {
+        let mut frame = FRAME.to_vec();
+        block(&mut frame, 1, 64, true, b"A");
+        for flag in [1, 2, 3, 8, 16] {
+            frame[4] = flag;
+            assert_eq!(
+                decode_ktx2_levels(&level(&frame, 64)),
+                Err(Ktx2Error::InvalidZstd)
+            );
+        }
+        frame[4] = 4;
+        frame.extend_from_slice(&[0xbd, 0xde, 0xb0, 0xad]);
+        assert_eq!(
+            decode_ktx2_levels(&level(&frame, 64)).unwrap().levels,
+            [vec![b'A'; 64]]
+        );
+        frame.pop();
+        assert_eq!(
+            decode_ktx2_levels(&level(&frame, 64)),
+            Err(Ktx2Error::InvalidZstd)
+        );
+    }
+
+    #[test]
+    fn checks_content_size_widths_and_literal_only_blocks() {
+        for (flag, encoded) in [(1, 0u64), (2, 256), (3, 256)] {
+            let mut frame = FRAME.to_vec();
+            frame[4] = flag << 6;
+            frame.extend_from_slice(&encoded.to_le_bytes()[..1 << flag]);
+            compressed(&mut frame, true, &[5, 16, b'R', 0]);
+            assert_eq!(
+                decode_ktx2_levels(&level(&frame, 256)).unwrap().levels,
+                [vec![b'R'; 256]]
+            );
+            frame[6] ^= 1;
+            assert_eq!(
+                decode_ktx2_levels(&level(&frame, 256)),
+                Err(Ktx2Error::LengthMismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn three_byte_sequence_count_and_exact_block_limit() {
+        let mut frame = FRAME.to_vec();
+        block(&mut frame, 1, LIMIT, false, b"Z");
+        compressed(&mut frame, true, &[0, 255, 0, 0, 0x54, 0, 0, 0, 1]);
+        let expected = LIMIT + 3 * 0x7f00;
+        assert_eq!(
+            decode_ktx2_levels(&level(&frame, expected)).unwrap().levels,
+            [vec![b'Z'; expected]]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_sequence_tables_and_bitstreams() {
+        for payload in [
+            &[0, 1, 0x80, 0x10][..],
+            &[0, 1, 0xfc, 1],
+            &[0, 1, 1, 1],
+            &[0, 1, 0x54, 36, 0, 0, 1],
+            &[0, 1, 0x54, 0, 32, 0, 1],
+            &[0, 1, 0x54, 0, 0, 53, 1],
+            &[0, 1, 0x54, 1, 0, 0, 1],
+            &[0, 1, 0x54, 0, 0, 52, 1],
+            &[0, 1, 0x54, 0, 0, 0, 0],
+            &[0, 1, 0x54, 0, 0, 0, 2],
+            &[0, 0, 1],
+        ] {
+            let mut frame = FRAME.to_vec();
+            compressed(&mut frame, true, payload);
+            assert_eq!(
+                decode_ktx2_levels(&level(&frame, 3)),
+                Err(Ktx2Error::InvalidZstd),
+                "{payload:?}"
+            );
+        }
+    }
+}

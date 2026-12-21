@@ -146,26 +146,15 @@ fn decode_levels(bytes: &[u8], allow_zstd: bool) -> Result<Ktx2Image, Ktx2Error>
 }
 
 #[cfg(all(feature = "ktx2-zstd", not(target_arch = "wasm32")))]
-/// Bound the history retained by the streaming decoder as well as the output.
-/// Single-segment frames use the declared content size as their window.
+/// Check block expansion before the decoder can allocate its internal history.
 fn decode_zstd(data: &[u8], expected: u64) -> Result<Vec<u8>, Ktx2Error> {
+    use super::zstd_guard;
     use ruzstd::{decoding::StreamingDecoder, io::Read};
 
-    const SINGLE_SEGMENT: u8 = 0x20;
-    const MAX_WINDOW_DESCRIPTOR: u8 = ((MAX_DECODED_LEVEL_BYTES.ilog2() - 10) << 3) as u8;
-    let [_, _, _, _, descriptor, window, ..] = data else {
-        return Err(Ktx2Error::InvalidZstd);
-    };
-    if descriptor & SINGLE_SEGMENT == 0 && *window > MAX_WINDOW_DESCRIPTOR {
-        return Err(Ktx2Error::LevelTooLarge);
-    }
     let expected = usize::try_from(expected).map_err(|_| Ktx2Error::LevelTooLarge)?;
+    zstd_guard::validate_zstd_bounds(data, expected, MAX_DECODED_LEVEL_BYTES as usize)?;
     std::panic::catch_unwind(|| {
         let mut decoder = StreamingDecoder::new(data).map_err(|_| Ktx2Error::InvalidZstd)?;
-        let declared = decoder.decoder.content_size();
-        if (declared != 0 || descriptor & SINGLE_SEGMENT != 0) && declared != expected as u64 {
-            return Err(Ktx2Error::LengthMismatch);
-        }
         let mut output = vec![0; expected];
         for chunk in output.chunks_mut(16 * 1024) {
             decoder
