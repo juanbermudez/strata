@@ -1,8 +1,11 @@
 //! Headless `UiScene` and resolved snapshot types (`[SPEC-ORG-40]`, Coldwave #8a).
 
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use core::cmp::Reverse;
 use serde::{Deserialize, Serialize};
 
+use crate::hit::{expand_hit_rect, MIN_HIT_SLOP_PX};
+use crate::layout_tree::UiLayoutTree;
 use crate::{UiNodeId, UiRect, UiStateMask};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -86,11 +89,21 @@ pub struct ResolvedUiSnapshotNode {
     pub fate_ordinal: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiResolvedSnapshot {
     pub modal_floor: i32,
     pub focused_node: Option<UiNodeId>,
     pub nodes: Vec<ResolvedUiSnapshotNode>,
+}
+
+impl Default for UiResolvedSnapshot {
+    fn default() -> Self {
+        Self {
+            modal_floor: i32::MIN,
+            focused_node: None,
+            nodes: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -112,7 +125,72 @@ impl UiScene {
         self.nodes.is_empty() && self.charts.is_empty() && self.portraits.is_empty()
     }
 
+    /// Applies canvas-space geometry, leaving manually positioned nodes alone.
+    pub fn apply_layout_rects(&mut self, tree: &UiLayoutTree) {
+        for node in &mut self.nodes {
+            if let Some(rect) = tree.layout_rect(node.id) {
+                node.rect_px = rect;
+            }
+        }
+    }
+
+    /// The floor is i32::MIN when no modal has visible area.
+    /// Ordinals are in admission order, so the last admission per node wins.
+    pub fn resolve_snapshot(
+        &mut self,
+        focused_node: Option<UiNodeId>,
+        fate_ordinals: &[(UiNodeId, u64)],
+    ) {
+        let modal_floor = self
+            .nodes
+            .iter()
+            .filter(|node| node.is_modal() && node.is_visible())
+            .map(|node| node.layer)
+            .max()
+            .unwrap_or(i32::MIN);
+        let mut ordinals = BTreeMap::new();
+        for &(id, ordinal) in fate_ordinals {
+            ordinals.insert(id, ordinal);
+        }
+        self.resolved.modal_floor = modal_floor;
+        self.resolved.focused_node = focused_node;
+        let nodes = &mut self.resolved.nodes;
+        nodes.clear();
+        nodes.extend(self.nodes.iter().map(|node| {
+            let visual_rect = node.rect_px;
+            let hit_rect = if matches!(node.kind, UiNodeKind::Button | UiNodeKind::TextInput)
+                && node.is_visible()
+            {
+                expand_hit_rect(visual_rect, MIN_HIT_SLOP_PX)
+            } else {
+                visual_rect
+            };
+            ResolvedUiSnapshotNode {
+                id: node.id,
+                visual_rect,
+                hit_rect,
+                layer: node.layer,
+                modal_floor,
+                focused: focused_node == Some(node.id),
+                fate_ordinal: ordinals.get(&node.id).copied(),
+            }
+        }));
+        nodes.sort_unstable_by_key(|node| (Reverse(node.layer), node.id));
+    }
+
     pub fn resolved_snapshot(&self) -> &UiResolvedSnapshot {
         &self.resolved
+    }
+}
+
+impl UiSceneNode {
+    pub(crate) fn is_modal(&self) -> bool {
+        self.modal || self.kind == UiNodeKind::Modal
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        self.rect_px.w > 0.0
+            && self.rect_px.h > 0.0
+            && self.clip.is_none_or(|clip| clip.intersects(self.rect_px))
     }
 }
