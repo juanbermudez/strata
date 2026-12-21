@@ -1,6 +1,12 @@
 use crate::{
     geometry::{MeshBuilder, Vertex44B},
     graph::{Counts, Graph, UiSource, FORMAT},
+    lifecycle::{RendererLifecycle, MAX_RECOVERY_ATTEMPTS},
+    quality::{
+        negotiate_required_features, resolve_sample_count, select_srgb_surface_format,
+        RendererOptions,
+    },
+    readback::{self, Allocation, ReadbackFuture, TrackedAllocations},
     shading, *,
 };
 use std::sync::{
@@ -86,6 +92,7 @@ pub struct RenderTelemetry {
     pub backend_name: String,
     pub deform_dispatches: u32,
     pub deform_arena_full: u32,
+    /// Peak logical GPU bytes for graph targets, frame outputs and staging across generations.
     pub peak_tracked_bytes: u64,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,6 +102,8 @@ pub enum GpuRecoveryState {
     Exhausted,
 }
 pub struct FrameTarget {
+    generation: u64,
+    _allocation: Allocation,
     view: gpu::TextureView,
     size: [u32; 2],
 }
@@ -103,8 +112,90 @@ pub struct FrameFence(#[cfg(feature = "native")] gpu::SubmissionIndex);
 
 /// A submitted linear RGBA16F capture. Mapped rows include copy alignment padding.
 pub struct LinearFrameReadback {
+    _allocation: Allocation,
     pub buffer: gpu::Buffer,
     pub bytes_per_row: u32,
+}
+
+fn pixels([w, h]: [u32; 2]) -> u64 {
+    u64::from(w) * u64::from(h)
+}
+
+/// Logical texture payloads mirror graph::resources. Replacement caches are built
+/// before the previous cache is dropped, so both allocations count at that instant.
+struct GraphAllocations {
+    _environment: Allocation,
+    scene: Option<SceneTargets>,
+    diagnostic: Option<([[u32; 2]; 2], Allocation)>,
+}
+
+struct SceneTargets {
+    size: [u32; 2],
+    _base: Allocation,
+    mirror: Option<Allocation>,
+    composed: Option<Allocation>,
+}
+
+impl GraphAllocations {
+    fn new(tracker: &TrackedAllocations) -> Self {
+        let cube_pixels: u64 = (0..6).map(|level| pixels([128 >> level; 2])).sum();
+        Self {
+            _environment: tracker.track(8 * (6 * cube_pixels + 128 * 128) + 144),
+            scene: None,
+            diagnostic: None,
+        }
+    }
+
+    fn diagnostic(&mut self, tracker: &TrackedAllocations, scene: [u32; 2], surface: [u32; 2]) {
+        if self
+            .diagnostic
+            .as_ref()
+            .is_none_or(|(sizes, _)| *sizes != [scene, surface])
+        {
+            let native = if scene == surface {
+                0
+            } else {
+                8 * pixels(surface)
+            };
+            self.diagnostic = Some(([scene, surface], tracker.track(20 * pixels(scene) + native)));
+        }
+    }
+
+    fn scene(
+        &mut self,
+        tracker: &TrackedAllocations,
+        size: [u32; 2],
+        samples: u32,
+        mirror: bool,
+        composed: bool,
+    ) {
+        let half = size.map(|n| n.div_ceil(2));
+        if self.scene.as_ref().is_none_or(|t| t.size != size) {
+            let levels = 4.min(half[0].max(half[1]).ilog2() + 1);
+            let bloom_pixels: u64 = (0..levels)
+                .map(|level| pixels(half.map(|n| (n >> level).max(1))))
+                .sum();
+            let layer = if samples == 4 { 88 } else { 28 };
+            let shadows = (3 * 1024 * 1024 + 512 * 512) * 4;
+            let bytes = shadows
+                + (layer + 8) * pixels(size)
+                + (5 * 8 + 3 * 4) * pixels(half)
+                + 2 * 8 * bloom_pixels;
+            self.scene = Some(SceneTargets {
+                size,
+                _base: tracker.track(bytes),
+                mirror: mirror.then(|| tracker.track(28 * pixels(half))),
+                composed: None,
+            });
+        }
+        let targets = self.scene.as_mut().unwrap();
+        if mirror && targets.mirror.is_none() {
+            targets.mirror = Some(tracker.track(28 * pixels(half)));
+        }
+        if composed && targets.composed.is_none() {
+            targets.composed = Some(tracker.track(4 * pixels(size)));
+        }
+    }
 }
 
 pub struct WgpuRenderer {
@@ -118,70 +209,114 @@ pub struct WgpuRenderer {
     scale_config: RenderScaleConfig,
     surface: Option<Presentation>,
     lost: Arc<AtomicBool>,
+    pub(crate) suspended: bool,
     attempts: u8,
+    generation: u64,
+    options: RendererOptions,
+    allocations: TrackedAllocations,
+    targets: Mutex<GraphAllocations>,
     stats: Mutex<RenderTelemetry>,
     submission: Mutex<()>,
 }
-fn resolve_sample_count(a: &gpu::Adapter, requested: u32) -> u32 {
-    if requested <= 1 {
-        return 1;
-    }
-    let hdr = a.get_texture_format_features(shading::HDR);
-    let aux = a.get_texture_format_features(shading::AUX);
-    let depth = a.get_texture_format_features(shading::DEPTH);
-    if hdr.flags.sample_count_supported(4)
-        && aux.flags.sample_count_supported(4)
-        && depth.flags.sample_count_supported(4)
-        && hdr
-            .flags
-            .contains(gpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
-        && aux
-            .flags
-            .contains(gpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
-    {
-        4
-    } else {
-        1
-    }
-}
-fn on_loss(d: &gpu::Device) -> Arc<AtomicBool> {
+fn on_loss(_device: &gpu::Device) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
-    let f = flag.clone();
-    d.set_device_lost_callback(move |_, _| f.store(true, Ordering::Release));
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    {
+        let lost = Arc::clone(&flag);
+        _device.set_device_lost_callback(move |_, _| lost.store(true, Ordering::Release));
+    }
     flag
 }
-impl WgpuRenderer {
-    pub async fn new() -> Result<Self, String> {
-        let instance = gpu::Instance::new(&gpu::InstanceDescriptor {
-            backends: if cfg!(target_os = "macos") {
-                gpu::Backends::METAL
-            } else {
-                gpu::Backends::PRIMARY
-            },
+
+pub(crate) fn instance() -> gpu::Instance {
+    gpu::Instance::new(&gpu::InstanceDescriptor {
+        backends: if cfg!(target_arch = "wasm32") {
+            gpu::Backends::BROWSER_WEBGPU
+        } else if cfg!(target_os = "macos") {
+            gpu::Backends::METAL
+        } else {
+            gpu::Backends::PRIMARY
+        },
+        ..Default::default()
+    })
+}
+
+pub(crate) async fn request_adapter(
+    instance: &gpu::Instance,
+    compatible_surface: Option<&gpu::Surface<'static>>,
+) -> Result<gpu::Adapter, String> {
+    instance
+        .request_adapter(&gpu::RequestAdapterOptions {
+            compatible_surface,
             ..Default::default()
-        });
-        let physical = instance
-            .request_adapter(&gpu::RequestAdapterOptions::default())
-            .await
-            .ok_or("no graphics adapter")?;
-        let required_features = physical.features()
-            & (gpu::Features::RG11B10UFLOAT_RENDERABLE | gpu::Features::TIMESTAMP_QUERY);
-        let (device, queue) = physical
-            .request_device(
-                &gpu::DeviceDescriptor {
-                    required_features,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+        })
+        .await
+        .ok_or_else(|| "no compatible graphics adapter".into())
+}
+
+pub(crate) async fn request_device(
+    physical: &gpu::Adapter,
+    options: RendererOptions,
+) -> Result<(gpu::Device, gpu::Queue), String> {
+    physical
+        .request_device(
+            &gpu::DeviceDescriptor {
+                required_features: negotiate_required_features(physical.features(), options),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+impl WgpuRenderer {
+    /// Headless constructor retaining the legacy render scale.
+    pub async fn new() -> Result<Self, String> {
+        Self::headless(RendererOptions::default(), RenderScaleConfig::default()).await
+    }
+
+    pub async fn new_with_options(options: RendererOptions) -> Result<Self, String> {
+        Self::headless(options, options.preset.scale_config()).await
+    }
+
+    async fn headless(options: RendererOptions, scale: RenderScaleConfig) -> Result<Self, String> {
+        let instance = instance();
+        let physical = request_adapter(&instance, None).await?;
+        let pair = request_device(&physical, options).await?;
+        Ok(Self::from_device(
+            instance, physical, pair, options, scale, 1,
+        ))
+    }
+
+    pub async fn new_with_surface(
+        window: impl Into<gpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+        options: RendererOptions,
+    ) -> Result<Self, String> {
+        let state = Mutex::new(RendererLifecycle::Cold);
+        RendererLifecycle::boot(&state, window, width, height, options).await?;
+        match state.into_inner().unwrap() {
+            RendererLifecycle::Ready { renderer, .. } => Ok(*renderer),
+            _ => Err("surface initialization superseded".into()),
+        }
+    }
+
+    pub(crate) fn from_device(
+        instance: gpu::Instance,
+        physical: gpu::Adapter,
+        (device, queue): (gpu::Device, gpu::Queue),
+        options: RendererOptions,
+        scale_config: RenderScaleConfig,
+        generation: u64,
+    ) -> Self {
         let lost = on_loss(&device);
-        let scale_config = RenderScaleConfig::default();
         let samples = resolve_sample_count(&physical, scale_config.msaa_samples);
         let pipeline = make_pipeline(&device, FORMAT);
         let graph = Graph::new(&device, &queue, samples);
-        Ok(Self {
+        let allocations = TrackedAllocations::default();
+        Self {
             adapter: physical.get_info(),
             instance,
             physical,
@@ -193,10 +328,39 @@ impl WgpuRenderer {
             surface: None,
             lost,
             attempts: 0,
+            suspended: false,
+            options,
+            generation,
+            targets: Mutex::new(GraphAllocations::new(&allocations)),
+            allocations,
             stats: Default::default(),
             submission: Default::default(),
-        })
+        }
     }
+
+    pub fn device_features(&self) -> gpu::Features {
+        self.device.features()
+    }
+
+    pub fn texture_variant(&self) -> texture::TextureVariant {
+        texture::select_variant_from_device_features(self.device.features())
+    }
+
+    pub fn device_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Called by the host's retained GPUDevice.lost promise handler.
+    pub fn notify_device_lost(&self, expected_gen: u64) {
+        if self.generation == expected_gen {
+            self.lost.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn recovery_attempts(&self) -> u8 {
+        self.attempts
+    }
+
     #[cfg(feature = "native")]
     pub fn open() -> Result<Self, String> {
         pollster::block_on(Self::new())
@@ -204,13 +368,18 @@ impl WgpuRenderer {
     pub fn set_render_scale_config(&mut self, cfg: RenderScaleConfig) {
         self.scale_config = cfg;
         let samples = resolve_sample_count(&self.physical, cfg.msaa_samples);
-        self.graph.set_samples(&self.device, samples);
+        if self.graph.samples != samples {
+            self.graph.set_samples(&self.device, samples);
+            self.targets.get_mut().unwrap().scene = None;
+        }
     }
     pub fn render_scale_config(&self) -> RenderScaleConfig {
         self.scale_config
     }
     pub fn telemetry(&self) -> RenderTelemetry {
-        self.stats.lock().unwrap().clone()
+        let mut stats = self.stats.lock().unwrap().clone();
+        stats.peak_tracked_bytes = self.allocations.peak();
+        stats
     }
     fn record(&self, start: Instant, counts: Counts, scene_size: [u32; 2], surface_size: [u32; 2]) {
         *self.stats.lock().unwrap() = RenderTelemetry {
@@ -224,13 +393,23 @@ impl WgpuRenderer {
             backend_name: format!("{:?}", self.adapter.backend),
             deform_dispatches: counts.deform_dispatches,
             deform_arena_full: counts.deform_arena_full,
-            peak_tracked_bytes: 0,
+            peak_tracked_bytes: self.allocations.peak(),
         };
     }
+    fn check_submission(&self) -> Result<(), String> {
+        if self.suspended {
+            return Err("renderer suspended".into());
+        }
+        if self.recovery_state() != GpuRecoveryState::Ready {
+            return Err("device lost; call recover_async".into());
+        }
+        Ok(())
+    }
+
     pub fn recovery_state(&self) -> GpuRecoveryState {
         if !self.lost.load(Ordering::Acquire) {
             GpuRecoveryState::Ready
-        } else if self.attempts >= 2 {
+        } else if self.attempts >= MAX_RECOVERY_ATTEMPTS {
             GpuRecoveryState::Exhausted
         } else {
             GpuRecoveryState::Lost
@@ -248,26 +427,22 @@ impl WgpuRenderer {
             _ => {}
         }
         self.attempts += 1;
-        let required_features = self.physical.features()
-            & (gpu::Features::RG11B10UFLOAT_RENDERABLE | gpu::Features::TIMESTAMP_QUERY);
-        let (d, q) = self
-            .physical
-            .request_device(
-                &gpu::DeviceDescriptor {
-                    required_features,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        let samples = resolve_sample_count(&self.physical, self.scale_config.msaa_samples);
+        let physical =
+            request_adapter(&self.instance, self.surface.as_ref().map(|s| &s.surface)).await?;
+        let (d, q) = request_device(&physical, self.options).await?;
+        let lost = on_loss(&d);
+        let samples = resolve_sample_count(&physical, self.scale_config.msaa_samples);
         let graph = self.graph.restore(&d, &q, samples)?;
+        let targets = GraphAllocations::new(&self.allocations);
         let pipeline = make_pipeline(&d, FORMAT);
         if let Some(s) = self.surface.as_mut() {
-            s.rebuild(&d);
+            s.rebuild(&physical, &d)?;
         }
-        self.lost = on_loss(&d);
+        self.generation += 1;
+        self.adapter = physical.get_info();
+        self.physical = physical;
+        self.lost = lost;
+        *self.targets.get_mut().unwrap() = targets;
         self.device = d;
         self.queue = q;
         self.graph = graph;
@@ -653,6 +828,19 @@ impl WgpuRenderer {
                 self.scale_config.planar_reflections,
                 source,
             )?;
+            let mut targets = self.targets.lock().unwrap();
+            if f.diagnostic_exterior.is_some() {
+                targets.diagnostic(&self.allocations, scene_size, surface_size);
+            } else {
+                targets.scene(
+                    &self.allocations,
+                    scene_size,
+                    self.graph.samples,
+                    self.scale_config.planar_reflections,
+                    scene_size != surface_size
+                        && f.cockpit.as_ref().is_some_and(|c| c.canopy.is_some()),
+                );
+            }
             return Ok((counts, scene_size));
         }
         if !source.is_empty() {
@@ -716,6 +904,8 @@ impl WgpuRenderer {
             view_formats: &[],
         });
         Ok(FrameTarget {
+            generation: self.generation,
+            _allocation: self.allocations.track(4 * pixels([width, height])),
             view: texture.create_view(&Default::default()),
             size: [width, height],
         })
@@ -738,8 +928,9 @@ impl WgpuRenderer {
     ) -> Result<FrameFence, String> {
         let _serial = self.submission.lock().unwrap();
         let start = Instant::now();
-        if self.recovery_state() != GpuRecoveryState::Ready {
-            return Err("device lost; call recover".into());
+        self.check_submission()?;
+        if self.generation != target.generation {
+            return Err("frame target belongs to a previous device".into());
         }
         let mut enc = self.device.create_command_encoder(&Default::default());
         let (counts, scene_size) = self.encode(
@@ -785,12 +976,44 @@ impl WgpuRenderer {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, String> {
-        let _serial = self.submission.lock().unwrap();
         let start = Instant::now();
+        let (readback, counts, scene_size) = self.submit_rgba(frame, ui, width, height)?;
+        self.device.poll(gpu::Maintain::Wait);
+        let pixels = pollster::block_on(readback)?;
+        self.record(start, counts, scene_size, [width, height]);
+        Ok(pixels)
+    }
+
+    /// Drives callbacks for pending async captures without waiting for GPU completion.
+    #[cfg(feature = "native")]
+    pub fn poll_readbacks(&self) {
+        self.device.poll(gpu::Maintain::Poll);
+    }
+
+    /// Encodes and submits before returning, so the future borrows no frame data.
+    pub fn render_offscreen_rgba_async(
+        &self,
+        frame: &FramePacket<'_>,
+        ui: &UiComposition<'_>,
+        width: u32,
+        height: u32,
+    ) -> Result<ReadbackFuture, String> {
+        let start = Instant::now();
+        let (readback, counts, scene_size) = self.submit_rgba(frame, ui, width, height)?;
+        self.record(start, counts, scene_size, [width, height]);
+        Ok(readback)
+    }
+
+    fn submit_rgba(
+        &self,
+        frame: &FramePacket<'_>,
+        ui: &UiComposition<'_>,
+        width: u32,
+        height: u32,
+    ) -> Result<(ReadbackFuture, Counts, [u32; 2]), String> {
+        let _serial = self.submission.lock().unwrap();
         let limit = self.device.limits();
-        if self.recovery_state() != GpuRecoveryState::Ready {
-            return Err("device lost; call recover".into());
-        }
+        self.check_submission()?;
         if width == 0
             || height == 0
             || width > limit.max_texture_dimension_2d
@@ -803,11 +1026,7 @@ impl WgpuRenderer {
             height,
             depth_or_array_layers: 1,
         };
-        let pitch = (width * 4).next_multiple_of(gpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer_size = u64::from(pitch) * u64::from(height);
-        if buffer_size > limit.max_buffer_size {
-            return Err("frame exceeds device readback limit".into());
-        }
+        let _output = self.allocations.track(4 * pixels([width, height]));
         let texture = self.device.create_texture(&gpu::TextureDescriptor {
             label: Some("color"),
             size,
@@ -819,12 +1038,6 @@ impl WgpuRenderer {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        let out = self.device.create_buffer(&gpu::BufferDescriptor {
-            label: Some("readback"),
-            size: buffer_size,
-            usage: gpu::BufferUsages::MAP_READ | gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let mut enc = self.device.create_command_encoder(&Default::default());
         let surface_size = [width, height];
         let (counts, scene_size) = self.encode(
@@ -836,39 +1049,17 @@ impl WgpuRenderer {
             FORMAT,
             &self.pipeline,
         )?;
-        enc.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            gpu::TexelCopyBufferInfo {
-                buffer: &out,
-                layout: gpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(pitch),
-                    rows_per_image: Some(height),
-                },
-            },
-            size,
-        );
-        self.queue.submit(Some(enc.finish()));
-        let slice = out.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(gpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        self.device.poll(gpu::Maintain::Wait);
-        rx.recv()
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        let data = slice.get_mapped_range();
-        let row_bytes = width as usize * 4;
-        let mut pixels = Vec::with_capacity(row_bytes * height as usize);
-        for padded_row in data.chunks_exact(pitch as usize) {
-            pixels.extend_from_slice(&padded_row[..row_bytes]);
-        }
-        drop(data);
-        out.unmap();
-        self.record(start, counts, scene_size, surface_size);
-        Ok(pixels)
+        let readback = readback::submit_rgba(
+            &self.device,
+            &self.queue,
+            enc,
+            &texture,
+            surface_size,
+            &self.allocations,
+        )?;
+        Ok((readback, counts, scene_size))
     }
+
     /// Benchmark `warmup + frames` offscreen encodes, recording GPU frame
     /// duration via render-pass timestamps when available or a per-submission
     /// GPU completion wait otherwise.
@@ -882,12 +1073,14 @@ impl WgpuRenderer {
         frames: usize,
     ) -> Result<(Vec<f64>, &'static str, RenderTelemetry), String> {
         let _serial = self.submission.lock().unwrap();
+        self.check_submission()?;
         let target = self.create_frame_target(width, height)?;
         let has_ts = self
             .device
             .features()
             .contains(gpu::Features::TIMESTAMP_QUERY);
         let period_ns = f64::from(self.queue.get_timestamp_period());
+        let _timestamp_buffers = has_ts.then(|| self.allocations.track(2 * 16));
         let ts = has_ts.then(|| {
             let marker_shader = self.device.create_shader_module(gpu::ShaderModuleDescriptor {
                 label: Some("rigid_ab_ts_marker"),
@@ -1056,9 +1249,7 @@ impl WgpuRenderer {
             .ok_or("diagnostic exterior requires a scene camera")?;
         let no_explicit = UiComposition::default();
         let source = UiSource::resolve(frame.ui, &no_explicit)?;
-        if self.recovery_state() != GpuRecoveryState::Ready {
-            return Err("device lost; call recover".into());
-        }
+        self.check_submission()?;
         let limit = self.device.limits();
         if width == 0
             || height == 0
@@ -1074,6 +1265,7 @@ impl WgpuRenderer {
         }
         let surface_size = [width, height];
         let scene_size = self.scale_config.compute_scene_size(surface_size);
+        let allocation = self.allocations.track(buffer_size);
         let buffer = self.device.create_buffer(&gpu::BufferDescriptor {
             label: Some("linear readback"),
             size: buffer_size,
@@ -1091,6 +1283,10 @@ impl WgpuRenderer {
             surface_size,
             source,
         )?;
+        self.targets
+            .lock()
+            .unwrap()
+            .diagnostic(&self.allocations, scene_size, surface_size);
         enc.copy_texture_to_buffer(
             texture.as_image_copy(),
             gpu::TexelCopyBufferInfo {
@@ -1110,6 +1306,7 @@ impl WgpuRenderer {
         self.queue.submit(Some(enc.finish()));
         Ok((
             LinearFrameReadback {
+                _allocation: allocation,
                 buffer,
                 bytes_per_row: pitch,
             },
@@ -1165,28 +1362,22 @@ impl WgpuRenderer {
             .instance
             .create_surface(window)
             .map_err(|e| e.to_string())?;
-        let caps = surface.get_capabilities(&self.physical);
-        let mut config = surface
-            .get_default_config(&self.physical, width.max(1), height.max(1))
-            .ok_or("incompatible presentation adapter")?;
-        config.format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.is_srgb())
-            .ok_or("no sRGB presentation format")?;
-        // Prefer low-latency tear-free presentation to avoid 60 -> 30 FPS FIFO cliffs.
-        config.present_mode = if caps.present_modes.contains(&gpu::PresentMode::Mailbox) {
-            gpu::PresentMode::Mailbox
-        } else if caps.present_modes.contains(&gpu::PresentMode::FifoRelaxed) {
-            gpu::PresentMode::FifoRelaxed
-        } else {
-            gpu::PresentMode::Fifo
-        };
+        self.configure_surface(surface, width, height)
+    }
+
+    pub(crate) fn configure_surface(
+        &mut self,
+        surface: gpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let (config, view_format) =
+            Presentation::configuration(&surface, &self.physical, &self.device, width, height)?;
         self.surface = Some(Presentation::new(
             &self.device,
             surface,
             config,
+            view_format,
             width > 0 && height > 0,
         ));
         Ok(())
@@ -1221,6 +1412,9 @@ impl WgpuRenderer {
         f: &FramePacket<'_>,
         ui: &UiComposition<'_>,
     ) -> Result<(), String> {
+        if self.suspended {
+            return Ok(());
+        }
         #[cfg(feature = "native")]
         self.recover()?;
         #[cfg(not(feature = "native"))]
@@ -1242,7 +1436,10 @@ impl WgpuRenderer {
             Err(e) => return Err(e.to_string()),
         };
         let mut enc = self.device.create_command_encoder(&Default::default());
-        let dest = image.texture.create_view(&Default::default());
+        let dest = image.texture.create_view(&gpu::TextureViewDescriptor {
+            format: Some(s.view_format),
+            ..Default::default()
+        });
         let surface_size = [s.config.width, s.config.height];
         let (counts, scene_size) = self.encode(
             &mut enc,
@@ -1250,7 +1447,7 @@ impl WgpuRenderer {
             ui,
             surface_size,
             &dest,
-            s.config.format,
+            s.view_format,
             &s.flat_pipeline,
         )?;
         self.queue.submit(Some(enc.finish()));
@@ -1288,21 +1485,50 @@ impl RendererBackend for WgpuRenderer {
 struct Presentation {
     surface: gpu::Surface<'static>,
     config: gpu::SurfaceConfiguration,
+    view_format: gpu::TextureFormat,
     visible: bool,
     flat_pipeline: gpu::RenderPipeline,
 }
 impl Presentation {
+    fn configuration(
+        surface: &gpu::Surface<'static>,
+        adapter: &gpu::Adapter,
+        device: &gpu::Device,
+        width: u32,
+        height: u32,
+    ) -> Result<(gpu::SurfaceConfiguration, gpu::TextureFormat), String> {
+        let caps = surface.get_capabilities(adapter);
+        let limit = device.limits().max_texture_dimension_2d;
+        let mut config = surface
+            .get_default_config(adapter, width.clamp(1, limit), height.clamp(1, limit))
+            .ok_or("incompatible presentation adapter")?;
+        let (format, view_formats, view_format) =
+            select_srgb_surface_format(&caps.formats).ok_or("no presentation format")?;
+        config.format = format;
+        config.view_formats = view_formats;
+        config.present_mode = if caps.present_modes.contains(&gpu::PresentMode::Mailbox) {
+            gpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&gpu::PresentMode::FifoRelaxed) {
+            gpu::PresentMode::FifoRelaxed
+        } else {
+            gpu::PresentMode::Fifo
+        };
+        Ok((config, view_format))
+    }
+
     fn new(
         d: &gpu::Device,
         surface: gpu::Surface<'static>,
         config: gpu::SurfaceConfiguration,
+        view_format: gpu::TextureFormat,
         visible: bool,
     ) -> Self {
         surface.configure(d, &config);
-        let flat_pipeline = make_pipeline(d, config.format);
+        let flat_pipeline = make_pipeline(d, view_format);
         Self {
             surface,
             config,
+            view_format,
             visible,
             flat_pipeline,
         }
@@ -1310,9 +1536,17 @@ impl Presentation {
     fn configure(&self, d: &gpu::Device) {
         self.surface.configure(d, &self.config);
     }
-    fn rebuild(&mut self, d: &gpu::Device) {
-        self.surface.configure(d, &self.config);
-        self.flat_pipeline = make_pipeline(d, self.config.format);
+    fn rebuild(&mut self, adapter: &gpu::Adapter, d: &gpu::Device) -> Result<(), String> {
+        (self.config, self.view_format) = Self::configuration(
+            &self.surface,
+            adapter,
+            d,
+            self.config.width,
+            self.config.height,
+        )?;
+        self.configure(d);
+        self.flat_pipeline = make_pipeline(d, self.view_format);
+        Ok(())
     }
 }
 pub struct WindowSurface {
@@ -1325,8 +1559,13 @@ impl WindowSurface {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
-        let mut renderer = WgpuRenderer::open()?;
-        renderer.attach_surface(window, width, height)?;
+        let mut renderer = pollster::block_on(WgpuRenderer::new_with_surface(
+            window,
+            width,
+            height,
+            RendererOptions::default(),
+        ))?;
+        renderer.set_render_scale_config(RenderScaleConfig::default());
         Ok(Self { renderer })
     }
     pub fn resize(&mut self, w: u32, h: u32) {
