@@ -82,6 +82,7 @@ impl Mip {
     }
 
     /// Partition the full source, including odd trailing rows and columns.
+    /// Average RGB directly in fully transparent regions to preserve color dilation.
     /// Packed data maps filter lanes independently, even when A is zero.
     pub(super) fn downsample(&self, width: u32, height: u32, weighted: bool) -> Mip {
         let mut pixels = Vec::with_capacity(width as usize * height as usize);
@@ -93,6 +94,7 @@ impl Mip {
                 let cols = boundary(x, self.width, width)..boundary(x + 1, self.width, width);
                 let count = (rows.len() * cols.len()) as u64;
                 let mut rgb = [0u64; 3];
+                let mut weighted_rgb = [0u64; 3];
                 let mut alpha = 0u64;
                 for row in rows.clone() {
                     let start = row * self.width as usize;
@@ -100,11 +102,19 @@ impl Mip {
                         let a = u64::from(p[3]);
                         alpha += a;
                         for c in 0..3 {
-                            rgb[c] += u64::from(p[c]) * if weighted { a } else { 1 };
+                            let value = u64::from(p[c]);
+                            rgb[c] += value;
+                            if weighted {
+                                weighted_rgb[c] += value * a;
+                            }
                         }
                     }
                 }
-                let divisor = if weighted { alpha.max(1) } else { count };
+                let (rgb, divisor) = if weighted && alpha > 0 {
+                    (weighted_rgb, alpha)
+                } else {
+                    (rgb, count)
+                };
                 let [r, g, b] = rgb.map(|v| ((v + divisor / 2) / divisor) as u8);
                 pixels.push([r, g, b, ((alpha + count / 2) / count) as u8]);
             }

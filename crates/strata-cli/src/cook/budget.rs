@@ -16,7 +16,8 @@ pub enum Wrap {
     Repeat,
 }
 
-/// Check the logical base level only. The tail mips always use full blocks.
+/// Check only the logical base dimensions. Smaller mips can have partial
+/// edge blocks, but their storage rounds up to whole blocks.
 pub fn check_block_wrap_pad(
     vk_format: u32,
     width: u32,

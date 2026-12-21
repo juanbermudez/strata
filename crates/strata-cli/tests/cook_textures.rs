@@ -262,6 +262,34 @@ fn coverage_rescales_ties_weights_rgb_and_stops_at_eight() {
 }
 
 #[test]
+fn transparent_card_mips_and_astc_blocks_preserve_dilated_rgb() {
+    let mut row = [200, 80, 40, 255].repeat(32);
+    row.extend([200, 80, 40, 0].repeat(32));
+    let pixels = row.repeat(64);
+    let mut card = source(64, 64, Pixels::Rgba8(&pixels));
+    card.role = CardAtlas {
+        min_strip_width: 64,
+    };
+
+    let raw = round_trip(&card, Raw256, 37, (64, 64, 4));
+    for (mip, level) in raw.iter().enumerate().skip(1) {
+        let width = 64 >> mip;
+        for row in level.chunks_exact(width * 4) {
+            for pixel in row.chunks_exact(4).skip(width / 2) {
+                assert_eq!(pixel, [200, 80, 40, 0], "mip {mip}");
+            }
+        }
+    }
+
+    let astc = round_trip(&card, Astc, 157, (64, 64, 4));
+    for row in astc[0].chunks_exact(16 * 16) {
+        for block in row.chunks_exact(16).skip(8) {
+            assert_eq!(&block[8..], [200, 200, 80, 80, 40, 40, 0, 0]);
+        }
+    }
+}
+
+#[test]
 fn repeat_rejects_either_partial_axis_only_for_blocks() {
     for vk in [139, 141, 145, 146, 157, 158] {
         for (w, h) in [(8, 7), (7, 8)] {
