@@ -414,11 +414,9 @@ fn decode_index_chunk(
 }
 
 fn meshopt_error(error: MeshoptError) -> Str2Error {
-    match error {
-        other => Str2Error::Code {
-            code: other.code(),
-            message: alloc::format!("meshopt decode failed: {other:?}"),
-        },
+    Str2Error::Code {
+        code: error.code(),
+        message: alloc::format!("meshopt decode failed: {error:?}"),
     }
 }
 
