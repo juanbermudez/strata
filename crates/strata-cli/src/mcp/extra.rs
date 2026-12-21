@@ -20,7 +20,7 @@ use strata_world::{scene::LightKindDoc, Phase};
 use super::{
     base::{no_play, opt},
     session::fail,
-    Session, ToolResult,
+    swarm, Session, ToolResult,
 };
 
 // ------------------------------------------------------------------ profile
@@ -65,11 +65,18 @@ pub fn profile_ticks(s: &mut Session, a: &Value) -> ToolResult {
     Ok(json!({ "cols": cols, "rows": rows, "total": total }))
 }
 
-pub fn replay_verify(s: &mut Session, _: &Value) -> ToolResult {
+pub fn replay_verify(s: &mut Session, a: &Value) -> ToolResult {
+    #[allow(
+        unused_imports,
+        reason = "Prefer observe's swarm module when its std feature is enabled"
+    )]
+    use strata_observe::*;
+
+    let rows = opt::<usize>(a, "rows")?.unwrap_or_default();
     let p = s.play.as_ref().ok_or_else(no_play)?;
     let mut tape = p.tape.clone();
     tape.finish(&p.world);
-    let v = tape.verify();
+    let v = swarm::verify_tape_parallel(&tape, super::workers());
     let mismatch = v.first_mismatch.as_ref().map(|m| {
         json!({
             "tick": m.tick,
@@ -78,12 +85,31 @@ pub fn replay_verify(s: &mut Session, _: &Value) -> ToolResult {
             "divergences": m.divergences.len(),
         })
     });
-    Ok(json!({
+    let mut result = json!({
         "ok": v.ok,
         "ticks": v.ticks,
         "segments": tape.segment_count(),
         "first_mismatch": mismatch,
-    }))
+    });
+    if let Some(m) = v.first_mismatch.filter(|_| rows > 0) {
+        result["cols"] = json!(["entity", "field", "expected", "actual"]);
+        result["rows"] = Value::Array(
+            m.divergences
+                .into_iter()
+                .take(rows)
+                .map(|d| {
+                    let entity = d.key.or_else(|| d.entity.map(|id| id.to_string()));
+                    json!([
+                        entity,
+                        format!("{}.{}", d.component, d.field),
+                        d.right,
+                        d.left
+                    ])
+                })
+                .collect(),
+        );
+    }
+    Ok(result)
 }
 
 // ----------------------------------------------------------------------- ui

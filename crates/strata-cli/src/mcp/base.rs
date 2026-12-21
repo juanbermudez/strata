@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, fs};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use strata_observe::{
-    check, codes::code_for_scene_error, codes::code_for_step_fault, explain_code, play, DiagCode,
-    DiagnosticFinding, PlayScenario, PlayVerdict, Query, ScriptedInput, Select, Severity,
+    check, codes::code_for_scene_error, codes::code_for_step_fault, explain_code, DiagCode,
+    DiagnosticFinding, PlayVerdict, Query, ScriptedInput, Select, Severity,
 };
 use strata_world::{
     any_tag_matches, scene::SceneErrorKind, BehaviorDef, InputFate, JumpTrace, NameTag,
@@ -19,7 +19,7 @@ use super::{
         fail, fate_row, inside, pretty, read_json, valid_name, PlaySession, DEFAULT_ACTIONS,
         FATE_COLS, MANIFEST,
     },
-    Session, ToolError, ToolResult, Toolset,
+    swarm, Session, ToolError, ToolResult, Toolset,
 };
 
 // ------------------------------------------------------------------ helpers
@@ -449,7 +449,23 @@ fn verdict_json(v: &PlayVerdict, world: Option<&World>) -> Value {
 }
 
 pub fn critic_play(s: &mut Session, a: &Value) -> ToolResult {
+    use strata_observe::*;
+
     let raw: Value = req(a, "scenario")?;
+    let snapshot = if let Some(tick) = opt::<u64>(a, "from_tick")? {
+        let p = s.play.as_ref().ok_or_else(no_play)?;
+        let snap = if tick == p.world.tick() {
+            p.world.snapshot()
+        } else {
+            p.tape
+                .seek(tick)
+                .map_err(|err| bad_arg("from_tick", format!("{err:?}")))?
+                .snapshot()
+        };
+        Some((p.scene_rev(snap.stamp().revision.0), snap))
+    } else {
+        None
+    };
     let save: Option<String> = opt(a, "save")?;
     let seeds: Option<Vec<u64>> = opt(a, "seeds")?;
     let expect: Option<u64> = opt(a, "expect_rev")?;
@@ -482,7 +498,9 @@ pub fn critic_play(s: &mut Session, a: &Value) -> ToolResult {
             .map_err(|e| fail("io_error", None, &e.to_string()))?;
     }
     let (name, st) = project.scene(None)?;
-    let head = st.history.head().0;
+    let head = snapshot
+        .as_ref()
+        .map_or_else(|| st.history.head().0, |(rev, _)| *rev);
     if let Some(want) = expect.filter(|w| *w != head) {
         return Err(ToolError(json!({
             "error": "stale_revision", "code": DiagCode::PATCH_STALE_REVISION.id(), "want": want, "have": head,
@@ -490,18 +508,25 @@ pub fn critic_play(s: &mut Session, a: &Value) -> ToolResult {
         })));
     }
     let doc = st.history.head_doc().clone();
-    let world = World::from_scene(&doc).ok();
+    let snapshot = snapshot.map(|(_, snap)| snap);
     if let Some(seeds) = seeds.filter(|s| !s.is_empty()) {
-        let runs: Vec<Value> = seeds
+        let start = match snapshot {
+            Some(snap) => swarm::SwarmStart::Snapshot(Box::new(snap)),
+            None => swarm::SwarmStart::Scene(doc),
+        };
+        let jobs: Vec<_> = seeds
             .iter()
-            .map(|seed| {
-                let v = play(
-                    &doc,
-                    &PlayScenario {
-                        seed: Some(*seed),
-                        ..scenario.clone()
-                    },
-                );
+            .map(|&seed| swarm::SwarmJob {
+                start: start.clone(),
+                scenario: PlayScenario {
+                    seed: Some(seed),
+                    ..scenario.clone()
+                },
+            })
+            .collect();
+        let verdicts = swarm::run_swarm_scenarios(&jobs, super::workers());
+        let runs: Vec<Value> = seeds.iter().zip(verdicts)
+            .map(|(seed, v)| {
                 json!({ "seed": seed, "pass": v.pass, "ticks": v.final_tick, "blame": v.blame })
             })
             .collect();
@@ -511,7 +536,13 @@ pub fn critic_play(s: &mut Session, a: &Value) -> ToolResult {
             "passed": passed, "runs": runs,
         }));
     }
-    let verdict = play(&doc, &scenario);
+    let (world, verdict) = match snapshot {
+        Some(snap) => (
+            Some(snap.to_world()),
+            play_world(snap.to_world(), &scenario),
+        ),
+        None => (World::from_scene(&doc).ok(), play(&doc, &scenario)),
+    };
     s.critic_fates = match &world {
         Some(w) => verdict.fates.iter().map(|f| fate_row(w, f)).collect(),
         None => Vec::new(),
@@ -771,9 +802,12 @@ pub fn tools_enable(s: &mut Session, a: &Value) -> ToolResult {
     let mut unknown = Vec::new();
     for w in &wanted {
         match (w.as_str(), Toolset::parse(w)) {
-            ("all", _) => Toolset::OPTIONAL.iter().for_each(|t| {
-                s.enable(*t);
-            }),
+            ("all", _) => Toolset::OPTIONAL
+                .iter()
+                .filter(|t| !matches!(t, Toolset::Asset | Toolset::Dcc))
+                .for_each(|t| {
+                    s.enable(*t);
+                }),
             (_, Some(t)) => {
                 s.enable(t);
             }

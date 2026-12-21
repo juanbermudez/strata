@@ -35,6 +35,15 @@ pub struct Manifest {
     pub startup_scene: String,
     pub tick_hz: u32,
     pub actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpConfig {
+    #[serde(default)]
+    pub allow_dcc: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -58,6 +67,7 @@ pub struct Project {
     pub root: PathBuf,
     pub manifest: Manifest,
     scenes: BTreeMap<String, SceneState>,
+    read_only: bool,
 }
 
 /// Live world driven by `play_step`.
@@ -120,7 +130,10 @@ pub struct Session {
     root: PathBuf,
     project: Option<Project>,
     /// Bit mask of enabled optional toolsets.
-    pub enabled: u8,
+    pub enabled: u16,
+    pub allow_dcc: bool,
+    pub read_only: bool,
+    pub(super) jobs: BTreeMap<String, super::assets::JobRecord>,
     pub play: Option<PlaySession>,
     /// Fate rows of the most recent `critic_play` run.
     pub critic_fates: Vec<Value>,
@@ -184,17 +197,21 @@ pub fn pretty<T: Serialize>(v: &T) -> String {
 /// `PROJ_0004`.
 pub fn inside(root: &Path, rel: &str) -> Result<PathBuf, ToolError> {
     let p = Path::new(rel);
-    if p.components()
-        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-    {
-        Ok(root.join(p))
-    } else {
-        Err(fail(
+    let mut path = root.to_owned();
+    for part in p.components() {
+        if matches!(part, Component::Normal(_) | Component::CurDir) {
+            path.push(part);
+            if !path.is_symlink() {
+                continue;
+            }
+        }
+        return Err(fail(
             "path_escapes_project",
             Some(DiagCode::PATH_ESCAPES_PROJECT),
             "Use a relative path inside the project root.",
-        ))
+        ));
     }
+    Ok(path)
 }
 
 impl Project {
@@ -226,6 +243,7 @@ impl Project {
             root: root.to_owned(),
             manifest,
             scenes: BTreeMap::new(),
+            read_only: false,
         })
     }
 
@@ -307,7 +325,9 @@ impl Project {
                         label: "external edit".into(),
                         ops,
                     });
-                    self.persist(&name)?;
+                    if !self.read_only {
+                        self.persist(&name)?;
+                    }
                 }
                 _ => {
                     return Err(fail(
@@ -436,6 +456,9 @@ impl Session {
             root,
             project: None,
             enabled: 0,
+            allow_dcc: false,
+            read_only: false,
+            jobs: BTreeMap::new(),
             play: None,
             critic_fates: Vec::new(),
         }
@@ -449,6 +472,7 @@ impl Session {
         if root != self.root {
             self.root = root;
             self.project = None;
+            self.jobs.clear();
             self.play = None;
         }
     }
@@ -457,7 +481,9 @@ impl Session {
         if self.project.is_none() {
             self.project = Some(Project::open(&self.root)?);
         }
-        Ok(self.project.as_mut().expect("opened"))
+        let project = self.project.as_mut().expect("opened");
+        project.read_only = self.read_only;
+        Ok(project)
     }
 
     pub fn has_manifest(&self) -> bool {

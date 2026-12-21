@@ -3,14 +3,17 @@
 //!
 //! One [`TOOLS`] table serves both `strata mcp` (`tools/call`) and
 //! `strata tool <name>`, so both surfaces print the same bytes (`INV-24`).
-//! Twelve core tools are listed by default; seven optional toolsets are
+//! Twelve core tools are listed by default; nine optional toolsets are
 //! listed after `tools_enable` or a first direct call into them.
 
+mod assets;
 mod base;
 mod engine;
 mod extra;
 mod resources;
 pub mod session;
+mod swarm;
+mod table;
 
 use std::{
     io::{BufRead, Write},
@@ -20,6 +23,10 @@ use std::{
 use serde_json::{json, Value};
 
 pub use session::Session;
+
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+}
 
 /// A tool failure. The body is returned with `isError: true`.
 #[derive(Debug)]
@@ -37,10 +44,12 @@ pub enum Toolset {
     Anim,
     Guest,
     Mind,
+    Asset,
+    Dcc,
 }
 
 impl Toolset {
-    pub const OPTIONAL: [Toolset; 7] = [
+    pub const OPTIONAL: [Toolset; 9] = [
         Self::Profile,
         Self::Ui,
         Self::Render,
@@ -48,6 +57,8 @@ impl Toolset {
         Self::Anim,
         Self::Guest,
         Self::Mind,
+        Self::Asset,
+        Self::Dcc,
     ];
 
     pub fn name(self) -> &'static str {
@@ -60,9 +71,11 @@ impl Toolset {
             Self::Anim => "anim",
             Self::Guest => "guest",
             Self::Mind => "mind",
+            Self::Asset => "asset",
+            Self::Dcc => "dcc",
         }
     }
-    fn bit(self) -> u8 {
+    pub fn bit(self) -> u16 {
         match self {
             Self::Core => 0,
             Self::Profile => 1,
@@ -72,6 +85,8 @@ impl Toolset {
             Self::Anim => 16,
             Self::Guest => 32,
             Self::Mind => 64,
+            Self::Asset => 128,
+            Self::Dcc => 256,
         }
     }
     pub fn parse(name: &str) -> Option<Self> {
@@ -83,6 +98,7 @@ pub struct ToolSpec {
     /// Canonical `snake_case` name.
     pub name: &'static str,
     pub toolset: Toolset,
+    pub read_only: bool,
     /// At most 120 characters.
     pub summary: &'static str,
     /// Compact JSON Schema.
@@ -91,10 +107,17 @@ pub struct ToolSpec {
 }
 
 macro_rules! tool {
-    ($name:literal, $set:ident, $f:path, $summary:literal, $schema:literal) => {
+    (read) => {
+        true
+    };
+    (write) => {
+        false
+    };
+    ($name:literal, $set:ident, $access:ident, $f:path, $summary:literal, $schema:literal) => {
         ToolSpec {
             name: $name,
             toolset: Toolset::$set,
+            read_only: tool!($access),
             summary: $summary,
             input_schema: $schema,
             call: $f,
@@ -104,99 +127,123 @@ macro_rules! tool {
 
 /// Every tool, core first. One row per tool.
 pub const TOOLS: &[ToolSpec] = &[
-    tool!("project_init", Core, base::project_init,
+    tool!("project_init", Core, write, base::project_init,
         "Open or create a project (strata.project.json, scenes/, behaviors/). Never overwrites.",
         r#"{"type":"object","properties":{"path":{"type":"string"},"name":{"type":"string"},"scene":{"type":"string"},"actions":{"type":"array","items":{"type":"string"}}}}"#),
-    tool!("scene_read", Core, base::scene_read,
+    tool!("scene_read", Core, read, base::scene_read,
         "Read a scene: full doc, summary, selected ids/component, or typed ops since diff_from.",
         r#"{"type":"object","properties":{"scene":{"type":"string"},"ids":{"type":"array"},"component":{"type":"string"},"summary":{"type":"boolean"},"diff_from":{"type":"integer"}}}"#),
-    tool!("scene_patch", Core, base::scene_patch,
+    tool!("scene_patch", Core, write, base::scene_patch,
         "Apply typed ops atomically (strata://schema/patch). Returns rev, touched keys, errors.",
         r#"{"type":"object","properties":{"ops":{"type":"array"},"expect_rev":{"type":"integer"},"scene":{"type":"string"},"dry_run":{"type":"boolean"},"label":{"type":"string"}},"required":["ops"]}"#),
-    tool!("scene_revert", Core, base::scene_revert,
+    tool!("scene_revert", Core, write, base::scene_revert,
         "Append a revision equal to an earlier one.",
         r#"{"type":"object","properties":{"to_rev":{"type":"integer"},"scene":{"type":"string"}},"required":["to_rev"]}"#),
-    tool!("behavior_write", Core, base::behavior_write,
+    tool!("behavior_write", Core, write, base::behavior_write,
         "Validate, compile and write behaviors/<name>.behavior.json; optionally attach to entities.",
         r#"{"type":"object","properties":{"name":{"type":"string"},"source":{"type":"object"},"attach_to":{"type":"array"},"dry_run":{"type":"boolean"}},"required":["name","source"]}"#),
-    tool!("critic_check", Core, base::critic_check,
+    tool!("critic_check", Core, read, base::critic_check,
         "Static scene and behavior lints, errors first, with fix patches.",
         r#"{"type":"object","properties":{"scene":{"type":"string"},"only":{"type":"array"},"limit":{"type":"integer"}}}"#),
-    tool!("critic_play", Core, base::critic_play,
+    tool!("critic_play", Core, read, base::critic_play,
         "Run a scripted scenario headlessly. Verdict per goal with causal blame and jump traces.",
-        r#"{"type":"object","properties":{"scenario":{},"seeds":{"type":"array"},"save":{"type":"string"},"expect_rev":{"type":"integer"}},"required":["scenario"]}"#),
-    tool!("play_step", Core, base::play_step,
+        r#"{"type":"object","properties":{"scenario":{},"seeds":{"type":"array"},"from_tick":{"type":"integer"},"save":{"type":"string"},"expect_rev":{"type":"integer"}},"required":["scenario"]}"#),
+    tool!("play_step", Core, write, base::play_step,
         "Step the live world (queued patches apply next tick). Optional select returns a query.",
         r#"{"type":"object","properties":{"ticks":{"type":"integer"},"inputs":{"type":"array"},"reset":{"type":"boolean"},"select":{"type":"string"}}}"#),
-    tool!("play_query", Core, base::play_query,
+    tool!("play_query", Core, read, base::play_query,
         "Stamped table: entities|ui|fates|jumps|triggers|vars|smart_slots, at_tick or since; tag_prefix filters by tag.",
         r#"{"type":"object","properties":{"select":{"type":"string"},"ids":{"type":"array"},"tag_prefix":{"type":"string"},"at_tick":{"type":"integer"},"since":{"type":"integer"},"limit":{"type":"integer"}},"required":["select"]}"#),
-    tool!("play_fates", Core, base::play_fates,
+    tool!("play_fates", Core, read, base::play_fates,
         "Terminal input fates (ui, guard margin, gameplay) from the live world or last critic_play.",
         r#"{"type":"object","properties":{"source":{"enum":["play","critic"]},"action":{"type":"string"},"from":{"type":"integer"},"to":{"type":"integer"},"limit":{"type":"integer"}}}"#),
-    tool!("explain_code", Core, base::explain,
+    tool!("explain_code", Core, read, base::explain,
         "Explain RULE_/PROJ_/RUN_ codes or component:, op:, guard:, tool: topics.",
         r#"{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}"#),
-    tool!("tools_enable", Core, base::tools_enable,
-        "Enable optional toolsets: profile, ui, render, net, anim, guest, mind.",
-        r#"{"type":"object","properties":{"toolsets":{"type":"array","items":{"enum":["profile","ui","render","net","anim","guest","mind","all"]}}},"required":["toolsets"]}"#),
-    tool!("profile_blame", Profile, extra::profile_blame,
+    tool!("tools_enable", Core, read, base::tools_enable,
+        "Enable toolsets. The legacy all group excludes asset and dcc.",
+        r#"{"type":"object","properties":{"toolsets":{"type":"array","items":{"enum":["profile","ui","render","net","anim","guest","mind","asset","dcc","all"]}}},"required":["toolsets"]}"#),
+    tool!("profile_blame", Profile, read, extra::profile_blame,
         "Rank phases or entities by deterministic work units over the live session.",
         r#"{"type":"object","properties":{"by":{"enum":["phase","entity"]},"from":{"type":"integer"},"to":{"type":"integer"},"limit":{"type":"integer"}}}"#),
-    tool!("profile_ticks", Profile, extra::profile_ticks,
+    tool!("profile_ticks", Profile, read, extra::profile_ticks,
         "Per-tick phase work units and dirty pages of the live session.",
         r#"{"type":"object","properties":{"from":{"type":"integer"},"to":{"type":"integer"},"limit":{"type":"integer"}}}"#),
-    tool!("replay_verify", Profile, extra::replay_verify,
+    tool!("replay_verify", Profile, read, extra::replay_verify,
         "Re-simulate the live session tape segment by segment and report the first mismatch.",
-        r#"{"type":"object","properties":{}}"#),
-    tool!("ui_tree", Ui, extra::ui_tree,
+        r#"{"type":"object","properties":{"rows":{"type":"integer"}}}"#),
+    tool!("ui_tree", Ui, read, extra::ui_tree,
         "UI nodes top-down with the node that would consume each action.",
         r#"{"type":"object","properties":{"scene":{"type":"string"},"view":{"type":"string","enum":["authored","resolved"]}}}"#),
-    tool!("critic_check_ui", Ui, extra::critic_check_ui,
+    tool!("critic_check_ui", Ui, read, extra::critic_check_ui,
         "UI layout lints for one viewport: offscreen, zero area, modal without exit.",
         r#"{"type":"object","properties":{"scene":{"type":"string"},"viewport":{"type":"array"}}}"#),
-    tool!("render_cluster_preview", Render, extra::render_cluster_preview,
+    tool!("render_cluster_preview", Render, read, extra::render_cluster_preview,
         "Headless clustered-light assignment of N synthetic lights; per-slice and per-tile load.",
         r#"{"type":"object","properties":{"lights":{"type":"integer"},"cap":{"type":"integer"}}}"#),
-    tool!("render_stats", Render, extra::render_stats,
+    tool!("render_stats", Render, read, extra::render_stats,
         "Headless clustered-light stats for the scene's point and spot lights.",
         r#"{"type":"object","properties":{"scene":{"type":"string"},"eye":{"type":"array"},"target":{"type":"array"}}}"#),
-    tool!("net_relay_bench", Net, extra::net_relay_bench,
+    tool!("net_relay_bench", Net, read, extra::net_relay_bench,
         "Run the pure input relay benchmark (default 5,000 seats in 250 rooms).",
         r#"{"type":"object","properties":{"sessions":{"type":"integer"},"rooms":{"type":"integer"},"seats":{"type":"integer"},"ticks":{"type":"integer"}}}"#),
-    tool!("net_rollback_selftest", Net, extra::net_rollback_selftest,
+    tool!("net_rollback_selftest", Net, read, extra::net_rollback_selftest,
         "Run N rollback peers with latency; check every peer converges on the reference digest.",
         r#"{"type":"object","properties":{"peers":{"type":"integer"},"ticks":{"type":"integer"},"delay":{"type":"integer"}}}"#),
-    tool!("render_meshlet_cull", Render, engine::render_meshlet_cull,
+    tool!("render_meshlet_cull", Render, read, engine::render_meshlet_cull,
         "Build meshlets for a sphere behind a wall and run two frames of 2-phase Hi-Z culling; per-phase counts.",
         r#"{"type":"object","properties":{"rings":{"type":"integer"},"lod_px":{"type":"number"},"occluder":{"type":"boolean"}}}"#),
-    tool!("render_gi_probe", Render, engine::render_gi_probe,
+    tool!("render_gi_probe", Render, read, engine::render_gi_probe,
         "Radiance-cascade SDF probe irradiance near an emissive wall, optionally behind an occluder.",
         r#"{"type":"object","properties":{"position":{"type":"array"},"normal":{"type":"array"},"emissive":{"type":"array"},"occluder":{"type":"boolean"}}}"#),
-    tool!("render_cloud_sample", Render, engine::render_cloud_sample,
+    tool!("render_cloud_sample", Render, read, engine::render_cloud_sample,
         "March one view ray through the volumetric cloud shell: transmittance and in-scatter.",
         r#"{"type":"object","properties":{"eye":{"type":"array"},"dir":{"type":"array"},"sun":{"type":"array"},"coverage":{"type":"number"},"time":{"type":"number"}}}"#),
-    tool!("render_particles_step", Render, engine::render_particles_step,
+    tool!("render_particles_step", Render, read, engine::render_particles_step,
         "Emit and step a particle pool on the CPU reference path; alive counts, draw args, digest.",
         r#"{"type":"object","properties":{"max":{"type":"integer"},"burst":{"type":"integer"},"rate":{"type":"integer"},"steps":{"type":"integer"},"dt":{"type":"number"},"seed":{"type":"integer"}}}"#),
-    tool!("render_decal_drs_check", Render, engine::render_decal_drs_check,
+    tool!("render_decal_drs_check", Render, read, engine::render_decal_drs_check,
         "Froxel decal culling stats plus a dynamic-resolution governor run against a synthetic GPU load.",
         r#"{"type":"object","properties":{"decals":{"type":"integer"},"cap":{"type":"integer"},"load_ms":{"type":"number"},"frames":{"type":"integer"},"capture_frames":{"type":"integer"}}}"#),
-    tool!("net_gateway_selftest", Net, engine::net_gateway_selftest,
+    tool!("net_gateway_selftest", Net, read, engine::net_gateway_selftest,
         "WebSocket and WebTransport peers relay inputs through the browser gateway; checks identical bytes.",
         r#"{"type":"object","properties":{"ticks":{"type":"integer"}}}"#),
-    tool!("net_snapshot_delta", Net, engine::net_snapshot_delta,
+    tool!("net_snapshot_delta", Net, read, engine::net_snapshot_delta,
         "Baseline-delta snapshot size vs a full snapshot (synthetic crowd or live:true); checks the rebuilt hash.",
         r#"{"type":"object","properties":{"live":{"type":"boolean"},"statics":{"type":"integer"},"movers":{"type":"integer"},"ticks":{"type":"integer"}}}"#),
-    tool!("anim_graph_step", Anim, engine::anim_graph_step,
+    tool!("anim_graph_step", Anim, read, engine::anim_graph_step,
         "Step a blend-space and gesture animation graph; active state, events, transitions, socket pose.",
         r#"{"type":"object","properties":{"ticks":{"type":"integer"},"speed":{"type":"number"},"gesture_at":{"type":"integer"},"socket":{"type":"string"}}}"#),
-    tool!("guest_wasm_run", Guest, engine::guest_wasm_run,
+    tool!("guest_wasm_run", Guest, read, engine::guest_wasm_run,
         "Run a fuel-metered WebAssembly export (built-in demo or wasm_hex); results, trap, fuel, state hash.",
         r#"{"type":"object","properties":{"wasm_hex":{"type":"string"},"export":{"type":"string"},"args":{"type":"array"},"fuel":{"type":"integer"}}}"#),
-    tool!("mind_step", Mind, engine::mind_step,
+    tool!("mind_step", Mind, write, engine::mind_step,
         "Perceive from the live world, validate a proposal or run the utility fallback, commit it as an event.",
         r#"{"type":"object","properties":{"agent":{"type":"string"},"actions":{"type":"array"},"proposal":{},"fallback":{"type":"object"},"radius_m":{"type":"number"},"budget_bytes":{"type":"integer"}},"required":["agent","actions"]}"#),
+    tool!("asset_inspect", Asset, read, assets::inspect,
+        "Inspect a STR2 mesh, asset manifest or asset lock inside the project.",
+        r#"{"type":"object","properties":{"path":{"type":"string"}}}"#),
+    tool!("asset_import", Asset, write, assets::import,
+        "Import a project glTF or GLB and return a receipt for the decoded scene.",
+        r#"{"type":"object","properties":{"path":{"type":"string"},"build_key":{"type":"string"}},"required":["path"]}"#),
+    tool!("asset_cook", Asset, write, assets::cook,
+        "Cook the project asset manifest or verify a lock.",
+        r#"{"type":"object","properties":{"target":{"type":"string"},"profile":{"enum":["dev","ship"]},"rights_policy":{"type":"string"},"verify_lock":{"type":["boolean","string"]},"build_key":{"type":"string"}}}"#),
+    tool!("asset_lookdev", Asset, write, assets::lookdev,
+        "Render a contact sheet to a project PNG.",
+        r#"{"type":"object","properties":{"out":{"type":"string"},"glb":{"type":"string"},"hdr":{"type":"string"},"ref":{"type":"string"},"tonemap":{"type":"string"},"interior":{"type":"boolean"},"debug_albedo":{"type":"boolean"},"gate_strict":{"type":"boolean"},"build_key":{"type":"string"}},"required":["out"]}"#),
+    tool!("asset_qa_gate", Asset, write, assets::qa_gate,
+        "Check a project QA verdict against frozen inputs.",
+        r#"{"type":"object","properties":{"verdict":{"type":"string"},"build_key":{"type":"string"}},"required":["verdict"]}"#),
+    tool!("asset_job_status", Asset, read, assets::job_status,
+        "Read a job receipt or failure code from this session.",
+        r#"{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}"#),
+    tool!("dcc_discover", Dcc, read, assets::discover,
+        "Locate Blender without executing it and report host permission.",
+        r#"{"type":"object","properties":{"path":{"type":"string"}}}"#),
+    tool!("dcc_run_recipe", Dcc, write, assets::run_recipe,
+        "Run an approved DCC recipe with a project JSON request. Requires host opt-in.",
+        r#"{"type":"object","properties":{"recipe":{"type":"string"},"args":{"type":"string"},"build_key":{"type":"string"}},"required":["recipe","args"],"additionalProperties":false}"#),
 ];
 
 /// `scene.patch` and `scene_patch` name the same tool.
@@ -209,7 +256,7 @@ pub fn find_tool(name: &str) -> Option<&'static ToolSpec> {
     TOOLS.iter().find(|t| t.name == n)
 }
 
-/// Response bodies above this size are replaced by an error.
+/// Larger responses require whole-row pagination.
 pub const MAX_RESPONSE: usize = 64 * 1024;
 /// Requests above this size are rejected.
 pub const MAX_REQUEST: usize = 1 << 20;
@@ -245,23 +292,39 @@ impl Session {
         self.enable(spec.toolset);
         let empty = json!({});
         let args = if args.is_null() { &empty } else { args };
-        let (mut value, mut is_error) = if !args.is_object() {
-            (
-                json!({ "error": "invalid_arguments", "hint": "Arguments must be a JSON object." }),
-                true,
-            )
+        let result = if self.read_only
+            && (!spec.read_only || (spec.name == "critic_play" && !args["save"].is_null()))
+        {
+            Err(session::fail(
+                "read_only_mode",
+                None,
+                "This session permits read-only tools only. Omit save on critic_play.",
+            ))
+        } else if !args.is_object() {
+            Err(session::fail(
+                "invalid_arguments",
+                None,
+                "Arguments must be a JSON object.",
+            ))
         } else {
-            match (spec.call)(self, args) {
-                Ok(v) => (v, false),
-                Err(ToolError(v)) => (v, true),
-            }
+            (spec.call)(self, args)
+        };
+        let (value, mut is_error) = match result {
+            Ok(value) => (value, false),
+            Err(ToolError(value)) => (value, true),
         };
         let mut text = value.to_string();
         if text.len() > MAX_RESPONSE {
-            value = json!({ "error": "response_too_large", "bytes": text.len(),
-                "hint": "Narrow the request with ids, component, summary or limit." });
-            is_error = true;
-            text = value.to_string();
+            let after = args.get("after").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if let Some(page) = table::Table::fit(value, MAX_RESPONSE, after) {
+                text = page;
+                is_error = false;
+            } else {
+                text = json!({ "error": "response_too_large", "bytes": text.len(),
+                    "hint": "Narrow the request with ids, component, summary or limit." })
+                .to_string();
+                is_error = true;
+            }
         }
         Some(CallOutcome {
             text,
@@ -406,7 +469,10 @@ pub fn serve(
     Ok(())
 }
 
-fn parse_project(args: &[&str]) -> Result<(PathBuf, Vec<String>), String> {
+fn parse_session(args: &[&str]) -> Result<(Session, Vec<String>), String> {
+    let mut allow_dcc = false;
+    let mut read_only = std::env::var("MCP_READ_ONLY_MODE")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let mut project = None;
     let mut rest = Vec::new();
     let mut i = 0;
@@ -415,6 +481,14 @@ fn parse_project(args: &[&str]) -> Result<(PathBuf, Vec<String>), String> {
             "--project" if project.is_none() && i + 1 < args.len() => {
                 project = Some(PathBuf::from(args[i + 1]));
                 i += 2;
+            }
+            "--allow-dcc" => {
+                allow_dcc = true;
+                i += 1;
+            }
+            "--read-only" => {
+                read_only = true;
+                i += 1;
             }
             other => {
                 rest.push(other.to_owned());
@@ -426,12 +500,15 @@ fn parse_project(args: &[&str]) -> Result<(PathBuf, Vec<String>), String> {
         Some(p) => p,
         None => std::env::current_dir().map_err(|e| e.to_string())?,
     };
-    Ok((root, rest))
+    let mut session = Session::new(root);
+    session.read_only = read_only;
+    session.allow_dcc = allow_dcc;
+    Ok((session, rest))
 }
 
-/// `strata mcp [--project DIR] [--dump-tools]`.
+/// `strata mcp [--project DIR] [--read-only] [--allow-dcc] [--dump-tools]`.
 pub fn run_server(args: &[&str]) -> Result<(), String> {
-    let (root, rest) = parse_project(args)?;
+    let (mut session, rest) = parse_session(args)?;
     match rest.as_slice() {
         [] => {}
         [flag] if flag == "--dump-tools" => {
@@ -445,26 +522,32 @@ pub fn run_server(args: &[&str]) -> Result<(), String> {
             }
             return Ok(());
         }
-        _ => return Err("usage: strata mcp [--project DIR] [--dump-tools]".into()),
+        _ => {
+            return Err(
+                "usage: strata mcp [--project DIR] [--read-only] [--allow-dcc] [--dump-tools]"
+                    .into(),
+            )
+        }
     }
-    let mut session = Session::new(root);
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     serve(&mut session, stdin.lock(), stdout.lock()).map_err(|e| e.to_string())
 }
 
-/// `strata tool <NAME> [--project DIR] [--args JSON]`: same handler and the
+/// `strata tool <NAME> [--project DIR] [--read-only] [--allow-dcc] [--args JSON]`: same handler and the
 /// same bytes as MCP `tools/call`.
 pub fn run_tool(name: &str, args: &[&str]) -> Result<(), String> {
-    let (root, rest) = parse_project(args)?;
+    let (mut session, rest) = parse_session(args)?;
     let json_args = match rest.as_slice() {
         [] => json!({}),
         [flag, text] if flag == "--args" => {
             serde_json::from_str(text).map_err(|e| format!("--args: {e}"))?
         }
-        _ => return Err("usage: strata tool <NAME> [--project DIR] [--args JSON]".into()),
+        _ => return Err(
+            "usage: strata tool <NAME> [--project DIR] [--read-only] [--allow-dcc] [--args JSON]"
+                .into(),
+        ),
     };
-    let mut session = Session::new(root);
     let out = session
         .call(name, &json_args)
         .ok_or_else(|| format!("unknown tool '{name}'"))?;
