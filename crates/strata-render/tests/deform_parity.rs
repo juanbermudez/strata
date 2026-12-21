@@ -545,21 +545,46 @@ fn deform_budget_high() {
     );
     let period_ns = f64::from(queue.get_timestamp_period());
     assert!(period_ns.is_finite() && period_ns > 0.0);
-    for frame in 0..total_frames {
+    const CHUNK_FRAMES: usize = 16;
+    let mut prewarm_prev = None;
+    for _ in 0..16 {
         let mut encoder = device.create_command_encoder(&Default::default());
-        let timestamps = gpu::ComputePassTimestampWrites {
-            query_set: &query_set,
-            beginning_of_pass_write_index: Some((2 * frame) as u32),
-            end_of_pass_write_index: Some((2 * frame + 1) as u32),
-        };
-        assert_eq!(
-            pipeline.encode_pass0(&mut encoder, prepared.as_ref(), Some(timestamps)),
-            3
-        );
-        let pass_sub = queue.submit([encoder.finish()]);
-        if (frame + 1) % 16 == 0 || frame + 1 == total_frames {
-            device.poll(gpu::Maintain::WaitForSubmissionIndex(pass_sub));
+        for _ in 0..CHUNK_FRAMES {
+            assert_eq!(
+                pipeline.encode_pass0(&mut encoder, prepared.as_ref(), None),
+                3
+            );
         }
+        let sub = queue.submit([encoder.finish()]);
+        if let Some(prev) = prewarm_prev.replace(sub) {
+            device.poll(gpu::Maintain::WaitForSubmissionIndex(prev));
+        }
+    }
+    if let Some(last) = prewarm_prev {
+        device.poll(gpu::Maintain::WaitForSubmissionIndex(last));
+    }
+    let mut prev_sub = None;
+    for chunk_start in (0..total_frames).step_by(CHUNK_FRAMES) {
+        let chunk_end = (chunk_start + CHUNK_FRAMES).min(total_frames);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for frame in chunk_start..chunk_end {
+            let timestamps = gpu::ComputePassTimestampWrites {
+                query_set: &query_set,
+                beginning_of_pass_write_index: Some((2 * frame) as u32),
+                end_of_pass_write_index: Some((2 * frame + 1) as u32),
+            };
+            assert_eq!(
+                pipeline.encode_pass0(&mut encoder, prepared.as_ref(), Some(timestamps)),
+                3
+            );
+        }
+        let sub = queue.submit([encoder.finish()]);
+        if let Some(prev) = prev_sub.replace(sub) {
+            device.poll(gpu::Maintain::WaitForSubmissionIndex(prev));
+        }
+    }
+    if let Some(last) = prev_sub {
+        device.poll(gpu::Maintain::WaitForSubmissionIndex(last));
     }
     let mut resolve_enc = device.create_command_encoder(&Default::default());
     resolve_enc.resolve_query_set(&query_set, 0..query_count, &resolve, 0);
@@ -577,8 +602,12 @@ fn deform_budget_high() {
         samples.push((t1 - t0) as f64 * period_ns / 1_000_000.0);
     }
     samples.sort_unstable_by(f64::total_cmp);
+    let min_ms = samples[0];
     let p50_ms = samples[(MEASURED_FRAMES * 50).div_ceil(100) - 1];
+    let p90_ms = samples[(MEASURED_FRAMES * 90).div_ceil(100) - 1];
     let p95_ms = samples[(MEASURED_FRAMES * 95).div_ceil(100) - 1];
+    let p99_ms = samples[(MEASURED_FRAMES * 99).div_ceil(100) - 1];
+    let max_ms = samples[MEASURED_FRAMES - 1];
     let (load_avg_1m, cpu_cores) = host_load();
     println!(
         "{}",
@@ -587,8 +616,12 @@ fn deform_budget_high() {
             "slots": next_slot,
             "warmup_frames": WARMUP_FRAMES,
             "measured_frames": MEASURED_FRAMES,
+            "min_ms": min_ms,
             "p50_ms": p50_ms,
+            "p90_ms": p90_ms,
             "p95_ms": p95_ms,
+            "p99_ms": p99_ms,
+            "max_ms": max_ms,
             "load_avg_1m": load_avg_1m,
             "cpu_cores": cpu_cores,
             "busy_host": load_avg_1m >= cpu_cores as f64 * 0.5,
