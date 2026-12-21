@@ -1,9 +1,96 @@
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
+use strata_core::ActionEdge;
 use strata_ui::fate::{UiFate, UiFateKind, UiFateLog};
+use strata_ui::UiNodeId;
 
-use crate::{EntityId, FateRecord, InputFate};
+use crate::{EntityId, FateRecord, InputFate, TickInputs};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiEdgeSource {
+    Pointer,
+    Keyboard,
+    ScreenReader,
+    Ime,
+}
+
+impl UiEdgeSource {
+    fn synthetic(self) -> bool {
+        matches!(self, Self::ScreenReader | Self::Ime)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiActivation {
+    Scrub,
+    Zoom,
+    Activate(u16),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiActivationEdge {
+    pub control_id: UiNodeId,
+    pub layer: i32,
+    pub tick: u64,
+    pub source: UiEdgeSource,
+    pub action: UiActivation,
+}
+
+/// One per input stream. Submit all activations for a tick together.
+#[derive(Default)]
+pub struct UiEdgeDeduplicator {
+    tick: u64,
+    sources: BTreeMap<UiNodeId, UiEdgeSource>,
+}
+
+impl UiEdgeDeduplicator {
+    fn admit(&mut self, edge: UiActivationEdge) -> bool {
+        if self.tick != edge.tick {
+            self.sources.clear();
+            self.tick = edge.tick;
+        }
+        if let Some(previous) = self.sources.get_mut(&edge.control_id) {
+            if edge.source.synthetic() {
+                return false;
+            }
+            return !core::mem::replace(previous, edge.source).synthetic();
+        }
+        self.sources.insert(edge.control_id, edge.source);
+        true
+    }
+}
+
+/// Returns the zero-based index into this tick's `TickReport::fates`.
+/// Local gestures have no ordinal. Synthetic echoes add no log entry.
+pub fn emit_single_ui_edge(
+    edge: UiActivationEdge,
+    inputs: &mut TickInputs,
+    log: &mut UiFateLog,
+    dedup: &mut UiEdgeDeduplicator,
+) -> Option<u64> {
+    let ordinal = match edge.action {
+        UiActivation::Scrub | UiActivation::Zoom => None,
+        UiActivation::Activate(action) => {
+            if !dedup.admit(edge) {
+                return None;
+            }
+            let index = inputs.edges.len() as u64;
+            inputs.edges.push(ActionEdge {
+                action,
+                pressed: true,
+            });
+            Some(index)
+        }
+    };
+    log.push_with_ordinal(
+        edge.control_id,
+        edge.layer,
+        UiFateKind::ActionActivated,
+        ordinal,
+    );
+    ordinal
+}
 
 fn resolve_ui_fate(ui: UiFate, lookup: &dyn Fn(u32) -> Option<EntityId>) -> InputFate {
     match lookup(ui.node) {

@@ -1,13 +1,19 @@
 //! Native desktop accessibility adapter (`[SPEC-ORG-44]`).
 
-/// Placeholder error returned until `WP-O4.5` wires native accessibility.
+#[cfg(feature = "a11y-native")]
+mod native;
+#[cfg(feature = "a11y-native")]
+pub use native::A11yBridge;
+
+#[cfg(not(feature = "a11y-native"))]
+#[derive(Default)]
+pub struct A11yBridge;
+
+#[cfg(not(feature = "a11y-native"))]
+impl A11yBridge {
+    pub fn apply(&mut self, _diff: &strata_ui::a11y::UiA11yDiff) {}
+}
+
 pub fn status() -> Result<(), String> {
-    #[cfg(feature = "a11y-native")]
-    {
-        Err("UNIMPLEMENTED: strata-app a11y-native".into())
-    }
-    #[cfg(not(feature = "a11y-native"))]
-    {
-        Err("UNIMPLEMENTED: strata-app a11y-native disabled".into())
-    }
+    Ok(())
 }
