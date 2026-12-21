@@ -35,5 +35,31 @@ pub struct SurfaceWetness {
 }
 
 impl SurfaceWetness {
-    pub fn step(&mut self, _p: &WetnessParams, _e: WetnessExposure, _sim_dt: f32) {}
+    pub fn step(&mut self, p: &WetnessParams, e: WetnessExposure, sim_dt: f32) {
+        if sim_dt <= 0.0 || !sim_dt.is_finite() {
+            return;
+        }
+        if [p.film_wet_s, p.film_dry_s, p.soak_wet_s, p.soak_dry_s]
+            .iter()
+            .any(|&duration| duration <= 0.0 || !duration.is_finite())
+        {
+            return;
+        }
+
+        let rain = e.rain.clamp(0.0, 1.0);
+        let immersion = e.immersion.clamp(0.0, 1.0);
+        let exposure = rain.max(immersion);
+        let film_rate = if exposure > 0.0 {
+            exposure / p.film_wet_s
+        } else {
+            -1.0 / p.film_dry_s
+        };
+        let soak_rate = if immersion > 0.0 {
+            immersion / p.soak_wet_s
+        } else {
+            -1.0 / p.soak_dry_s
+        };
+        self.film = (self.film + sim_dt * film_rate).clamp(0.0, 1.0);
+        self.soak = (self.soak + sim_dt * soak_rate).clamp(0.0, 1.0);
+    }
 }

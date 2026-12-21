@@ -6,6 +6,7 @@ use alloc::{sync::Arc, vec::Vec};
 
 use crate::{
     diff_worlds,
+    presentation::{presentation_digest, PresentationState},
     scene::{validate_doc, SceneDoc},
     FieldDivergence, StepFault, TickInputs, World, WorldSnapshot,
 };
@@ -74,6 +75,13 @@ impl ReplayVerdict {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresentationKeyframe {
+    pub tick: u64,
+    pub digest: u64,
+    pub state: PresentationState,
+}
+
 /// Recorded run. `frames[t]` moves the world from tick `t` to `t + 1` and
 /// `hashes[t]` is the state hash at world tick `t`.
 #[derive(Clone, Debug)]
@@ -84,6 +92,7 @@ pub struct ReplayTape {
     frames: Vec<TickInputs>,
     hashes: Vec<u64>,
     keyframes: Vec<WorldSnapshot>,
+    presentation_keyframes: Vec<PresentationKeyframe>,
 }
 
 impl ReplayTape {
@@ -96,6 +105,7 @@ impl ReplayTape {
             frames: Vec::new(),
             hashes: alloc::vec![world.state_hash()],
             keyframes: alloc::vec![world.snapshot()],
+            presentation_keyframes: Vec::new(),
         }
     }
 
@@ -113,6 +123,36 @@ impl ReplayTape {
         if self.keyframes.last().map(WorldSnapshot::tick) != Some(last.tick()) {
             self.keyframes.push(last.snapshot());
         }
+    }
+
+    /// Records presentation state at `tick`, replacing any previous entry at that tick.
+    pub fn record_presentation(&mut self, tick: u64, state: &PresentationState) {
+        let keyframe = PresentationKeyframe {
+            tick,
+            digest: presentation_digest(state),
+            state: state.clone(),
+        };
+        match self
+            .presentation_keyframes
+            .binary_search_by_key(&tick, |frame| frame.tick)
+        {
+            Ok(index) => self.presentation_keyframes[index] = keyframe,
+            Err(index) => self.presentation_keyframes.insert(index, keyframe),
+        }
+    }
+
+    /// Returns the presentation keyframes in tick order.
+    pub fn presentation_keyframes(&self) -> &[PresentationKeyframe] {
+        &self.presentation_keyframes
+    }
+
+    /// Returns the digest recorded at exactly `tick`, if present.
+    pub fn presentation_digest_at(&self, tick: u64) -> Option<u64> {
+        let index = self
+            .presentation_keyframes
+            .binary_search_by_key(&tick, |frame| frame.tick)
+            .ok()?;
+        Some(self.presentation_keyframes[index].digest)
     }
 
     pub fn end_tick(&self) -> u64 {
