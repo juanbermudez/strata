@@ -11,6 +11,7 @@
 //! The governor is pure arithmetic on its inputs: the same frame-time
 //! sequence always yields the same scale sequence.
 
+pub use crate::cluster::fnv1a64;
 use crate::RenderScaleConfig;
 
 /// A frame slower than `target * DRS_DROP_RATIO` drops the scale.
@@ -19,6 +20,7 @@ pub const DRS_DROP_RATIO: f32 = 1.05;
 pub const DRS_RECOVER_RATIO: f32 = 0.82;
 /// Consecutive frames at `min_scale` before the budget is saturated.
 pub const DRS_SATURATION_FRAMES: u32 = 30;
+pub const DRS_HEALTHY_FRAMES: u32 = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrsGovernorConfig {
@@ -94,6 +96,9 @@ pub struct DrsGovernor {
     fast_run: u32,
     pinned_frames: u32,
     frames: u64,
+    quality: QualityStepState,
+    saturated_run: u32,
+    healthy_run: u32,
 }
 
 /// Rounds to 1/10000 so repeated steps land on exact decimal scales.
@@ -111,6 +116,9 @@ impl DrsGovernor {
             fast_run: 0,
             pinned_frames: 0,
             frames: 0,
+            quality: QualityStepState::Full,
+            saturated_run: 0,
+            healthy_run: 0,
         })
     }
 
@@ -176,6 +184,75 @@ impl DrsGovernor {
     pub fn apply(decision: DrsDecision, target: &mut RenderScaleConfig) {
         target.scale_factor = decision.scale_factor;
     }
+
+    /// Count slow frames at the scale floor directly. The existing saturation
+    /// diagnostic already includes a 30-frame hold. Capture freezes both runs.
+    pub fn observe_sample(&mut self, sample: DrsSample, capture_active: bool) -> DrsStepDecision {
+        let ms = sample.ms();
+        let decision = self.observe_frame(ms, capture_active);
+        let c = self.config;
+        let valid = ms.is_finite() && ms > 0.0;
+        if !(capture_active && c.capture_lock) {
+            let saturated =
+                valid && self.scale <= c.min_scale && ms > c.target_frame_ms * DRS_DROP_RATIO;
+            let healthy = valid && ms <= c.target_frame_ms;
+            self.saturated_run = if saturated { self.saturated_run + 1 } else { 0 };
+            self.healthy_run = if healthy { self.healthy_run + 1 } else { 0 };
+            if self.saturated_run == DRS_SATURATION_FRAMES {
+                self.quality = self.quality.step_down();
+                self.saturated_run = 0;
+            } else if self.healthy_run == DRS_HEALTHY_FRAMES {
+                self.quality = self.quality.restore();
+                self.healthy_run = 0;
+            }
+        }
+        DrsStepDecision {
+            scale_factor: decision.scale_factor,
+            budget_saturated: decision.budget_saturated,
+            quality: self.quality,
+            timer_source: sample.timer_source(),
+            counts_for_gpu_budget: valid && sample.counts_for_gpu_budget(),
+        }
+    }
+}
+
+/// Reductions are cumulative, with the most recent reduction named last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QualityStepState {
+    #[default]
+    Full,
+    ReducedShells,
+    ReducedPortraitRate,
+    ReducedSecondaryEffects,
+}
+
+impl QualityStepState {
+    fn step_down(self) -> Self {
+        match self {
+            Self::Full => Self::ReducedShells,
+            Self::ReducedShells => Self::ReducedPortraitRate,
+            Self::ReducedPortraitRate | Self::ReducedSecondaryEffects => {
+                Self::ReducedSecondaryEffects
+            }
+        }
+    }
+
+    fn restore(self) -> Self {
+        match self {
+            Self::Full | Self::ReducedShells => Self::Full,
+            Self::ReducedPortraitRate => Self::ReducedShells,
+            Self::ReducedSecondaryEffects => Self::ReducedPortraitRate,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrsStepDecision {
+    pub scale_factor: f32,
+    pub budget_saturated: bool,
+    pub quality: QualityStepState,
+    pub timer_source: TimerSource,
+    pub counts_for_gpu_budget: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -184,6 +261,32 @@ pub enum TimerSource {
     CpuWait,
     Proxy,
     Missing,
+}
+
+pub fn gpu_budget_pass(source: TimerSource, frame_ms: f64, target_frame_ms: f64) -> bool {
+    source == TimerSource::GpuBoundary
+        && frame_ms.is_finite()
+        && frame_ms > 0.0
+        && target_frame_ms.is_finite()
+        && frame_ms <= target_frame_ms
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BenchEnvMetadata {
+    pub load_avg_1m: f64,
+    pub cpu_cores: usize,
+    pub busy_host: bool,
+    pub aa_noise_pct: f64,
+    pub rgba8_fnv1a64: u64,
+    pub timer_source: TimerSource,
+}
+
+impl BenchEnvMetadata {
+    pub fn is_valid_gpu_gate(&self) -> bool {
+        self.timer_source == TimerSource::GpuBoundary
+            && !self.busy_host
+            && self.aa_noise_pct.abs() <= 2.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -226,11 +329,25 @@ pub struct GpuPassTiming {
     pub overlapped: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct GpuTimestampRing {
     pub slots_filled: u64,
     pub last_timer_source: Option<TimerSource>,
     pub last_passes: Vec<GpuPassTiming>,
+    pub last_union_ms: f64,
+    slots: [Vec<GpuPassTiming>; GPU_TS_RING_SLOTS],
+}
+
+impl Default for GpuTimestampRing {
+    fn default() -> Self {
+        Self {
+            slots_filled: 0,
+            last_timer_source: None,
+            last_passes: Vec::with_capacity(GPU_TS_MAX_PASSES),
+            last_union_ms: 0.0,
+            slots: core::array::from_fn(|_| Vec::with_capacity(GPU_TS_MAX_PASSES)),
+        }
+    }
 }
 
 impl GpuTimestampRing {
@@ -244,6 +361,161 @@ impl GpuTimestampRing {
 
     pub fn max_passes(&self) -> usize {
         GPU_TS_MAX_PASSES
+    }
+
+    pub fn slot_passes(&self, slot_idx: usize) -> Option<&[GpuPassTiming]> {
+        self.slots.get(slot_idx).map(Vec::as_slice)
+    }
+
+    pub fn gpu_budget_pass(&self, target_frame_ms: f64) -> bool {
+        self.last_timer_source
+            .is_some_and(|source| gpu_budget_pass(source, self.last_union_ms, target_frame_ms))
+    }
+
+    /// Passes arrive in encoding order. Scan earlier spans in start order
+    /// to charge each covered nanosecond once, even on a tile-based GPU.
+    pub fn record_slot(
+        &mut self,
+        slot_idx: usize,
+        passes: &[(&'static str, u64, u64)],
+        timer_source: TimerSource,
+        target_frame_ms: f64,
+        frame_index: u64,
+        spikes: &mut FrameSpikeRing,
+    ) -> Result<(), &'static str> {
+        self.last_timer_source = None;
+        self.last_passes.clear();
+        self.last_union_ms = 0.0;
+        let slot = self
+            .slots
+            .get_mut(slot_idx)
+            .ok_or("invalid timestamp slot")?;
+        if passes.len() > GPU_TS_MAX_PASSES {
+            return Err("too many timestamp passes");
+        }
+        if passes.iter().any(|&(_, start, end)| start > end) {
+            return Err("reversed timestamp interval");
+        }
+
+        slot.clear();
+        let mut earlier = [(0, 0); GPU_TS_MAX_PASSES];
+        let mut union_ns = 0;
+        for (i, &(pass_name, start_ns, end_ns)) in passes.iter().enumerate() {
+            let raw_ns = end_ns - start_ns;
+            let mut marginal_ns = raw_ns;
+            let mut cursor = start_ns;
+            for &(start, end) in &earlier[..i] {
+                if start >= end_ns {
+                    break;
+                }
+                marginal_ns -= end.min(end_ns).saturating_sub(cursor.max(start));
+                cursor = cursor.max(end);
+            }
+            let pos = earlier[..i].partition_point(|&(start, _)| start <= start_ns);
+            earlier.copy_within(pos..i, pos + 1);
+            earlier[pos] = (start_ns, end_ns);
+            union_ns += marginal_ns;
+            slot.push(GpuPassTiming {
+                pass_name,
+                start_ns,
+                end_ns,
+                raw_span_ms: raw_ns as f64 / 1e6,
+                marginal_added_ms: marginal_ns as f64 / 1e6,
+                overlapped: marginal_ns < raw_ns,
+            });
+        }
+        self.last_passes.extend_from_slice(slot);
+        self.last_timer_source = Some(timer_source);
+        self.slots_filled = self.slots_filled.saturating_add(1);
+        self.last_union_ms = union_ns as f64 / 1e6;
+        if self.last_union_ms > target_frame_ms && target_frame_ms > 0.0 {
+            let top = slot
+                .iter()
+                .max_by(|a, b| a.marginal_added_ms.total_cmp(&b.marginal_added_ms))
+                .unwrap();
+            spikes.push(FrameSpikeEntry {
+                frame_index,
+                timer_source,
+                frame_ms: self.last_union_ms,
+                over_budget_ms: self.last_union_ms - target_frame_ms,
+                top_pass_name: top.pass_name,
+                top_pass_ms: top.marginal_added_ms,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// One device allocation shared by three independently resolvable slots.
+pub struct GpuTimestampQueries {
+    queries: wgpu::QuerySet,
+}
+
+impl GpuTimestampQueries {
+    pub fn new(device: &wgpu::Device) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        Some(Self {
+            queries: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("frame pass boundaries"),
+                ty: wgpu::QueryType::Timestamp,
+                count: GPU_TS_RING_SLOTS as u32 * GPU_TS_QUERIES_PER_SLOT,
+            }),
+        })
+    }
+
+    fn begin(slot: usize, pass: usize) -> Option<u32> {
+        (slot < GPU_TS_RING_SLOTS && pass < GPU_TS_MAX_PASSES)
+            .then(|| slot as u32 * GPU_TS_QUERIES_PER_SLOT + 2 * pass as u32)
+    }
+
+    pub fn render_writes(
+        &self,
+        slot: usize,
+        pass: usize,
+    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        let begin = Self::begin(slot, pass)?;
+        Some(wgpu::RenderPassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: Some(begin),
+            end_of_pass_write_index: Some(begin + 1),
+        })
+    }
+
+    pub fn compute_writes(
+        &self,
+        slot: usize,
+        pass: usize,
+    ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        let begin = Self::begin(slot, pass)?;
+        Some(wgpu::ComputePassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: Some(begin),
+            end_of_pass_write_index: Some(begin + 1),
+        })
+    }
+
+    /// Resolve the used pairs into a slot-local buffer. Convert ticks using
+    /// Queue::get_timestamp_period before calling GpuTimestampRing::record_slot.
+    pub fn resolve_slot(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        slot: usize,
+        pass_count: usize,
+        destination: &wgpu::Buffer,
+    ) -> Result<(), &'static str> {
+        let begin = Self::begin(slot, 0).ok_or("invalid timestamp slot")?;
+        if !(1..=GPU_TS_MAX_PASSES).contains(&pass_count) {
+            return Err("invalid timestamp pass count");
+        }
+        encoder.resolve_query_set(
+            &self.queries,
+            begin..begin + 2 * pass_count as u32,
+            destination,
+            0,
+        );
+        Ok(())
     }
 }
 
@@ -271,9 +543,10 @@ impl Default for FrameSpikeRing {
 
 impl FrameSpikeRing {
     pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.clamp(1, FRAME_SPIKE_RING_CAP);
         Self {
-            entries: Vec::new(),
-            capacity: capacity.max(1),
+            entries: Vec::with_capacity(capacity),
+            capacity,
         }
     }
 
