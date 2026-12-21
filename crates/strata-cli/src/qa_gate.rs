@@ -208,6 +208,24 @@ fn read_lock(path: &Path) -> Result<AssetLockV1> {
 fn promote(project: &Path, asset_id: &str, product: &str, receipt_sha256: &str) -> Result<u64> {
     let mut candidate =
         read_lock(&project.join(CANDIDATE)).map_err(|e| format!("ASSET_DIGEST: {e}"))?;
+    let shipping = project.join(SHIPPING);
+    if shipping.try_exists()? {
+        let shipping = read_lock(&shipping)?;
+        if shipping.generation > candidate.generation {
+            return Err("ASSET_LOCK_RACE: stale candidate generation".into());
+        }
+        let mut receipts = BTreeMap::new();
+        for entry in &shipping.assets {
+            if let Some(receipt) = &entry.qa_receipt_sha256 {
+                receipts.insert((&entry.asset_id, &entry.product), receipt);
+            }
+        }
+        for entry in &mut candidate.assets {
+            if let Some(&receipt) = receipts.get(&(&entry.asset_id, &entry.product)) {
+                entry.qa_receipt_sha256 = Some(receipt.clone());
+            }
+        }
+    }
     let mut matches = candidate
         .assets
         .iter_mut()
@@ -219,18 +237,6 @@ fn promote(project: &Path, asset_id: &str, product: &str, receipt_sha256: &str) 
         return Err(format!("ASSET_DIGEST: expected a unique candidate for {product}").into());
     }
     entry.qa_receipt_sha256 = Some(receipt_sha256.into());
-    let shipping = project.join(SHIPPING);
-    if shipping.try_exists()? {
-        let generation = read_lock(&shipping)?.generation;
-        if generation > candidate.generation {
-            return Err("ASSET_LOCK_RACE: stale candidate generation".into());
-        }
-        if generation == candidate.generation {
-            candidate.generation = generation
-                .checked_add(1)
-                .ok_or("ASSET_LOCK_RACE: generation exhausted")?;
-        }
-    }
     publish(project, &encode_asset_lock_v1(&candidate)?)?;
     Ok(candidate.generation)
 }

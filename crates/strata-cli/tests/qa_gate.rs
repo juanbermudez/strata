@@ -116,6 +116,40 @@ impl Project {
         project
     }
 
+    fn three_assets() -> Self {
+        let project = Self::new();
+        project.edit(CANDIDATE, |lock| {
+            lock["generation"] = json!(5);
+            lock["assets"] = json!(["asset_a", "asset_b", "asset_c"].map(|id| {
+                let product = format!("{id}@{}", sha(id.as_bytes()));
+                fs::write(
+                    project.root.join(format!(".strata/cache/{product}.str2")),
+                    id,
+                )
+                .unwrap();
+                let mut entry = lock["assets"][0].clone();
+                entry["asset_id"] = json!(id);
+                entry["product"] = json!(product);
+                entry
+            }));
+        });
+        project
+    }
+
+    fn promote_asset(&self, id: &str) -> String {
+        let digest = sha(id.as_bytes());
+        self.edit("receipt.json", |receipt| {
+            receipt["asset_id"] = json!(id);
+            receipt["product_sha256"] = json!(digest);
+        });
+        self.edit("verdict.json", |verdict| {
+            verdict["product_sha256"] = json!(digest)
+        });
+        let receipt = sha(&self.read("receipt.json"));
+        self.pass(true);
+        receipt
+    }
+
     fn blob(&self) -> String {
         format!(".strata/cache/{}.str2", self.product)
     }
@@ -260,8 +294,57 @@ fn shipping_generation_advances_and_stale_candidate_is_rejected() {
     fs::copy(project.root.join(CANDIDATE), project.root.join(SHIPPING)).unwrap();
     project.edit(SHIPPING, |lock| lock["generation"] = json!(3));
     assert_eq!(project.pass(true)["generation"], 7);
-    assert_eq!(project.pass(true)["generation"], 8);
+    let shipping = project.read(SHIPPING);
+    assert_eq!(project.pass(true)["generation"], 7);
+    assert_eq!(project.read(SHIPPING), shipping);
+    project.edit("receipt.json", |receipt| {
+        receipt["tier1_numeric"]["route_cold_bytes"] = json!(101);
+    });
+    assert_eq!(project.pass(true)["generation"], 7);
+    let lock = decode_asset_lock_v1(SHIPPING, &project.read(SHIPPING)).unwrap();
+    assert_eq!(
+        lock.assets[0].qa_receipt_sha256,
+        Some(sha(&project.read("receipt.json")))
+    );
+    project.edit(CANDIDATE, |lock| lock["generation"] = json!(6));
     project.reject("ASSET_LOCK_RACE");
+}
+
+#[test]
+fn sequential_promotions_preserve_all_receipts_at_one_generation() {
+    let project = Project::three_assets();
+    let expected = ["asset_a", "asset_b", "asset_c"].map(|id| (id, project.promote_asset(id)));
+    let shipping = project.read(SHIPPING);
+    let lock = decode_asset_lock_v1(SHIPPING, &shipping).unwrap();
+    assert_eq!(lock.generation, 5);
+    assert_eq!(lock.assets.len(), expected.len());
+    for (entry, (id, digest)) in lock.assets.iter().zip(expected) {
+        assert_eq!(entry.asset_id, id);
+        assert_eq!(entry.qa_receipt_sha256.as_ref(), Some(&digest));
+    }
+    project.promote_asset("asset_a");
+    assert_eq!(project.read(SHIPPING), shipping);
+}
+
+#[test]
+fn newer_candidate_preserves_receipts_only_for_unchanged_products() {
+    let project = Project::three_assets();
+    let receipt_b = project.promote_asset("asset_b");
+    let receipt_a = project.promote_asset("asset_a");
+    let prior = decode_asset_lock_v1(SHIPPING, &project.read(SHIPPING)).unwrap();
+    assert_eq!(prior.assets[0].qa_receipt_sha256, Some(receipt_a));
+    let changed = format!("asset_a@{}", sha(b"changed"));
+    project.edit(CANDIDATE, |lock| {
+        lock["generation"] = json!(6);
+        lock["assets"][0]["product"] = json!(changed);
+    });
+    let receipt_c = project.promote_asset("asset_c");
+    let lock = decode_asset_lock_v1(SHIPPING, &project.read(SHIPPING)).unwrap();
+    assert_eq!(lock.generation, 6);
+    assert_eq!(lock.assets[0].product, changed);
+    assert_eq!(lock.assets[0].qa_receipt_sha256, None);
+    assert_eq!(lock.assets[1].qa_receipt_sha256.as_ref(), Some(&receipt_b));
+    assert_eq!(lock.assets[2].qa_receipt_sha256.as_ref(), Some(&receipt_c));
 }
 
 #[test]
