@@ -276,6 +276,8 @@ diagnostic_codes! {
         "The required offline DCC sandbox is unavailable.", "The host cannot enforce the recipe's process and filesystem constraints.", "Use a host with the required sandbox support." }
     DCC_DIGEST_MISMATCH = Asset 35 "ASSET_0035" "dcc_digest_mismatch" Error {
         "A DCC executable or script failed digest verification.", "The installed bytes differ from the approved recipe's SHA-256 pin.", "Install the approved bytes and verify the pin before running the recipe." }
+    ASSET_BLOCK_WRAP_PAD = Asset 36 "ASSET_0036" "asset_block_wrap_pad" Error {
+        "A repeating block-compressed texture has a partial edge block.", "Repeat addressing can expose padding when either dimension is not divisible by 4.", "Resize both dimensions to multiples of 4 or use ClampToEdge on both axes." }
 }
 
 /// Exhaustive mapping (`INV-22`).

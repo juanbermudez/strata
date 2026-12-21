@@ -84,11 +84,13 @@ fn every_asset_symbol_and_id_resolves_with_its_spec_severity() {
         DCC_NOT_ALLOWED => Error,
         DCC_SANDBOX_UNAVAILABLE => Error,
         DCC_DIGEST_MISMATCH => Error,
+        ASSET_BLOCK_WRAP_PAD => Error,
     ];
     assert_eq!(Family::Asset as u8, 3);
     assert_eq!(Family::Asset.prefix(), "ASSET");
     let asset_docs = &all_codes()[47..];
-    assert_eq!(asset_docs.len(), 35);
+    assert_eq!(asset_docs.len(), 36);
+    assert_eq!(asset_docs.len(), expected.len());
     for (index, (doc, (code, symbol, severity))) in asset_docs.iter().zip(expected).enumerate() {
         let id = format!("ASSET_{:04}", index + 1);
         assert_eq!(doc.id, id);
