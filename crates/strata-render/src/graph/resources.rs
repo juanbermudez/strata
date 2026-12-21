@@ -3,7 +3,6 @@ use crate::{
     geometry::{MeshBuilder, Vertex44B},
     ibl::PanoramaSource,
 };
-use image::{imageops, Rgba, RgbaImage};
 
 pub(super) struct TerrainLayersGpu {
     pub binding: g::BindGroup,
@@ -22,7 +21,7 @@ pub(super) struct Mesh {
 
 pub(super) enum TextureData {
     Rgba8 {
-        levels: Vec<RgbaImage>,
+        levels: Vec<Pixels>,
         srgb: bool,
     },
     Hdr {
@@ -50,7 +49,7 @@ impl Texture {
     pub(super) fn dimensions(&self) -> (u32, u32) {
         match &self.data {
             TextureData::Rgba8 { levels, .. } => {
-                levels.first().map_or((1, 1), RgbaImage::dimensions)
+                levels.first().map_or((1, 1), Pixels::dimensions)
             }
             TextureData::Hdr { width, height, .. } => (*width, *height),
         }
@@ -71,7 +70,7 @@ impl Texture {
         }
     }
 
-    fn base_rgba8(&self) -> Option<&RgbaImage> {
+    fn base_rgba8(&self) -> Option<&Pixels> {
         match &self.data {
             TextureData::Rgba8 { levels, .. } => levels.first(),
             TextureData::Hdr { .. } => None,
@@ -83,7 +82,7 @@ impl Texture {
             let src = &levels[0];
             q.write_texture(
                 self.texture.as_image_copy(),
-                src,
+                src.as_bytes(),
                 g::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(src.width() * 4),
@@ -571,7 +570,7 @@ enum MipMode {
     Normal,
 }
 
-fn downsample_rgba(src: &RgbaImage, mode: MipMode) -> RgbaImage {
+fn downsample_rgba(src: &Pixels, mode: MipMode) -> Pixels {
     let (sw, sh) = src.dimensions();
     let dw = (sw / 2).max(1);
     let dh = (sh / 2).max(1);
@@ -592,15 +591,15 @@ fn downsample_rgba(src: &RgbaImage, mode: MipMode) -> RgbaImage {
         };
         (s * 255.0).round().clamp(0.0, 255.0) as u8
     };
-    RgbaImage::from_fn(dw, dh, |x, y| {
+    Pixels::from_fn(dw, dh, |x, y| {
         let sx0 = (x * 2).min(sw - 1);
         let sy0 = (y * 2).min(sh - 1);
         let sx1 = (sx0 + 1).min(sw - 1);
         let sy1 = (sy0 + 1).min(sh - 1);
-        let p00 = src.get_pixel(sx0, sy0).0;
-        let p10 = src.get_pixel(sx1, sy0).0;
-        let p01 = src.get_pixel(sx0, sy1).0;
-        let p11 = src.get_pixel(sx1, sy1).0;
+        let p00 = src.get_pixel(sx0, sy0);
+        let p10 = src.get_pixel(sx1, sy0);
+        let p01 = src.get_pixel(sx0, sy1);
+        let p11 = src.get_pixel(sx1, sy1);
         match mode {
             MipMode::Srgb => {
                 let mut rgb = [0u8; 3];
@@ -618,16 +617,16 @@ fn downsample_rgba(src: &RgbaImage, mode: MipMode) -> RgbaImage {
                     + u16::from(p11[3])
                     + 2)
                     / 4) as u8;
-                Rgba([rgb[0], rgb[1], rgb[2], a])
+                [rgb[0], rgb[1], rgb[2], a]
             }
-            MipMode::Linear => Rgba(std::array::from_fn(|c| {
+            MipMode::Linear => std::array::from_fn(|c| {
                 ((u16::from(p00[c])
                     + u16::from(p10[c])
                     + u16::from(p01[c])
                     + u16::from(p11[c])
                     + 2)
                     / 4) as u8
-            })),
+            }),
             MipMode::Normal => {
                 let mut acc = Vec3::ZERO;
                 for p in [p00, p10, p01, p11] {
@@ -639,12 +638,12 @@ fn downsample_rgba(src: &RgbaImage, mode: MipMode) -> RgbaImage {
                     acc += v;
                 }
                 let n = acc.normalize_or(Vec3::Z);
-                Rgba([
+                [
                     ((n.x * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8,
                     ((n.y * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8,
                     ((n.z * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8,
                     255,
-                ])
+                ]
             }
         }
     })
@@ -653,7 +652,7 @@ fn downsample_rgba(src: &RgbaImage, mode: MipMode) -> RgbaImage {
 /// Full mip chain down to 1x1 where each destination texel integrates its exact source
 /// rectangle (area-weighted box, odd edges included). Channels stay independent: RGB is
 /// averaged in linear light for sRGB input, alpha is always averaged directly.
-pub(super) fn response_mip_chain(base: RgbaImage, srgb: bool) -> Vec<RgbaImage> {
+pub(super) fn response_mip_chain(base: Pixels, srgb: bool) -> Vec<Pixels> {
     let mut levels = vec![base];
     while levels.last().unwrap().dimensions() != (1, 1) {
         let next = box_downsample(levels.last().unwrap(), srgb);
@@ -695,17 +694,17 @@ fn srgb_encode(l: f64) -> u8 {
     (s * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
 }
 
-fn box_downsample(src: &RgbaImage, srgb: bool) -> RgbaImage {
+fn box_downsample(src: &Pixels, srgb: bool) -> Pixels {
     let (sw, sh) = src.dimensions();
     let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
     let total = u64::from(sw) * u64::from(sh);
-    RgbaImage::from_fn(dw, dh, |x, y| {
+    Pixels::from_fn(dw, dh, |x, y| {
         let mut sums = [0u64; 4];
         let mut lin = [0f64; 3];
         for (sy, wy) in box_taps(sh, dh, y) {
             for (sx, wx) in box_taps(sw, dw, x) {
                 let w = wx * wy;
-                let p = src.get_pixel(sx, sy).0;
+                let p = src.get_pixel(sx, sy);
                 for c in 0..4 {
                     sums[c] += w * u64::from(p[c]);
                 }
@@ -723,7 +722,7 @@ fn box_downsample(src: &RgbaImage, srgb: bool) -> RgbaImage {
                 out[c] = srgb_encode(lin[c] / total as f64);
             }
         }
-        Rgba(out)
+        out
     })
 }
 
@@ -731,7 +730,7 @@ fn build_layer_array(
     d: &g::Device,
     q: &g::Queue,
     label: &str,
-    sources: [Option<&RgbaImage>; 3],
+    sources: [Option<&Pixels>; 3],
     fallback: [u8; 4],
     format: g::TextureFormat,
     mode: MipMode,
@@ -764,9 +763,8 @@ fn build_layer_array(
 
     for (layer, src_opt) in sources.into_iter().enumerate() {
         let mut current = match src_opt {
-            Some(img) if img.dimensions() == (w, h) => img.clone(),
-            Some(img) => imageops::resize(img, w, h, imageops::FilterType::Triangle),
-            None => RgbaImage::from_pixel(w, h, Rgba(fallback)),
+            Some(img) => img.resize_triangle(w, h),
+            None => Pixels::from_pixel(w, h, fallback),
         };
         for mip in 0..mip_levels {
             q.write_texture(
@@ -780,7 +778,7 @@ fn build_layer_array(
                     },
                     aspect: g::TextureAspect::All,
                 },
-                &current,
+                current.as_bytes(),
                 g::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(current.width() * 4),
@@ -809,7 +807,7 @@ impl Graph {
         &mut self,
         d: &g::Device,
         q: &g::Queue,
-        src: RgbaImage,
+        src: Pixels,
         srgb: bool,
     ) -> Result<TextureHandle, String> {
         self.register_mips(d, q, vec![src], srgb)
@@ -819,7 +817,7 @@ impl Graph {
         &mut self,
         d: &g::Device,
         q: &g::Queue,
-        levels: Vec<RgbaImage>,
+        levels: Vec<Pixels>,
         srgb: bool,
     ) -> Result<TextureHandle, String> {
         let texture = Self::make_texture(d, q, levels, srgb)?;
@@ -1039,10 +1037,13 @@ impl Graph {
         let rough = source(rough_atlas)?;
         let w = normal.width().max(rough.width());
         let h = normal.height().max(rough.height());
-        let resize =
-            |image: &RgbaImage| imageops::resize(image, w, h, imageops::FilterType::Triangle);
-        let mut packed = resize(normal);
-        for (n, r) in packed.pixels_mut().zip(resize(rough).pixels()) {
+        let mut packed = normal.resize_triangle(w, h);
+        let rough = rough.resize_triangle(w, h);
+        for (n, r) in packed
+            .as_bytes_mut()
+            .chunks_exact_mut(4)
+            .zip(rough.as_bytes().chunks_exact(4))
+        {
             n[3] = r[0];
         }
         let mut levels = vec![packed];
@@ -1132,7 +1133,7 @@ impl Graph {
             return Ok(());
         };
 
-        let fetch_rgba8 = |h: Option<TextureHandle>| -> Result<Option<&RgbaImage>, String> {
+        let fetch_rgba8 = |h: Option<TextureHandle>| -> Result<Option<&Pixels>, String> {
             let Some(handle) = h else {
                 return Ok(None);
             };
@@ -1275,7 +1276,7 @@ impl Graph {
     fn make_texture(
         d: &g::Device,
         q: &g::Queue,
-        levels: Vec<RgbaImage>,
+        levels: Vec<Pixels>,
         srgb: bool,
     ) -> Result<Texture, String> {
         let (w, h) = levels.first().ok_or("empty mip chain")?.dimensions();
@@ -1317,7 +1318,7 @@ impl Graph {
                     mip_level: i as u32,
                     ..texture.as_image_copy()
                 },
-                src,
+                src.as_bytes(),
                 g::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(src.width() * 4),
@@ -1345,7 +1346,7 @@ impl Graph {
         d: &g::Device,
         q: &g::Queue,
         id: TextureHandle,
-        image: RgbaImage,
+        image: Pixels,
     ) -> Result<(), String> {
         if self.textures[id.0].response {
             return Err("surface response textures are immutable".into());
@@ -1370,7 +1371,7 @@ impl Graph {
         width: u32,
         height: u32,
         pixels: &[u8],
-    ) -> Result<RgbaImage, String> {
+    ) -> Result<Pixels, String> {
         let limit = d.limits().max_texture_dimension_2d;
         if width == 0
             || height == 0
@@ -1380,8 +1381,8 @@ impl Graph {
         {
             return Err("invalid UI texture dimensions or byte length".into());
         }
-        let mut image = RgbaImage::new(width, height);
-        encode_ui_rgba(pixels, &mut image);
+        let mut image = Pixels::new(width, height);
+        encode_ui_rgba(pixels, image.as_bytes_mut());
         Ok(image)
     }
 
@@ -1401,10 +1402,10 @@ impl Graph {
         let same_size = match &mut t.data {
             TextureData::Rgba8 { levels, srgb } if *srgb && levels.len() == 1 => {
                 if levels[0].dimensions() == (width, height) {
-                    if premul_rgba.len() != levels[0].len() {
+                    if premul_rgba.len() != levels[0].as_bytes().len() {
                         return Err("invalid UI texture byte length".into());
                     }
-                    encode_ui_rgba(premul_rgba, &mut levels[0]);
+                    encode_ui_rgba(premul_rgba, levels[0].as_bytes_mut());
                     true
                 } else {
                     false
@@ -1452,7 +1453,7 @@ impl Graph {
         d: &g::Device,
         q: &g::Queue,
         id: TextureHandle,
-        src: RgbaImage,
+        src: Pixels,
     ) -> Result<(), String> {
         let t = self.textures.get_mut(id.0).ok_or("unknown texture")?;
         if t.response {
@@ -1462,7 +1463,7 @@ impl Graph {
             TextureData::Rgba8 { levels, .. }
                 if levels.len() == 1 && levels[0].dimensions() == src.dimensions() =>
             {
-                levels[0].as_mut().copy_from_slice(src.as_raw());
+                levels[0] = src;
             }
             _ => return Err("texture update dimensions differ".into()),
         }
@@ -1542,7 +1543,7 @@ impl Graph {
         &mut self,
         d: &g::Device,
         q: &g::Queue,
-        image: RgbaImage,
+        image: Pixels,
         srgb: bool,
     ) -> Result<TextureHandle, String> {
         let (w, h) = image.dimensions();

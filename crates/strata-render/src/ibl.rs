@@ -1,6 +1,5 @@
-use crate::{LightingParams, SkyAtmosphereParams};
+use crate::{LightingParams, Pixels, SkyAtmosphereParams};
 use glam::Vec3;
-use image::RgbaImage;
 use wgpu as g;
 
 /// Maximum HDR luminance allowed into prefiltered specular & diffuse SH IBL
@@ -27,7 +26,7 @@ pub(crate) fn bind_frame_sky(
 }
 
 pub(crate) enum PanoramaSource<'a> {
-    Sdr(&'a RgbaImage),
+    Sdr(&'a Pixels),
     Hdr {
         width: u32,
         height: u32,

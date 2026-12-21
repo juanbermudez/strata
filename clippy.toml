@@ -1,0 +1,6 @@
+disallowed-methods = [
+  { path = "core::primitive::f32::mul_add", allow-invalid = true, reason = "Use separate multiply and add for cross-ISA determinism" },
+  { path = "core::primitive::f64::mul_add", allow-invalid = true, reason = "Use separate multiply and add for cross-ISA determinism" },
+  { path = "f32::mul_add", reason = "Use separate multiply and add for cross-ISA determinism" },
+  { path = "f64::mul_add", reason = "Use separate multiply and add for cross-ISA determinism" },
+]

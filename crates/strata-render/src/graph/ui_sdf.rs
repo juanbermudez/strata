@@ -3,7 +3,8 @@
 use super::*;
 use core::ops::Range;
 use std::f32::consts::TAU;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+#[cfg(feature = "native")]
 use std::time::Instant;
 
 pub(super) const KIND_QUAD: u32 = 0;
@@ -1233,12 +1234,14 @@ pub fn compile_strata_ui_draw_list(
     Ok(())
 }
 
+#[cfg(feature = "native")]
 struct TimestampHarness {
     query_set: g::QuerySet,
     resolve_buf: g::Buffer,
     readback_buf: g::Buffer,
 }
 
+#[cfg(feature = "native")]
 struct UiTimingHarness {
     device: g::Device,
     queue: g::Queue,
@@ -1248,6 +1251,7 @@ struct UiTimingHarness {
     target: Option<([u32; 2], g::TextureView)>,
 }
 
+#[cfg(feature = "native")]
 impl UiTimingHarness {
     fn open() -> Result<Self, String> {
         let instance = g::Instance::new(&g::InstanceDescriptor {
@@ -1332,6 +1336,7 @@ impl UiTimingHarness {
     }
 }
 
+#[cfg(feature = "native")]
 fn validate_timing_list(list: &UiDisplayList) -> Result<(), String> {
     if list.panels().len() > MAX_DISPLAY_SLOTS {
         return Err("more than eight textured displays and vector panels".into());
@@ -1352,6 +1357,7 @@ fn validate_timing_list(list: &UiDisplayList) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "native")]
 pub fn measure_ui_sdf_gpu_ms(
     renderer: &mut WgpuRenderer,
     list: &UiDisplayList,
@@ -2027,6 +2033,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "native")]
     fn build_realistic_strata_ui_workload(width: f32, height: f32) -> strata_ui::UiDrawList {
         let mut list = strata_ui::UiDrawList {
             canvas_size: [width, height],
@@ -2173,6 +2180,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "native")]
     fn compile_strata_ui_draw_list_batches_and_renders_msdf_glyphs() {
         let src = build_realistic_strata_ui_workload(2560.0, 1440.0);
         let mut display = UiDisplayList::default();
@@ -2231,6 +2239,7 @@ mod tests {
 
     #[test]
     #[ignore]
+    #[cfg(feature = "native")]
     fn ui_sdf_gpu_timing_1440p_under_0_25ms() {
         let mut renderer = WgpuRenderer::open().unwrap();
         let src = build_realistic_strata_ui_workload(2560.0, 1440.0);

@@ -1,9 +1,13 @@
 //! Indexed mesh data shared by procedural and imported assets.
+#[cfg(feature = "image-codecs")]
 mod bake;
+#[cfg(feature = "gltf-import")]
 mod glb;
 mod primitives;
+#[cfg(feature = "image-codecs")]
 pub use bake::*;
 use glam::{Vec2, Vec3};
+#[cfg(feature = "gltf-import")]
 pub use glb::*;
 pub use primitives::*;
 
@@ -126,6 +130,7 @@ impl MeshBuilder {
     }
 }
 
+#[cfg(feature = "gltf-import")]
 pub fn positions(bytes: &[u8]) -> Result<Vec<[f32; 3]>, String> {
     let scene = load_glb_bytes(bytes)?;
     Ok(scene
@@ -139,6 +144,7 @@ pub fn positions(bytes: &[u8]) -> Result<Vec<[f32; 3]>, String> {
         })
         .collect())
 }
+#[cfg(feature = "image-codecs")]
 pub fn save_rgba(
     path: &std::path::Path,
     pixels: &[u8],

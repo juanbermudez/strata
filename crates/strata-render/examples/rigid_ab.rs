@@ -191,6 +191,25 @@ fn main() -> Result<(), String> {
     frame.mesh_ranges = &ranges;
     frame.terrain = Some(&terrain);
     frame.optics.gtao_strength = 0.35;
+    let rgba = gpu.render_offscreen_rgba(&frame, width, height)?;
+    let expected_len = (width as usize) * (height as usize) * 4;
+    if rgba.len() != expected_len {
+        return Err(format!(
+            "rigid_ab expected {expected_len} RGBA8 bytes, got {}",
+            rgba.len()
+        ));
+    }
+    if !rgba
+        .chunks_exact(4)
+        .any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+    {
+        return Err("rigid_ab rendered an all-black frame".into());
+    }
+    let mut digest: u64 = 0xcbf29ce484222325;
+    for byte in rgba {
+        digest ^= u64::from(byte);
+        digest = digest.wrapping_mul(0x100000001b3);
+    }
     let (mut samples, source, telemetry) =
         gpu.benchmark_frame_gpu_ms(&frame, width, height, warmup, frames)?;
     if telemetry.deform_dispatches != 0 {
@@ -207,7 +226,7 @@ fn main() -> Result<(), String> {
     let p95 = samples[((samples.len() - 1) * 95) / 100];
     let mean = samples.iter().sum::<f64>() / samples.len() as f64;
     println!(
-        "{{\"warmup_frames\":{warmup},\"measured_frames\":{frames},\"width\":{width},\"height\":{height},\"deform_dispatches\":{},\"timer_source\":\"{source}\",\"gpu_frame_ms_p50\":{p50:.6},\"gpu_frame_ms_p95\":{p95:.6},\"gpu_frame_ms_mean\":{mean:.6}}}",
+        "{{\"warmup_frames\":{warmup},\"measured_frames\":{frames},\"width\":{width},\"height\":{height},\"deform_dispatches\":{},\"timer_source\":\"{source}\",\"rgba8_fnv1a64\":\"{digest:016x}\",\"gpu_frame_ms_p50\":{p50:.6},\"gpu_frame_ms_p95\":{p95:.6},\"gpu_frame_ms_mean\":{mean:.6}}}",
         telemetry.deform_dispatches
     );
     Ok(())

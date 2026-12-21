@@ -1,5 +1,6 @@
 use super::*;
 use glam::{Mat3, Mat4, Vec4};
+#[cfg(feature = "image-codecs")]
 use image::RgbaImage;
 pub struct ImportedPrimitive {
     pub mesh: MeshBuilder,
@@ -19,6 +20,7 @@ pub struct ImportedMaterial {
 pub struct ImportedScene {
     pub primitives: Vec<ImportedPrimitive>,
     pub materials: Vec<ImportedMaterial>,
+    #[cfg(feature = "image-codecs")]
     pub images: Vec<RgbaImage>,
 }
 
@@ -60,7 +62,13 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<ImportedScene, String> {
             return Err("accessor outside buffer view".into());
         }
     }
+    #[cfg(not(feature = "image-codecs"))]
+    if doc.images().len() != 0 {
+        return Err("GLB images require the image-codecs feature".into());
+    }
+    #[cfg(feature = "image-codecs")]
     let mut images = Vec::new();
+    #[cfg(feature = "image-codecs")]
     for img in doc.images() {
         let gltf::image::Source::View { view, .. } = img.source() else {
             return Err("external image unsupported in binary asset".into());
@@ -209,6 +217,7 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<ImportedScene, String> {
     Ok(ImportedScene {
         primitives,
         materials,
+        #[cfg(feature = "image-codecs")]
         images,
     })
 }

@@ -67,7 +67,7 @@ fn upload_rgba8_view(
     d: &g::Device,
     q: &g::Queue,
     label: &str,
-    img: &image::RgbaImage,
+    img: &Pixels,
 ) -> g::TextureView {
     let (w, h) = img.dimensions();
     let size = g::Extent3d {
@@ -87,7 +87,7 @@ fn upload_rgba8_view(
     });
     q.write_texture(
         tex.as_image_copy(),
-        img,
+        img.as_bytes(),
         g::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(w * 4),
@@ -826,7 +826,7 @@ impl Graph {
         let neutral_arm = solid_rgba8_view(d, q, "neutral arm", [255, 200, 0, 255]);
         let white_ao = solid_rgba8_view(d, q, "white ao contact", [255, 255, 255, 255]);
 
-        let fallback_pyro = crate::pyro::generate_fallback_sheets();
+        let fallback_pyro = crate::pyro::generate_fallback_pixels();
         let pyro_u = upload(
             d,
             "fallback pyro params",
@@ -934,7 +934,7 @@ impl Graph {
             g.register_texture(
                 d,
                 q,
-                image::RgbaImage::from_pixel(1, 1, image::Rgba(rgba)),
+                Pixels::from_pixel(1, 1, rgba),
                 false,
             )
             .unwrap();
@@ -1774,35 +1774,34 @@ mod uniform_tests {
 
     #[test]
     fn response_mips_keep_channels_independent() {
-        use image::{Rgba, RgbaImage};
-        let mut img = RgbaImage::new(2, 2);
-        img.put_pixel(0, 0, Rgba([255, 255, 255, 0]));
-        img.put_pixel(1, 0, Rgba([255, 255, 255, 0]));
-        img.put_pixel(0, 1, Rgba([0, 0, 0, 255]));
-        img.put_pixel(1, 1, Rgba([0, 0, 0, 255]));
+        let mut img = Pixels::new(2, 2);
+        img.put_pixel(0, 0, [255, 255, 255, 0]);
+        img.put_pixel(1, 0, [255, 255, 255, 0]);
+        img.put_pixel(0, 1, [0, 0, 0, 255]);
+        img.put_pixel(1, 1, [0, 0, 0, 255]);
         for (srgb, red) in [(true, 188), (false, 128)] {
             let levels = resources::response_mip_chain(img.clone(), srgb);
             assert_eq!(levels.len(), 2);
             assert_eq!(levels[0], img, "base RGB at alpha zero is never cleared");
             assert_eq!(
-                levels[1].get_pixel(0, 0).0,
+                levels[1].get_pixel(0, 0),
                 [red, red, red, 128],
                 "srgb={srgb}"
             );
         }
-        let mut row = RgbaImage::new(3, 1);
-        row.put_pixel(2, 0, Rgba([0, 0, 0, 255]));
+        let mut row = Pixels::new(3, 1);
+        row.put_pixel(2, 0, [0, 0, 0, 255]);
         let levels = resources::response_mip_chain(row, false);
         assert_eq!(levels.len(), 2);
-        assert_eq!(levels[1].get_pixel(0, 0).0[3], 85);
-        let mut odd = RgbaImage::new(5, 3);
-        odd.put_pixel(2, 1, Rgba([0, 0, 0, 255]));
+        assert_eq!(levels[1].get_pixel(0, 0)[3], 85);
+        let mut odd = Pixels::new(5, 3);
+        odd.put_pixel(2, 1, [0, 0, 0, 255]);
         let levels = resources::response_mip_chain(odd, false);
         let dims: Vec<_> = levels.iter().map(|l| l.dimensions()).collect();
         assert_eq!(dims, [(5, 3), (2, 1), (1, 1)]);
-        assert_eq!(levels[1].get_pixel(0, 0).0[3], 17);
-        assert_eq!(levels[1].get_pixel(1, 0).0[3], 17);
-        assert_eq!(levels[2].get_pixel(0, 0).0[3], 17);
+        assert_eq!(levels[1].get_pixel(0, 0)[3], 17);
+        assert_eq!(levels[1].get_pixel(1, 0)[3], 17);
+        assert_eq!(levels[2].get_pixel(0, 0)[3], 17);
     }
 
     #[test]
