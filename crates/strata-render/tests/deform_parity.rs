@@ -523,51 +523,58 @@ fn deform_budget_high() {
     let uploaded = pages.upload(&device);
     let prepared = pipeline.prepare(&device, uploaded.bindings(), &arena, &batches);
 
+    let total_frames = WARMUP_FRAMES + MEASURED_FRAMES;
+    let query_count = (2 * total_frames) as u32;
+    let byte_len = u64::from(query_count) * 8;
     let query_set = device.create_query_set(&gpu::QuerySetDescriptor {
         label: Some("deform pass timestamps"),
         ty: gpu::QueryType::Timestamp,
-        count: 2,
+        count: query_count,
     });
     let resolve = buffer(
         &device,
         "deform timestamp resolve",
-        16,
+        byte_len,
         gpu::BufferUsages::QUERY_RESOLVE | gpu::BufferUsages::COPY_SRC,
     );
     let staging = buffer(
         &device,
         "deform timestamp readback",
-        16,
+        byte_len,
         gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
     );
     let period_ns = f64::from(queue.get_timestamp_period());
     assert!(period_ns.is_finite() && period_ns > 0.0);
-    let mut samples = Vec::with_capacity(MEASURED_FRAMES);
-    for frame in 0..WARMUP_FRAMES + MEASURED_FRAMES {
+    for frame in 0..total_frames {
         let mut encoder = device.create_command_encoder(&Default::default());
         let timestamps = gpu::ComputePassTimestampWrites {
             query_set: &query_set,
-            beginning_of_pass_write_index: Some(0),
-            end_of_pass_write_index: Some(1),
+            beginning_of_pass_write_index: Some((2 * frame) as u32),
+            end_of_pass_write_index: Some((2 * frame + 1) as u32),
         };
         assert_eq!(
             pipeline.encode_pass0(&mut encoder, prepared.as_ref(), Some(timestamps)),
             3
         );
         let pass_sub = queue.submit([encoder.finish()]);
-        device.poll(gpu::Maintain::WaitForSubmissionIndex(pass_sub));
-
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.resolve_query_set(&query_set, 0..2, &resolve, 0);
-        encoder.copy_buffer_to_buffer(&resolve, 0, &staging, 0, 16);
-        let ticks: Vec<u64> = readback(&device, queue.submit([encoder.finish()]), &staging);
-        let [t0, t1] = ticks[..] else {
-            panic!("expected two GPU timestamps");
-        };
-        assert!(t0 != 0 && t1 > t0, "invalid GPU timestamps: {t0}, {t1}");
-        if frame >= WARMUP_FRAMES {
-            samples.push((t1 - t0) as f64 * period_ns / 1_000_000.0);
+        if (frame + 1) % 16 == 0 || frame + 1 == total_frames {
+            device.poll(gpu::Maintain::WaitForSubmissionIndex(pass_sub));
         }
+    }
+    let mut resolve_enc = device.create_command_encoder(&Default::default());
+    resolve_enc.resolve_query_set(&query_set, 0..query_count, &resolve, 0);
+    resolve_enc.copy_buffer_to_buffer(&resolve, 0, &staging, 0, byte_len);
+    let ticks: Vec<u64> = readback(&device, queue.submit([resolve_enc.finish()]), &staging);
+    assert_eq!(ticks.len(), query_count as usize);
+    let mut samples = Vec::with_capacity(MEASURED_FRAMES);
+    for frame in WARMUP_FRAMES..total_frames {
+        let t0 = ticks[2 * frame];
+        let t1 = ticks[2 * frame + 1];
+        assert!(
+            t0 != 0 && t1 > t0,
+            "invalid GPU timestamps at frame {frame}: {t0}, {t1}"
+        );
+        samples.push((t1 - t0) as f64 * period_ns / 1_000_000.0);
     }
     samples.sort_unstable_by(f64::total_cmp);
     let p50_ms = samples[(MEASURED_FRAMES * 50).div_ceil(100) - 1];
