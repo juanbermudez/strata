@@ -92,16 +92,10 @@ pub fn ui_tree(s: &mut Session, a: &Value) -> ToolResult {
     let view: Option<String> = opt(a, "view")?;
     match view.as_deref() {
         None | Some("authored") => {}
-        Some("resolved") => {
+        Some("resolved") => return resolved_ui_tree(s),
+        Some(_) => {
             return Err(fail(
-                "UNIMPLEMENTED: ui_tree view=resolved",
-                None,
-                "Implemented in WP-O4.5",
-            ));
-        }
-        Some(other) => {
-            return Err(fail(
-                &format!("invalid view '{other}' (expected authored|resolved)"),
+                "invalid_arguments",
                 None,
                 "Pass view=\"authored\" or view=\"resolved\"",
             ));
@@ -160,6 +154,103 @@ pub fn ui_tree(s: &mut Session, a: &Value) -> ToolResult {
         "cols": ["key", "node_id", "z", "visible", "modal", "binds", "rect_px"],
         "rows": rows,
         "routes": routes,
+    }))
+}
+
+fn resolved_ui_tree(s: &Session) -> ToolResult {
+    use strata_ui::{
+        scene::{UiNodeKind, UiSceneNode},
+        UiNodeId, UiRect, UiScene,
+    };
+    use strata_world::{behavior::CompiledTrigger, BehaviorComponent, InputFate, UiNodeComponent};
+
+    let play = s
+        .play
+        .as_ref()
+        .ok_or_else(|| fail("no_play", None, "Call play_step first."))?;
+    let world = &play.world;
+    let mut scene = UiScene::empty();
+    for (entity, layer) in world.ui_order() {
+        let ui = world.get::<UiNodeComponent>(entity).expect("visible UI");
+        let interactive = ui.captures_actions != 0
+            || world
+                .get::<BehaviorComponent>(entity)
+                .and_then(|b| world.program(&b.behavior_name))
+                .is_some_and(|p| {
+                    p.rules
+                        .iter()
+                        .any(|r| matches!(r.trigger, CompiledTrigger::Action { .. }))
+                });
+        let [x, y, w, h] = ui.rect_px.map(|v| v as f32);
+        scene.nodes.push(UiSceneNode {
+            id: UiNodeId(entity.index()),
+            kind: if interactive {
+                UiNodeKind::Button
+            } else {
+                UiNodeKind::Panel
+            },
+            rect_px: UiRect::new(x, y, w, h),
+            layer,
+            modal: ui.modal,
+            ..Default::default()
+        });
+    }
+
+    let ledger = play.engine.ledger();
+    let mut ordinals = Vec::new();
+    let report_tick = world.tick().checked_sub(1);
+    if let Some(tick) = report_tick {
+        let count = play.tape.frame(tick).expect("recorded tick").edges.len();
+
+        for (record, ordinal) in ledger
+            .iter()
+            .rev()
+            .take_while(|r| r.tick == tick)
+            .zip((0..count).rev())
+        {
+            if let InputFate::ConsumedByUi { ui_entity, .. } = record.fate {
+                if world.is_alive(ui_entity) {
+                    ordinals.push((UiNodeId(ui_entity.index()), ordinal as u64));
+                }
+            }
+        }
+        ordinals.reverse();
+    }
+    let focus = ledger
+        .iter()
+        .rev()
+        .find_map(|record| match record.fate {
+            InputFate::ConsumedByUi { ui_entity, .. } if record.pressed => Some(ui_entity),
+            _ => None,
+        })
+        .and_then(|entity| {
+            let ui = world.get::<UiNodeComponent>(entity)?;
+            (ui.visible
+                && ui.rect_px[2] > 0
+                && ui.rect_px[3] > 0
+                && !scene.nodes.iter().any(|n| {
+                    n.modal && n.layer > ui.z_layer && n.rect_px.w > 0.0 && n.rect_px.h > 0.0
+                }))
+            .then_some(UiNodeId(entity.index()))
+        });
+    scene.resolve_snapshot(focus, &ordinals);
+    let snapshot = scene.resolved_snapshot();
+    let nodes: Vec<_> = snapshot
+        .nodes
+        .iter()
+        .map(|node| {
+            let entity = world.entity_at(node.id.0).expect("live UI entity");
+            let ui = world.get::<UiNodeComponent>(entity).expect("visible UI");
+            let mut value = json!(node);
+            value["key"] = json!(world.key_of(entity));
+            value["node_id"] = json!(ui.node_id);
+            value
+        })
+        .collect();
+    Ok(json!({
+        "scene": play.scene, "rev": play.scene_rev(world.revision().0),
+        "tick": world.tick(), "fate_tick": report_tick, "nodes": nodes,
+        "modal_floor": snapshot.modal_floor, "focused_node": snapshot.focused_node,
     }))
 }
 
