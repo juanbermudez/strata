@@ -27,7 +27,7 @@ bytemuck.workspace = true
 pollster = { workspace = true, optional = true }
 ruzstd = { workspace = true, optional = true }
 ktx2.workspace = true
-swash.workspace = true
+ab_glyph.workspace = true
 etagere.workspace = true
 wasm-bindgen = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true, optional = true }

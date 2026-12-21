@@ -5,17 +5,26 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
+pub mod a11y;
 pub mod behavior;
+pub mod chart;
 pub mod components;
 pub mod fate;
 pub mod focus;
 pub mod hit;
 pub mod layout;
+pub mod layout_tree;
 pub mod lint;
 pub mod radial;
+pub mod scene;
+pub mod text;
 pub mod tokens;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub use scene::{ResolvedUiSnapshotNode, UiResolvedSnapshot, UiScene};
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct UiNodeId(pub u32);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]

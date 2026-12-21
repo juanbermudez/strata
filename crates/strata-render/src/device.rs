@@ -3,11 +3,9 @@ use crate::{
     graph::{Counts, Graph, UiSource, FORMAT},
     shading, *,
 };
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
 };
 #[cfg(not(all(target_arch = "wasm32", feature = "web")))]
 use std::time::Instant;
@@ -88,6 +86,7 @@ pub struct RenderTelemetry {
     pub backend_name: String,
     pub deform_dispatches: u32,
     pub deform_arena_full: u32,
+    pub peak_tracked_bytes: u64,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GpuRecoveryState {
@@ -225,6 +224,7 @@ impl WgpuRenderer {
             backend_name: format!("{:?}", self.adapter.backend),
             deform_dispatches: counts.deform_dispatches,
             deform_arena_full: counts.deform_arena_full,
+            peak_tracked_bytes: 0,
         };
     }
     pub fn recovery_state(&self) -> GpuRecoveryState {
@@ -352,7 +352,8 @@ impl WgpuRenderer {
         levels: Vec<Pixels>,
         srgb: bool,
     ) -> Result<TextureHandle, String> {
-        self.graph.register_mips(&self.device, &self.queue, levels, srgb)
+        self.graph
+            .register_mips(&self.device, &self.queue, levels, srgb)
     }
 
     /// Decode a 32-bit Radiance RGBE `.hdr` panorama and upload it to the GPU as
@@ -751,7 +752,10 @@ impl WgpuRenderer {
             &self.pipeline,
         )?;
         let _submission = self.queue.submit(Some(enc.finish()));
-        let fence = FrameFence(#[cfg(feature = "native")] _submission);
+        let fence = FrameFence(
+            #[cfg(feature = "native")]
+            _submission,
+        );
         self.record(start, counts, scene_size, target.size);
         Ok(fence)
     }
@@ -879,7 +883,10 @@ impl WgpuRenderer {
     ) -> Result<(Vec<f64>, &'static str, RenderTelemetry), String> {
         let _serial = self.submission.lock().unwrap();
         let target = self.create_frame_target(width, height)?;
-        let has_ts = self.device.features().contains(gpu::Features::TIMESTAMP_QUERY);
+        let has_ts = self
+            .device
+            .features()
+            .contains(gpu::Features::TIMESTAMP_QUERY);
         let period_ns = f64::from(self.queue.get_timestamp_period());
         let ts = has_ts.then(|| {
             let marker_shader = self.device.create_shader_module(gpu::ShaderModuleDescriptor {
@@ -1250,6 +1257,26 @@ impl WgpuRenderer {
         image.present();
         self.record(start, counts, scene_size, surface_size);
         Ok(())
+    }
+
+    pub fn register_deform_mesh(
+        &mut self,
+        _mesh: &strata_asset::Str2Mesh,
+    ) -> Result<crate::organic::DeformMeshHandle, String> {
+        Err("register_deform_mesh unimplemented".into())
+    }
+
+    pub fn present_scene(
+        &mut self,
+        submission: &crate::organic::SceneSubmission<'_>,
+    ) -> Result<(), String> {
+        let _ = (
+            submission.deform,
+            submission.views,
+            submission.ui,
+            submission.view_time,
+        );
+        self.present_frame_packet_with_ui(submission.packet, &UiComposition::default())
     }
 }
 #[cfg(feature = "native")]

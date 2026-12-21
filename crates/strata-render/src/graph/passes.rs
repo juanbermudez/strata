@@ -1734,6 +1734,7 @@ impl Graph {
             );
         }
 
+        crate::portrait::encode_portrait(e, 0);
         self.draw_screen_ui(
             d,
             q,
@@ -1746,6 +1747,11 @@ impl Graph {
             &mut slots,
             &mut counts,
         );
+        let ui_scene_plan = crate::ui_scene::UiScenePlan::default();
+        if !ui_scene_plan.is_empty() {
+            let mut p = begin(e, "ui_scene", &color(out, g::LoadOp::Load), None);
+            crate::ui_scene::encode_ui_scene(&mut p, &ui_scene_plan);
+        }
         Ok(counts)
     }
     /// Visual sky texture, equirect sampling, sky mode and plate aspect for frame uniforms.

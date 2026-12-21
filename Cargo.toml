@@ -46,6 +46,8 @@ ktx2 = { version = "=0.4.0", default-features = false }
 ruzstd = { version = "=0.8.1", default-features = false }
 swash = { version = "=0.2.10", default-features = false, features = ["std", "scale", "render"] }
 etagere = "=0.3.1"
+taffy = { version = "=0.17.0", default-features = false, features = ["flexbox", "grid"] }
+sha2 = "=0.10.9"
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "=0.4.80"
 web-sys = "=0.3.107"

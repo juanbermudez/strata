@@ -70,6 +70,7 @@ const fn entry(
 const fn material_entries(
     maps: g::BindingType,
     auxiliary: g::ShaderStages,
+    lut: g::BindingType,
 ) -> [g::BindGroupLayoutEntry; 10] {
     [
         entry(0, VF, UBO),
@@ -80,14 +81,15 @@ const fn material_entries(
         entry(5, F, TEX),
         entry(6, auxiliary, SAMP),
         entry(7, F, CUBE),
-        entry(8, F, TEX),
+        entry(8, F, lut),
         entry(9, VF, UBO),
     ]
 }
 
-const MATERIAL: [g::BindGroupLayoutEntry; 10] = material_entries(TEX, F);
-const TERRAIN: [g::BindGroupLayoutEntry; 10] = material_entries(ARRAY, F);
-const ORGANIC_SHELL: [g::BindGroupLayoutEntry; 10] = material_entries(TEX, VF);
+const MATERIAL: [g::BindGroupLayoutEntry; 10] = material_entries(TEX, F, TEX);
+const MATERIAL_ORGANIC: [g::BindGroupLayoutEntry; 10] = material_entries(TEX, F, ARRAY);
+const TERRAIN: [g::BindGroupLayoutEntry; 10] = material_entries(ARRAY, F, TEX);
+const ORGANIC_SHELL: [g::BindGroupLayoutEntry; 10] = material_entries(TEX, VF, ARRAY);
 
 const SCENE: [g::BindGroupLayoutEntry; 4] = [
     entry(0, VF, RO),
@@ -117,7 +119,7 @@ pub static LAYOUT_DESCS: &[LayoutDesc] = {
         LayoutDesc {
             id: MaterialOrganic,
             label: "material_organic",
-            entries: &MATERIAL,
+            entries: &MATERIAL_ORGANIC,
         },
         LayoutDesc {
             id: MaterialOrganicShell,
