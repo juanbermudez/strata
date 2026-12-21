@@ -26,7 +26,6 @@ pub enum AssetCode {
     RigTwistAxis,
     RigSingularBlend,
     RigRestFallback,
-    Unimplemented,
 }
 
 impl AssetCode {
@@ -53,7 +52,6 @@ impl AssetCode {
             Self::RigTwistAxis => "RIG_TWIST_AXIS",
             Self::RigSingularBlend => "RIG_SINGULAR_BLEND",
             Self::RigRestFallback => "RIG_REST_FALLBACK",
-            Self::Unimplemented => "UNIMPLEMENTED",
         }
     }
 }
@@ -61,14 +59,12 @@ impl AssetCode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Str2Error {
     Code { code: AssetCode, message: String },
-    Unimplemented(&'static str),
 }
 
 impl Str2Error {
     pub fn code(&self) -> AssetCode {
         match self {
             Self::Code { code, .. } => *code,
-            Self::Unimplemented(_) => AssetCode::Unimplemented,
         }
     }
 }
@@ -77,7 +73,6 @@ impl fmt::Display for Str2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Code { code, message } => write!(f, "{}: {message}", code.code_str()),
-            Self::Unimplemented(name) => write!(f, "unimplemented: {name}"),
         }
     }
 }
@@ -87,14 +82,12 @@ impl core::error::Error for Str2Error {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RigError {
     Code { code: AssetCode, message: String },
-    Unimplemented(&'static str),
 }
 
 impl RigError {
     pub fn code(&self) -> AssetCode {
         match self {
             Self::Code { code, .. } => *code,
-            Self::Unimplemented(_) => AssetCode::Unimplemented,
         }
     }
 }
@@ -103,7 +96,6 @@ impl fmt::Display for RigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Code { code, message } => write!(f, "{}: {message}", code.code_str()),
-            Self::Unimplemented(name) => write!(f, "unimplemented: {name}"),
         }
     }
 }
@@ -119,7 +111,6 @@ pub enum MeshoptError {
     TrailingBytes,
     Overflow,
     Malformed,
-    Unimplemented(&'static str),
 }
 
 impl MeshoptError {
@@ -129,17 +120,13 @@ impl MeshoptError {
             Self::Truncated | Self::TrailingBytes | Self::Overflow | Self::Malformed => {
                 AssetCode::StrideCount
             }
-            Self::Unimplemented(_) => AssetCode::Unimplemented,
         }
     }
 }
 
 impl fmt::Display for MeshoptError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unimplemented(name) => write!(f, "unimplemented: {name}"),
-            other => write!(f, "{}: {other:?}", other.code().code_str()),
-        }
+        write!(f, "{}: {self:?}", self.code().code_str())
     }
 }
 
@@ -152,7 +139,6 @@ pub enum DeformError {
     MorphWeightsShort { expected: usize, actual: usize },
     InfluenceWords(u32),
     OutOfBounds(&'static str),
-    Unimplemented(&'static str),
 }
 
 impl fmt::Display for DeformError {
@@ -167,7 +153,6 @@ impl fmt::Display for DeformError {
             }
             Self::InfluenceWords(words) => write!(f, "invalid influence_words {words}"),
             Self::OutOfBounds(what) => write!(f, "deform index out of bounds: {what}"),
-            Self::Unimplemented(name) => write!(f, "unimplemented: {name}"),
         }
     }
 }

@@ -414,14 +414,9 @@ fn decode_index_chunk(
 }
 
 fn meshopt_error(error: MeshoptError) -> Str2Error {
-    match error {
-        MeshoptError::Unimplemented(_) => {
-            asset_error(AssetCode::Codec, "meshopt decoder unavailable")
-        }
-        other => Str2Error::Code {
-            code: other.code(),
-            message: alloc::format!("meshopt decode failed: {other:?}"),
-        },
+    Str2Error::Code {
+        code: error.code(),
+        message: alloc::format!("meshopt decode failed: {error:?}"),
     }
 }
 
