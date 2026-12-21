@@ -1,9 +1,10 @@
-//! Native-resolution `UiScene` compiler and Pass 7 encoder (`[SPEC-ORG-40]`).
+//! Native-resolution UI compiler and Pass 7 encoder.
 
 pub mod compiler;
+mod gpu;
 
-pub use compiler::{UiCompiler, UiScenePlan};
-
-use wgpu as gpu;
-
-pub(crate) fn encode_ui_scene(_pass: &mut gpu::RenderPass<'_>, _plan: &UiScenePlan) {}
+pub use compiler::{
+    CanvasRow, DrawRun, UiCompiler, UiPrimitive, UiScenePlan, UiSdfInstance, UiView,
+};
+pub(crate) use gpu::encode_ui_scene;
+pub use gpu::{heatmap_texture, UiScenePipeline, UiTextures};
