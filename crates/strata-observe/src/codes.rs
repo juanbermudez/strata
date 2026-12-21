@@ -21,6 +21,7 @@ pub enum Family {
     Rule = 0,
     Proj = 1,
     Run = 2,
+    Asset = 3,
 }
 
 impl Family {
@@ -29,6 +30,7 @@ impl Family {
             Self::Rule => "RULE",
             Self::Proj => "PROJ",
             Self::Run => "RUN",
+            Self::Asset => "ASSET",
         }
     }
 }
@@ -62,7 +64,8 @@ impl DiagCode {
         match self.0 >> 14 {
             0 => Family::Rule,
             1 => Family::Proj,
-            _ => Family::Run,
+            2 => Family::Run,
+            _ => Family::Asset,
         }
     }
     pub fn number(self) -> u16 {
@@ -203,6 +206,76 @@ diagnostic_codes! {
         "The tape's initial scene does not validate.", "The scene changed incompatibly.", "Re-record the tape." }
     FELL_OUT_OF_BOUNDS = Run 51 "RUN_0051" "fell_out_of_bounds" Error {
         "An entity fell below the scene bounds.", "No support under its path.", "Add a floor or a respawn rule." }
+    ASSET_MAGIC = Asset 1 "ASSET_0001" "asset_magic" Error {
+        "The asset header has an invalid signature.", "The header magic differs from the expected format.", "Use a product written in the supported format." }
+    ASSET_VERSION = Asset 2 "ASSET_0002" "asset_version" Error {
+        "The asset format version is unsupported.", "The header declares a version this reader cannot decode.", "Recook with a writer that targets the reader's version." }
+    ASSET_FILE_LEN = Asset 3 "ASSET_0003" "asset_file_len" Error {
+        "The declared asset size differs from the input size.", "The product was truncated or the header length is incorrect.", "Regenerate the product from its source." }
+    ASSET_DIR_BOUNDS = Asset 4 "ASSET_0004" "asset_dir_bounds" Error {
+        "The section directory or a stored section is out of bounds.", "A declared range extends past the product or overflows its offset type.", "Rebuild the directory with ranges contained in the product." }
+    ASSET_ALIGN = Asset 5 "ASSET_0005" "asset_align" Error {
+        "A section offset violates the asset alignment requirement.", "The writer omitted required padding or used the wrong alignment.", "Pad section starts to the alignment required by the format." }
+    ASSET_OVERLAP = Asset 6 "ASSET_0006" "asset_overlap" Error {
+        "Asset ranges overlap.", "The header, directory, or section payloads share bytes.", "Rebuild the product with disjoint ranges." }
+    ASSET_SEMANTIC = Asset 7 "ASSET_0007" "asset_semantic" Error {
+        "A section has an unrecognized semantic.", "The directory uses a section identifier outside the format's semantic table.", "Write sections with supported semantic identifiers." }
+    ASSET_STRIDE_COUNT = Asset 8 "ASSET_0008" "asset_stride_count" Error {
+        "A section's stride and element count disagree with its layout.", "The stride is invalid for the semantic or stride times count disagrees with the decoded length.", "Recompute the stride, count, and decoded length from the section data." }
+    ASSET_CODEC = Asset 9 "ASSET_0009" "asset_codec" Error {
+        "A section codec could not decode the payload.", "The codec is unsupported for the section or its stored data is invalid.", "Recook with a supported codec and verify the stored payload." }
+    ASSET_DECODE_CAP = Asset 10 "ASSET_0010" "asset_decode_cap" Error {
+        "The asset exceeds a decode budget.", "A section or the full product would exceed the configured decode limits.", "Reduce the cooked data to fit the target limits." }
+    ASSET_SECTION_SET = Asset 11 "ASSET_0011" "asset_section_set" Error {
+        "The product has an invalid set of sections.", "A required section is absent, repeated, or incompatible with the other sections.", "Emit the section set required by the product kind." }
+    ASSET_CSR = Asset 12 "ASSET_0012" "asset_csr" Error {
+        "A sparse section has invalid compressed sparse row data.", "Row offsets or entry indices violate the sparse layout contract.", "Rebuild the sparse rows with valid offsets and indices." }
+    ASSET_FLAGS = Asset 13 "ASSET_0013" "asset_flags" Error {
+        "The asset contains invalid flags.", "A reserved bit is set or the flag combination disagrees with the product layout.", "Write only the flags defined for this layout." }
+    ASSET_SPARSE_ORDER = Asset 14 "ASSET_0014" "asset_sparse_order" Error {
+        "Sparse accessor indices are out of order.", "The imported indices repeat or are not strictly increasing.", "Export sorted unique indices together with their corresponding values." }
+    ASSET_GLTF_BOUNDS = Asset 15 "ASSET_0015" "asset_gltf_bounds" Error {
+        "A glTF range extends beyond its backing data.", "A buffer view or accessor has inconsistent offsets, lengths, strides, or counts.", "Correct the buffer layout and re-export the glTF source." }
+    ASSET_EXT_REQUIRED = Asset 16 "ASSET_0016" "asset_ext_required" Error {
+        "The importer does not support a required glTF extension.", "The source lists an unsupported entry in extensionsRequired.", "Export using extensions supported by the importer." }
+    ASSET_DIGEST = Asset 17 "ASSET_0017" "asset_digest" Error {
+        "An asset digest failed verification.", "The bytes differ from the digest recorded for the product or its inputs.", "Restore the expected bytes or recook and verify a new candidate." }
+    ASSET_LOCK_RACE = Asset 18 "ASSET_0018" "asset_lock_race" Error {
+        "Asset lock publication lost a generation check.", "The lock advanced while this candidate was being cooked.", "Read the current generation before retrying publication." }
+    ASSET_LICENSE_CLASS = Asset 19 "ASSET_0019" "asset_license_class" Error {
+        "An upstream license class is ineligible for the cook profile.", "Provenance lists a disallowed class or the required rights policy is absent.", "Use an eligible input or supply the rights evidence required by the profile." }
+    ASSET_BC5_CHANNEL = Asset 20 "ASSET_0020" "asset_bc5_channel" Error {
+        "A BC5 texture has an invalid channel assignment.", "The source or transcoded channels differ from the target texture contract.", "Pack the expected channels and regenerate the BC5 product." }
+    ASSET_COLD_BUDGET = Asset 21 "ASSET_0021" "asset_cold_budget" Error {
+        "Cooked assets exceed the cold-load byte budget.", "The assets needed on the route exceed its configured ceiling.", "Reduce the initial asset payload and recook." }
+    RIG_JOINT_LIMIT = Asset 22 "ASSET_0022" "rig_joint_limit" Error {
+        "The rig exceeds a joint limit.", "The rig or a joint reference exceeds the supported palette range.", "Fit the joint palette and its references within the format limits." }
+    RIG_WEIGHT_SUM = Asset 23 "ASSET_0023" "rig_weight_sum" Error {
+        "Quantized skin weights have the wrong sum.", "A vertex's stored influences do not sum to the required quantized total.", "Normalize and requantize the vertex influences." }
+    RIG_WEIGHT_ORDER = Asset 24 "ASSET_0024" "rig_weight_order" Error {
+        "Skin influences violate the required ordering.", "Weights or their joint-index tie breaks are out of order.", "Sort each vertex's influences using the format's canonical order." }
+    RIG_CONTRACT_MISMATCH = Asset 25 "ASSET_0025" "rig_contract_mismatch" Error {
+        "The rig differs from its declared contract.", "A required joint, topology, or layout invariant changed.", "Re-export against the approved rig contract." }
+    RIG_DQS_RESERVED = Asset 26 "ASSET_0026" "rig_dqs_reserved" Error {
+        "The rig requests a reserved dual-quaternion skinning mode.", "The product enables a mode this format version reserves.", "Cook the rig using the supported skinning mode." }
+    RIG_TWIST_AXIS = Asset 27 "ASSET_0027" "rig_twist_axis" Error {
+        "A twist link has an invalid axis.", "The stored axis does not satisfy the rig's axis requirements.", "Export a valid normalized twist axis in the specified joint space." }
+    RIG_SINGULAR_BLEND = Asset 28 "ASSET_0028" "rig_singular_blend" Warn {
+        "Skinning produced a singular blend at the reported vertices.", "The blended transform is singular or nearly singular for the sampled pose.", "Inspect the vertex list and adjust the influences or pose." }
+    RIG_REST_FALLBACK = Asset 29 "ASSET_0029" "rig_rest_fallback" Error {
+        "Quality gate hold because deformation fell back to the rest pose.", "The deformer could not produce a valid result for the sampled vertex.", "Use the pose and vertex report to repair the rig before promotion." }
+    UI_TEXT_METRICS_MISMATCH = Asset 30 "ASSET_0030" "ui_text_metrics_mismatch" Warn {
+        "Cooked font metrics disagree with the runtime shaper.", "The font bytes, advances, kerning, or substitutions used by the two paths differ.", "Recook metrics from the exact font and compare line wrapping again." }
+    UI_TEXT_FEATURE_NOT_WHITELISTED = Asset 31 "ASSET_0031" "ui_text_feature_not_whitelisted" Warn {
+        "The text run uses a feature outside the wrap parity whitelist.", "Headless measurement supports only kern, tnum, lnum, zero, and case.", "Use whitelisted features for text that requires deterministic LTR wrapping." }
+    UI_TEXT_GLYPH_BUDGET = Asset 32 "ASSET_0032" "ui_text_glyph_budget" Warn {
+        "The glyph cache exceeded its per-frame work budget.", "Too many new glyphs or too much rasterization time was required.", "Prewarm frequently used glyphs or spread new glyphs across frames." }
+    DCC_NOT_ALLOWED = Asset 33 "ASSET_0033" "dcc_not_allowed" Error {
+        "DCC recipe execution is disabled.", "The host did not opt in to running approved recipes.", "Enable DCC execution in trusted host configuration for the approved workflow." }
+    DCC_SANDBOX_UNAVAILABLE = Asset 34 "ASSET_0034" "dcc_sandbox_unavailable" Error {
+        "The required offline DCC sandbox is unavailable.", "The host cannot enforce the recipe's process and filesystem constraints.", "Use a host with the required sandbox support." }
+    DCC_DIGEST_MISMATCH = Asset 35 "ASSET_0035" "dcc_digest_mismatch" Error {
+        "A DCC executable or script failed digest verification.", "The installed bytes differ from the approved recipe's SHA-256 pin.", "Install the approved bytes and verify the pin before running the recipe." }
 }
 
 /// Exhaustive mapping (`INV-22`).
@@ -421,7 +494,7 @@ fn guard_schema(code: GuardCode) -> (&'static str, &'static str) {
     }
 }
 
-/// Explains a diagnostic code (`RULE_0001`), `component:<name>`,
+/// Explains a diagnostic by ID or symbolic name, or explains `component:<name>`,
 /// `op:<name>` or `guard:<name>`.
 pub fn explain_code(query: &str) -> Option<ExplanationDoc> {
     let q = query.trim();
@@ -478,7 +551,7 @@ pub fn explain_code(query: &str) -> Option<ExplanationDoc> {
     }
     let doc = CATALOG
         .iter()
-        .find(|d| d.id.eq_ignore_ascii_case(q) || d.name == q)?;
+        .find(|d| d.id.eq_ignore_ascii_case(q) || d.name.eq_ignore_ascii_case(q))?;
     Some(ExplanationDoc {
         id: doc.id.into(),
         kind: "code",
