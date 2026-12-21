@@ -3,5 +3,7 @@
 pub mod ktx2;
 pub mod select;
 
-pub use ktx2::{parse_ktx2_header, Ktx2Error, Ktx2HeaderInfo};
-pub use select::{select_variant_from_device_features, TextureVariant};
+pub use ktx2::{decode_ktx2_levels, parse_ktx2_header, Ktx2Error, Ktx2HeaderInfo, Ktx2Image};
+pub use select::{
+    select_variant_from_device_features, variant_suffix, TextureVariant, TextureVariantSelector,
+};
