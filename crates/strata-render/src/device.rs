@@ -882,7 +882,52 @@ impl WgpuRenderer {
         let has_ts = self.device.features().contains(gpu::Features::TIMESTAMP_QUERY);
         let period_ns = f64::from(self.queue.get_timestamp_period());
         let ts = has_ts.then(|| {
-            let marker = self.create_frame_target(1, 1).expect("1x1 marker target");
+            let marker_shader = self.device.create_shader_module(gpu::ShaderModuleDescriptor {
+                label: Some("rigid_ab_ts_marker"),
+                source: gpu::ShaderSource::Wgsl(
+                    "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { let p = array(vec2f(-1., -1.), vec2f(3., -1.), vec2f(-1., 3.)); return vec4f(p[i], 0., 1.); } @fragment fn fs() -> @location(0) vec4f { return vec4f(1.); }".into(),
+                ),
+            });
+            let marker_pipeline = self
+                .device
+                .create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                    label: Some("rigid_ab_ts_marker"),
+                    layout: None,
+                    vertex: gpu::VertexState {
+                        module: &marker_shader,
+                        entry_point: Some("vs"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(gpu::FragmentState {
+                        module: &marker_shader,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(gpu::TextureFormat::Rgba8Unorm.into())],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview: None,
+                    cache: None,
+                });
+            let marker = self
+                .device
+                .create_texture(&gpu::TextureDescriptor {
+                    label: Some("rigid_ab_ts_marker"),
+                    size: gpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: gpu::TextureDimension::D2,
+                    format: gpu::TextureFormat::Rgba8Unorm,
+                    usage: gpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default());
             let query_set = self.device.create_query_set(&gpu::QuerySetDescriptor {
                 label: Some("rigid_ab_ts"),
                 ty: gpu::QueryType::Timestamp,
@@ -900,7 +945,13 @@ impl WgpuRenderer {
                 usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
-            (marker, query_set, resolve_buf, readback_buf)
+            (
+                marker,
+                marker_pipeline,
+                query_set,
+                resolve_buf,
+                readback_buf,
+            )
         });
         let mut last_counts = Counts::default();
         let mut last_scene = [0u32; 2];
@@ -909,8 +960,8 @@ impl WgpuRenderer {
         for i in 0..(warmup + frames) {
             let start = Instant::now();
             let mut enc = self.device.create_command_encoder(&Default::default());
-            if let Some((marker, qs, _, _)) = &ts {
-                timestamp_marker(&mut enc, &marker.view, qs, None, Some(0));
+            if let Some((marker, marker_pipeline, qs, _, _)) = &ts {
+                timestamp_marker(&mut enc, marker, marker_pipeline, qs, None, Some(0));
             }
             let (counts, scene_size) = self.encode(
                 &mut enc,
@@ -921,21 +972,25 @@ impl WgpuRenderer {
                 FORMAT,
                 &self.pipeline,
             )?;
-            if let Some((marker, qs, rb, rd)) = &ts {
-                timestamp_marker(&mut enc, &marker.view, qs, Some(1), None);
-                enc.resolve_query_set(qs, 0..2, rb, 0);
-                enc.copy_buffer_to_buffer(rb, 0, rd, 0, 16);
+            if let Some((marker, marker_pipeline, qs, _, _)) = &ts {
+                timestamp_marker(&mut enc, marker, marker_pipeline, qs, Some(1), None);
             }
             let sub = self.queue.submit(Some(enc.finish()));
             last_counts = counts;
             last_scene = scene_size;
-            if let Some((_, _, _, rd)) = &ts {
+            if let Some((_, _, qs, rb, rd)) = &ts {
+                self.device.poll(gpu::Maintain::WaitForSubmissionIndex(sub));
+                let mut resolve_enc = self.device.create_command_encoder(&Default::default());
+                resolve_enc.resolve_query_set(qs, 0..2, rb, 0);
+                resolve_enc.copy_buffer_to_buffer(rb, 0, rd, 0, 16);
+                let resolve_sub = self.queue.submit(Some(resolve_enc.finish()));
                 let slice = rd.slice(..);
                 let (tx, rx) = std::sync::mpsc::channel();
                 slice.map_async(gpu::MapMode::Read, move |r| {
                     let _ = tx.send(r);
                 });
-                self.device.poll(gpu::Maintain::WaitForSubmissionIndex(sub));
+                self.device
+                    .poll(gpu::Maintain::WaitForSubmissionIndex(resolve_sub));
                 rx.recv()
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())?;
@@ -1272,18 +1327,19 @@ fn f16_to_f32(h: u16) -> f32 {
 fn timestamp_marker(
     encoder: &mut gpu::CommandEncoder,
     view: &gpu::TextureView,
+    pipeline: &gpu::RenderPipeline,
     query_set: &gpu::QuerySet,
     beginning_of_pass_write_index: Option<u32>,
     end_of_pass_write_index: Option<u32>,
 ) {
-    let _pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+    let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
         label: Some("frame timestamp marker"),
         color_attachments: &[Some(gpu::RenderPassColorAttachment {
             view,
             resolve_target: None,
             ops: gpu::Operations {
                 load: gpu::LoadOp::Clear(gpu::Color::BLACK),
-                store: gpu::StoreOp::Discard,
+                store: gpu::StoreOp::Store,
             },
         })],
         timestamp_writes: Some(gpu::RenderPassTimestampWrites {
@@ -1293,6 +1349,8 @@ fn timestamp_marker(
         }),
         ..Default::default()
     });
+    pass.set_pipeline(pipeline);
+    pass.draw(0..3, 0..1);
 }
 
 fn make_pipeline(device: &gpu::Device, format: gpu::TextureFormat) -> gpu::RenderPipeline {
