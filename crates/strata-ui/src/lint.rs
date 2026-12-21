@@ -441,3 +441,59 @@ pub fn verify_theme(tokens: &UiThemeTokens) -> Result<ThemeLintSummary, Vec<Them
         Err(issues)
     }
 }
+
+pub const FLOOR_PLOT_MARK_CONTRAST: f32 = 3.0;
+
+/// Dash and marker names identify visible styles. Empty strings omit a channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlotSeriesStyle<'a> {
+    pub rgba: [f32; 4],
+    pub dash: &'a str,
+    pub marker: &'a str,
+    pub label: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlotThemeIssue {
+    Contrast { series: usize, ratio: f32 },
+    MissingChannel { series: usize },
+    Indistinguishable { first: usize, second: usize },
+}
+
+/// Check each mark against the resolved plot background and every prior series.
+pub fn verify_plot_theme(
+    background: [f32; 4],
+    series: &[PlotSeriesStyle<'_>],
+) -> Result<(), Vec<PlotThemeIssue>> {
+    let mut issues = Vec::new();
+    let mut seen = alloc::collections::BTreeMap::new();
+    for (index, style) in series.iter().enumerate() {
+        let ratio = if is_valid_rgba(background) && is_valid_rgba(style.rgba) {
+            contrast_ratio(style.rgba, background)
+        } else {
+            0.0
+        };
+        if ratio < FLOOR_PLOT_MARK_CONTRAST {
+            issues.push(PlotThemeIssue::Contrast {
+                series: index,
+                ratio,
+            });
+        }
+        let key = (style.dash.trim(), style.marker.trim(), style.label.trim());
+        if key == ("", "", "") {
+            issues.push(PlotThemeIssue::MissingChannel { series: index });
+        } else if let Some(&first) = seen.get(&key) {
+            issues.push(PlotThemeIssue::Indistinguishable {
+                first,
+                second: index,
+            });
+        } else {
+            seen.insert(key, index);
+        }
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(issues)
+    }
+}
