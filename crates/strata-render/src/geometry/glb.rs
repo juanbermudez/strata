@@ -195,7 +195,7 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<ImportedScene, String> {
                 for (v, u) in mesh.vertices.iter_mut().zip(attribute::<2>(uv, blob)) {
                     v.uv = transform.as_ref().map_or(u, |t| {
                         let uv = Vec2::from(u) * Vec2::from(t.scale());
-                        (Vec2::from(t.offset()) + Vec2::from_angle(t.rotation()).rotate(uv)).into()
+                        (Vec2::from(t.offset()) + Vec2::from_angle(-t.rotation()).rotate(uv)).into()
                     });
                 }
             }

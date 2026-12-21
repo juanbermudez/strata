@@ -200,7 +200,7 @@ fn quantized_and_transformed_uv_sets() {
     assert_eq!(v.position, [-1., 0., 4.]);
     assert_eq!(v.uv, [0., 0.]);
     let [u, v] = v.texture_uvs[0].unwrap();
-    assert!((u - (4. - 3. * 128. / 255.)).abs() < 1e-6 && (v - 7.).abs() < 1e-6);
+    assert!((u - (4. + 3. * 128. / 255.)).abs() < 1e-6 && (v - 3.).abs() < 1e-6);
 }
 
 #[test]

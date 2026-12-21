@@ -130,7 +130,7 @@ impl Uv {
     fn apply(&self, uv: [f32; 2]) -> Result<[f32; 2]> {
         let t = &self.transform;
         let scaled = Vec2::from(uv) * Vec2::from(t.scale.0);
-        let result = Vec2::from(t.offset.0) + Vec2::from_angle(t.rotation.0).rotate(scaled);
+        let result = Vec2::from(t.offset.0) + Vec2::from_angle(-t.rotation.0).rotate(scaled);
         if !result.is_finite() {
             return Err(Bounds);
         }
