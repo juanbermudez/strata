@@ -204,10 +204,9 @@ fn frame_gpu_benchmark_produces_positive_samples() {
     assert!(samples
         .iter()
         .all(|sample| sample.is_finite() && *sample > 0.0));
-    assert!(matches!(
-        source,
-        "timestamp_query_pass_boundaries" | "submit_wait_ms"
-    ));
+    assert!(matches!(source, "gpu_pass_timestamps" | "cpu_submit_wait"));
+    #[cfg(target_os = "macos")]
+    assert_eq!(source, "gpu_pass_timestamps");
     assert_eq!(telemetry.draw_calls, 1);
     println!(
         "{:?} benchmark timer source: {source}",

@@ -960,9 +960,9 @@ impl WgpuRenderer {
         }
         self.record(Instant::now(), last_counts, last_scene, surface_size);
         let source = if has_ts {
-            "timestamp_query_pass_boundaries"
+            "gpu_pass_timestamps"
         } else {
-            "submit_wait_ms"
+            "cpu_submit_wait"
         };
         Ok((samples, source, self.telemetry()))
     }
