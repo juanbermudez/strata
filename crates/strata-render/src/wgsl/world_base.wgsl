@@ -473,8 +473,15 @@ fn ground_at(world: vec3f) -> GroundSample {
 
 fn ambient_irradiance(n: vec3f, g: GroundSample) -> vec3f {
     let sun = f.sun.rgb * max(f.sun_dir.y, 0.);
-    return f.landscape.z * irradiance(n) * g.sky_vis + sun * f.sky_occluder.rgb * (1.-g.sky_vis) * (0.5+0.5*n.y)
-        + f.ground_bounce.rgb * (0.5-0.5*n.y);
+    if f.canopy.x == 1.0 && f.canopy.y == 1.0 {
+        return f.landscape.z * irradiance(n) * g.sky_vis + sun * f.sky_occluder.rgb * (1.-g.sky_vis) * (0.5+0.5*n.y)
+            + f.ground_bounce.rgb * (0.5-0.5*n.y);
+    }
+    let leaf = f.sky_occluder.rgb;
+    let canopy = mix(vec3f(dot(leaf, vec3f(0.2126, 0.7152, 0.0722))), leaf, f.canopy.x);
+    return f.landscape.z * irradiance(n) * g.sky_vis
+         + sun * canopy * f.canopy.y * (1.0 - g.sky_vis) * (0.5 + 0.5 * n.y)
+         + f.ground_bounce.rgb * (0.5 - 0.5 * n.y);
 }
 
 fn surface_media(world: vec3f, color: vec3f, ground_height: f32) -> vec3f {
