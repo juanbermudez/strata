@@ -1,4 +1,5 @@
 mod dsp;
+#[cfg(feature = "native")]
 mod output;
 pub mod priority;
 
@@ -7,6 +8,7 @@ pub use priority::{
     REMOTE_VOICE_BUDGET,
 };
 
+#[cfg(feature = "native")]
 use rodio::{
     buffer::SamplesBuffer,
     dynamic_mixer::{self, DynamicMixer, DynamicMixerController},
@@ -21,14 +23,20 @@ use std::{
 };
 use strata_core::{AudioCueEvent, Vec3};
 
-use self::{dsp::Mixer, output::Playback};
+use self::dsp::Mixer;
+#[cfg(feature = "native")]
+use self::output::Playback;
+use crate::platform::{AudioOutput, NullAudioOutput};
 
+#[cfg(feature = "native")]
 pub trait AudioCueSink {
     fn play(&self, event: &AudioCueEvent, clip: SamplesBuffer<f32>);
 }
 
+#[cfg(feature = "native")]
 pub struct MixerSink(Arc<DynamicMixerController<f32>>);
 
+#[cfg(feature = "native")]
 impl MixerSink {
     pub fn stereo(sample_rate: u32) -> (Self, DynamicMixer<f32>) {
         let (ctrl, mix) = dynamic_mixer::mixer(2, sample_rate);
@@ -36,12 +44,14 @@ impl MixerSink {
     }
 }
 
+#[cfg(feature = "native")]
 impl AudioCueSink for MixerSink {
     fn play(&self, event: &AudioCueEvent, clip: SamplesBuffer<f32>) {
         self.0.add(clip.amplify(event.gain));
     }
 }
 
+#[cfg(feature = "native")]
 pub fn decode_mp3(
     reader: impl Read + Seek + Send + Sync + 'static,
 ) -> Result<SamplesBuffer<f32>, String> {
@@ -167,6 +177,7 @@ impl Clip {
         }))
     }
 
+    #[cfg(feature = "native")]
     fn from_buffer(buffer: SamplesBuffer<f32>) -> Result<Arc<Self>, String> {
         let (channels, rate) = (buffer.channels(), buffer.sample_rate());
         Self::new(buffer.collect(), channels, rate)
@@ -188,12 +199,51 @@ enum Command {
 
 const COMMAND_CAPACITY: usize = 256;
 
+struct MixerOutput {
+    mixer: Box<Mixer>,
+    commands: Receiver<Command>,
+    output: Box<dyn AudioOutput>,
+}
+
+impl MixerOutput {
+    fn new(commands: Receiver<Command>, output: Box<dyn AudioOutput>) -> Self {
+        Self {
+            mixer: Box::new(Mixer::new(output.sample_rate())),
+            commands,
+            output,
+        }
+    }
+
+    fn mix_into(&mut self, samples: &mut [f32]) {
+        self.mixer.receive(&self.commands);
+        for frame in samples.chunks_exact_mut(2) {
+            frame.copy_from_slice(&self.mixer.next_frame());
+        }
+        let mut pending = &samples[..];
+        while !pending.is_empty() {
+            let written = self.output.write(pending);
+            if written == 0 {
+                break;
+            }
+            pending = &pending[written * 2..];
+        }
+    }
+}
+
 enum Backend {
-    Offline {
-        mixer: Box<Mixer>,
-        commands: Receiver<Command>,
-    },
+    Offline(MixerOutput),
+    #[cfg(feature = "native")]
     Playing(Playback),
+}
+
+impl Backend {
+    fn offline_mut(&mut self) -> Option<&mut MixerOutput> {
+        match self {
+            Self::Offline(local) => Some(local),
+            #[cfg(feature = "native")]
+            Self::Playing(_) => None,
+        }
+    }
 }
 
 /// A local cue mixer. Clip loading and command submission run on the caller's
@@ -211,30 +261,40 @@ impl Default for SpatialAudioEngine {
 
 impl SpatialAudioEngine {
     pub fn offline(sample_rate: u32) -> Self {
+        Self::with_output(Box::new(NullAudioOutput::new(sample_rate)))
+    }
+
+    /// Caller-driven playback. Each offline block is also sent to the output at
+    /// its sample rate. A full output drops the remaining frames without blocking.
+    pub fn with_output(output: Box<dyn AudioOutput>) -> Self {
         let (sender, commands) = mpsc::sync_channel(COMMAND_CAPACITY);
         Self {
             sender,
-            backend: Backend::Offline {
-                mixer: Box::new(Mixer::new(sample_rate)),
-                commands,
-            },
+            backend: Backend::Offline(MixerOutput::new(commands, output)),
         }
     }
 
     /// Opens a live stream when available. The fallback retains the offline mixer.
     pub fn open_default() -> Self {
-        let (sender, commands) = mpsc::sync_channel(COMMAND_CAPACITY);
-        match Playback::open(commands) {
-            Ok(playback) => Self {
-                sender,
-                backend: Backend::Playing(playback),
-            },
-            Err(()) => Self::default(),
+        #[cfg(feature = "native")]
+        {
+            let (sender, commands) = mpsc::sync_channel(COMMAND_CAPACITY);
+            if let Ok(playback) = Playback::open(commands) {
+                return Self {
+                    sender,
+                    backend: Backend::Playing(playback),
+                };
+            }
         }
+        Self::default()
     }
 
     pub fn has_output_device(&self) -> bool {
-        matches!(&self.backend, Backend::Playing(playback) if playback.is_running())
+        match &self.backend {
+            Backend::Offline(_) => false,
+            #[cfg(feature = "native")]
+            Backend::Playing(playback) => playback.is_running(),
+        }
     }
 
     fn send(&self, command: Command) -> Result<(), String> {
@@ -244,6 +304,7 @@ impl SpatialAudioEngine {
         })
     }
 
+    #[cfg(feature = "native")]
     pub fn preload_mp3(
         &self,
         cue: u16,
@@ -251,6 +312,15 @@ impl SpatialAudioEngine {
     ) -> Result<(), String> {
         let clip = Clip::from_buffer(decode_mp3(reader)?)?;
         self.send(Command::Load(cue, clip))
+    }
+
+    #[cfg(not(feature = "native"))]
+    pub fn preload_mp3(
+        &self,
+        _cue: u16,
+        _reader: impl Read + Seek + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        Err("MP3 decoding requires native audio; preload decoded PCM instead".into())
     }
 
     pub fn preload_pcm(
@@ -288,7 +358,8 @@ impl SpatialAudioEngine {
 
     pub fn active_voice_counts(&self) -> Option<(usize, usize)> {
         match &self.backend {
-            Backend::Offline { mixer, .. } => Some(mixer.active_counts()),
+            Backend::Offline(local) => Some(local.mixer.active_counts()),
+            #[cfg(feature = "native")]
             Backend::Playing(_) => None,
         }
     }
@@ -358,27 +429,32 @@ impl SpatialAudioEngine {
     ///
     /// Panics if called while this engine owns a live output stream.
     pub fn render_offline_stereo_block(&mut self, frames: usize) -> Vec<f32> {
-        let Backend::Offline { mixer, commands } = &mut self.backend else {
-            panic!("offline rendering requires an offline engine");
-        };
-        mixer.receive(commands);
-        let mut samples = Vec::with_capacity(frames.saturating_mul(2));
-        for _ in 0..frames {
-            samples.extend_from_slice(&mixer.next_frame());
-        }
+        let local = self
+            .backend
+            .offline_mut()
+            .expect("offline rendering requires an offline engine");
+        let mut samples = vec![0.0; frames.saturating_mul(2)];
+        local.mix_into(&mut samples);
         samples
     }
 
-    pub(super) fn advance_silent_output(&mut self, frames: usize) {
-        if let Backend::Offline { mixer, commands } = &mut self.backend {
-            mixer.receive(commands);
-            for _ in 0..frames {
-                mixer.next_frame();
+    #[cfg(feature = "native")]
+    pub(super) fn advance_silent_output(&mut self, mut frames: usize) {
+        if let Some(local) = self.backend.offline_mut() {
+            let mut block = [0.0; 512];
+            loop {
+                let count = frames.min(block.len() / 2);
+                local.mix_into(&mut block[..count * 2]);
+                frames -= count;
+                if frames == 0 {
+                    break;
+                }
             }
         }
     }
 }
 
+#[cfg(feature = "native")]
 impl AudioCueSink for SpatialAudioEngine {
     fn play(&self, event: &AudioCueEvent, clip: SamplesBuffer<f32>) {
         if let Ok(clip) = Clip::from_buffer(clip) {

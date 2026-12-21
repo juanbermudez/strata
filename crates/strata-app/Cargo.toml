@@ -8,12 +8,19 @@ license.workspace = true
 [features]
 default = ["native", "vector-ui-cpu"]
 native = ["strata-render/native", "dep:winit", "dep:rodio"]
+web = ["strata-render/web", "dep:winit", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys", "dep:js-sys", "dep:web-time"]
 vector-ui-cpu = ["dep:resvg", "dep:usvg", "dep:tiny-skia", "dep:ab_glyph"]
 
 [dependencies]
 strata-core.workspace = true
 strata-render.workspace = true
 strata-ui.workspace = true
+sha2.workspace = true
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+web-time = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 rodio = { workspace = true, optional = true }
 resvg = { workspace = true, optional = true }

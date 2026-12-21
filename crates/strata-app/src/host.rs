@@ -5,17 +5,19 @@ pub use input::*;
 pub use screens::*;
 
 use crate::{SpatialAudioEngine, VectorUiCompositor};
+#[cfg(feature = "native")]
 use std::{
     collections::{BTreeMap, VecDeque},
-    fmt,
-    net::SocketAddr,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
+use std::{fmt, net::SocketAddr, time::Duration};
 use strata_render::{FramePacket, WgpuRenderer};
+use winit::event::MouseScrollDelta;
+#[cfg(feature = "native")]
 use winit::{
     application::ApplicationHandler,
-    event::{DeviceEvent, DeviceId, MouseScrollDelta, WindowEvent},
+    event::{DeviceEvent, DeviceId, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::PhysicalKey,
     window::{CursorGrabMode, Window, WindowId},
@@ -23,6 +25,7 @@ use winit::{
 
 pub const FORBIDDEN_DEV_PORT: u16 = 8742;
 pub const MAX_CATCH_UP_STEPS: u32 = 12;
+#[cfg(feature = "native")]
 const CLEAR_TRIANGLE: [[f32; 3]; 3] = [[0.0; 3]; 3];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -277,7 +280,9 @@ pub trait DesktopAppCallbacks {
     fn on_renderer_reset(&mut self, _renderer: &mut WgpuRenderer) {}
 }
 
+#[cfg(feature = "native")]
 struct LegacyApp<A>(A);
+#[cfg(feature = "native")]
 impl<A: HostApp> DesktopAppCallbacks for LegacyApp<A> {
     fn on_init(
         &mut self,
@@ -304,6 +309,7 @@ impl<A: HostApp> DesktopAppCallbacks for LegacyApp<A> {
     }
 }
 
+#[cfg(feature = "native")]
 struct DesktopHost<A> {
     app: A,
     title: String,
@@ -327,17 +333,20 @@ struct DesktopHost<A> {
     error: Option<String>,
 }
 
+#[cfg(feature = "native")]
 #[derive(Clone, Copy)]
 enum HostMode {
     Desktop,
     Legacy,
 }
 
+#[cfg(feature = "native")]
 enum ButtonPress {
     Consumed,
     Delivered(Option<String>),
 }
 
+#[cfg(feature = "native")]
 impl<A: DesktopAppCallbacks> DesktopHost<A> {
     fn reset_inputs(&mut self) {
         self.held.clear();
@@ -581,6 +590,7 @@ impl<A: DesktopAppCallbacks> DesktopHost<A> {
     }
 }
 
+#[cfg(feature = "native")]
 impl<A: DesktopAppCallbacks> ApplicationHandler for DesktopHost<A> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -686,6 +696,7 @@ impl<A: DesktopAppCallbacks> ApplicationHandler for DesktopHost<A> {
 }
 
 /// Call on the platform main thread. The window and presentation surface are created on resume.
+#[cfg(feature = "native")]
 pub fn run_desktop_app(
     config: AppConfig,
     callbacks: impl DesktopAppCallbacks,
@@ -693,10 +704,12 @@ pub fn run_desktop_app(
     run_native(config, callbacks, HostMode::Desktop)
 }
 
+#[cfg(feature = "native")]
 pub fn run_window(config: AppConfig, app: impl HostApp) -> Result<(), String> {
     run_native(config, LegacyApp(app), HostMode::Legacy)
 }
 
+#[cfg(feature = "native")]
 fn run_native(
     config: AppConfig,
     app: impl DesktopAppCallbacks,
