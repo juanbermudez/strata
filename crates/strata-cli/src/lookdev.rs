@@ -1,3 +1,17 @@
+mod fixture;
+mod geometry_checks;
+#[cfg(target_os = "macos")]
+mod kernel;
+mod masks;
+#[cfg(target_os = "macos")]
+mod metal;
+mod metrics;
+mod render;
+mod stress;
+mod strict;
+
+pub use strict::strict;
+
 use crate::stage::*;
 use glam::{Mat4, Quat, Vec2, Vec3};
 use image::{imageops, Rgba, RgbaImage};
@@ -269,9 +283,8 @@ pub fn run(mut args: &[&str]) -> Result<(), String> {
         mut reference,
         mut interior,
         mut debug_albedo,
-        mut gate_strict,
         mut tonemap,
-    ) = (None, None, None, None, false, false, false, None);
+    ) = (None, None, None, None, false, false, None);
     while !args.is_empty() {
         args = match args {
             ["--out", p, rest @ ..] if output.is_none() => {
@@ -295,7 +308,11 @@ pub fn run(mut args: &[&str]) -> Result<(), String> {
                     "aces" => TonemapMode::Aces,
                     "agx" => TonemapMode::Agx,
                     "agx-punchy" | "agx_punchy" => TonemapMode::AgxPunchy,
-                    _ => return Err(format!("unknown tonemap mode {mode} (expected aces|agx|agx-punchy)")),
+                    _ => {
+                        return Err(format!(
+                            "unknown tonemap mode {mode} (expected aces|agx|agx-punchy)"
+                        ))
+                    }
                 });
                 rest
             }
@@ -307,15 +324,8 @@ pub fn run(mut args: &[&str]) -> Result<(), String> {
                 debug_albedo = true;
                 rest
             }
-            ["--gate-strict", rest @ ..] if !gate_strict => {
-                gate_strict = true;
-                rest
-            }
             _ => return Err(crate::USAGE.into()),
         }
-    }
-    if gate_strict {
-        return Err("UNIMPLEMENTED: lookdev --gate-strict".into());
     }
     let path = output.ok_or("missing --out")?;
     let mut stage = Stage::open()?;

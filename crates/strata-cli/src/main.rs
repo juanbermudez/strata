@@ -197,12 +197,21 @@ fn init(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", manifest.display()))
 }
 
-fn main() -> Result<(), String> {
+fn main() -> Result<std::process::ExitCode, String> {
+    use std::process::ExitCode;
     let args: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["verify"] => verify(),
         ["vfx-lab", rest @ ..] => vfx_lab::run(rest),
+        ["lookdev", rest @ ..] if rest.contains(&"--gate-strict") => {
+            use strata_spec::qa::QaStatusV1;
+            return Ok(match lookdev::strict(rest)? {
+                QaStatusV1::Pass => ExitCode::SUCCESS,
+                QaStatusV1::Fail => ExitCode::FAILURE,
+                QaStatusV1::Hold => ExitCode::from(2),
+            });
+        }
         ["lookdev", rest @ ..] => lookdev::run(rest),
         ["import", rest @ ..] => import::run(rest),
         ["cook", rest @ ..] => cook::run(rest),
@@ -229,5 +238,6 @@ fn main() -> Result<(), String> {
             Ok(())
         }
         _ => Err(USAGE.into()),
-    }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
