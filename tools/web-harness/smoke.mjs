@@ -1,32 +1,27 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { parseArgs } from "node:util";
-import config from "./playwright.config.mjs";
+import { withChrome } from "./cdp_driver.mjs";
+import { serveBundle } from "./serve_bundle.mjs";
 
-async function runCell(browser, route, measure) {
-  if (browser === "safari") {
-    throw new Error("Safari requires a safaridriver session with Remote Automation enabled");
+export async function runCell(browser, route, measure) {
+  if (browser === "firefox") {
+    return { hold: true, reason: "Firefox is not installed on host (G1.1 disposition)" };
   }
-  const project = config.projects.find(p => p.name === browser);
-  if (!project) throw new Error(`Unsupported browser ${browser}`);
-  const { browserName, channel } = project.use;
-  const playwright = await import("playwright");
-  const engine = await playwright[browserName].launch({ channel, timeout: config.timeout });
+  if (browser === "safari") {
+    return { hold: true, reason: "Safari requires safaridriver with Remote Automation enabled (G1.1 disposition)" };
+  }
+  if (browser !== "chrome") throw new Error("Unsupported browser " + browser);
+  const { STRATA_WEB_BUNDLE_DIR: dir, STRATA_WEB_URL: base } = process.env;
+  const server = dir || !base ? await serveBundle(dir || undefined) : null;
   try {
-    const page = await engine.newPage(config.use);
-    page.setDefaultTimeout(config.timeout);
-    await page.addInitScript(() => {
-      if (!window.GPUQueue) return;
-      GPUQueue.prototype.onSubmittedWorkDone = () => {
-        window.__strataTrace.on_submitted_work_done++;
-        throw new Error("GPU queue completion request blocked");
-      };
-    });
-    const url = new URL(config.use.baseURL);
+    const url = new URL(server?.url ?? base);
     url.hash = route;
-    return await measure(page, url.href);
+    const result = await withChrome(server?.receipts, page => measure(page, url.href));
+    if (result.consoleErrors.length) return { ...result, ok: false, hold: false, reason: "CDP reported errors" };
+    return result;
   } finally {
-    await engine.close();
+    await server?.close();
   }
 }
 
@@ -41,7 +36,11 @@ async function smoke(page, url) {
   await navigate(page, url);
   return page.evaluate(() => {
     const { timer_source, format, on_submitted_work_done } = window.__strataTrace;
-    return { ok: on_submitted_work_done === 0, timer_source, format, on_submitted_work_done };
+    const result = { ok: on_submitted_work_done === 0, timer_source, format, on_submitted_work_done };
+    if (result.ok && performance.memory === undefined) {
+      return { ...result, ok: false, hold: true, reason: "performance.memory is unavailable" };
+    }
+    return result;
   });
 }
 
@@ -49,6 +48,10 @@ function list(value) {
   const items = value.split(",").map(item => item.trim());
   if (items.includes("")) throw new Error("Empty browser or route");
   return items;
+}
+
+export function cellStatus(result) {
+  return result.hold ? "HOLD" : result.ok ? "PASS" : "FAIL";
 }
 
 export async function runMatrix(defaultRoutes, measure) {
@@ -63,9 +66,9 @@ export async function runMatrix(defaultRoutes, measure) {
     for (const route of routes) {
       try {
         const result = await runCell(browser, route, measure);
-        matrix.push({ browser, route, status: result.ok ? "PASS" : "FAIL", ...result });
+        matrix.push({ browser, route, ...result, status: cellStatus(result) });
       } catch (error) {
-        matrix.push({ browser, route, status: "HOLD", timer_source: null, reason: error.message });
+        matrix.push({ browser, route, status: "FAIL", timer_source: null, reason: error.message });
       }
     }
   }
