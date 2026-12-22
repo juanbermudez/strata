@@ -11,45 +11,54 @@ async function waitForEvidence(page, condition) {
   }
 }
 
-export async function coldRoute(page, url) {
+// Retain the response-event adapter for other browser runners.
+function responseSnapshot(page) {
   const responses = new Map();
   page.on("response", response => {
     const key = response.url();
     if (!responses.has(key)) responses.set(key, []);
     responses.get(key).push(response);
   });
-  await navigate(page, url);
-  await page.locator("canvas").click();
-  await waitForEvidence(page, () => window.__strataTrace.firstInputFate);
-  const { manifest, transfers, firstInputFate, timeOrigin } = await page.evaluate(() => {
-    const { manifest, transfers, firstInputFate } = window.__strataTrace;
-    return { manifest, transfers, firstInputFate, timeOrigin: performance.timeOrigin };
-  });
-
-  // Match one response per occurrence. Use encoded network sizes for budgets,
-  // decoded product bytes for identity, and exclude recovery requests.
-  for (const row of transfers) {
-    const response = responses.get(row.url)?.shift();
-    if (!response?.ok()) {
-      row.sha256 = null;
-      continue;
+  return async (transfers, cutoff) => {
+    // Match one response per occurrence. Use encoded network sizes for budgets,
+    // decoded product bytes for identity, and exclude recovery requests.
+    for (const row of transfers) {
+      const response = responses.get(row.url)?.shift();
+      if (!response?.ok()) {
+        row.sha256 = null;
+        continue;
+      }
+      const body = await response.body();
+      const sizes = await response.request().sizes();
+      row.sha256 = createHash("sha256").update(body).digest("hex");
+      row.transferBytes = sizes.responseBodySize;
+      row.contentEncoding = response.headers?.()["content-encoding"] ?? "identity";
+      row.framingBytes = sizes.requestHeadersSize + sizes.responseHeadersSize;
     }
-    const body = await response.body();
-    const sizes = await response.request().sizes();
-    row.sha256 = createHash("sha256").update(body).digest("hex");
-    row.transferBytes = sizes.responseBodySize;
-    row.framingBytes = sizes.requestHeadersSize + sizes.responseHeadersSize;
-  }
-  // Resource Timing can drop entries when its buffer fills.
-  for (const remaining of responses.values()) {
-    for (const response of remaining) {
-      const { startTime, responseEnd } = response.request().timing();
-      if (firstInputFate && responseEnd >= 0 && startTime + responseEnd <= timeOrigin + firstInputFate.elapsedMs) {
-        throw new Error(`Incomplete transfer snapshot: ${response.url()}`);
+    // Resource Timing can drop entries when its buffer fills.
+    for (const remaining of responses.values()) {
+      for (const response of remaining) {
+        const { startTime, responseEnd } = response.request().timing();
+        if (responseEnd >= 0 && startTime + responseEnd <= cutoff) {
+          throw new Error(`Incomplete transfer snapshot: ${response.url()}`);
+        }
       }
     }
-  }
+  };
+}
 
+export async function coldRoute(page, url) {
+  const snapshot = page.snapshot ?? responseSnapshot(page);
+  await navigate(page, url);
+  if (page.clickCanvas) await page.clickCanvas();
+  else await page.locator("canvas").click();
+  await waitForEvidence(page, () => window.__strataTrace.firstInputFate);
+  const { manifest, transfers, firstInputFate, initialFormat, timeOrigin } = await page.evaluate(() => {
+    const { manifest, transfers, firstInputFate, format } = window.__strataTrace;
+    return { manifest, transfers, firstInputFate, initialFormat: format, timeOrigin: performance.timeOrigin };
+  });
+
+  await snapshot(transfers, timeOrigin + firstInputFate?.elapsedMs);
   await page.evaluate(() => window.__strataTrace.forceLoss());
   await waitForEvidence(page, () => {
     const trace = window.__strataTrace;
@@ -59,10 +68,10 @@ export async function coldRoute(page, url) {
     const { timer_source, format, loss, error, peak_gpu_bytes, wasm_heap_bytes,
       js_heap_bytes, on_submitted_work_done } = window.__strataTrace;
     return { timer_source, format, loss, error, peak_gpu_bytes, wasm_heap_bytes,
-      js_heap_bytes, on_submitted_work_done };
+      js_heap_bytes, on_submitted_work_done, memoryUnavailable: performance.memory === undefined };
   });
   return {
-    timer_source: trace.timer_source, format: trace.format, error: trace.error,
+    timer_source: trace.timer_source, initialFormat, format: trace.format, error: trace.error,
     ...evaluateColdRouteLedger({ ...trace, transfers, firstInputFate, lossCheck: true }, manifest),
   };
 }

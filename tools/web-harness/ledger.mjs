@@ -27,7 +27,7 @@ function validFate(fate) {
     && (nonempty(fate.action) || count(fate.action));
 }
 
-// The route index extends lock entries with URL, category and encoded wireBytes
+// Product SHA-256 covers decoded response bytes. wireBytes counts the encoded body
 // for every variant. Identical bytes count once in the union, once per request on wire.
 function indexManifest(manifest, errors) {
   const byUrl = new Map();
@@ -46,7 +46,7 @@ function indexManifest(manifest, errors) {
     } else {
       sizes.set(digest, wireBytes);
     }
-    byUrl.set(url, { category, product, digest });
+    byUrl.set(url, { category, product, digest, wireBytes });
   }
   return { byUrl, union: [...sizes.values()].reduce((a, b) => a + b, 0) };
 }
@@ -64,6 +64,8 @@ export function evaluateColdRouteLedger(trace, manifest) {
     const joined = asset && asset.category === category
       && (sha256 === undefined || sha256 === asset.digest);
     if (!joined) errors.add("digest_join_mismatch");
+    if (manifest?.contentEncoding && (row?.contentEncoding !== manifest.contentEncoding
+        || transferBytes !== asset?.wireBytes)) errors.add("wire_mismatch");
     if (!Object.hasOwn(ROW_CAPS, category) || !count(transferBytes) || !count(framingBytes)) {
       errors.add("invalid_transfer");
     } else {
@@ -78,7 +80,11 @@ export function evaluateColdRouteLedger(trace, manifest) {
   for (const key of ["peak_gpu_bytes", "wasm_heap_bytes", "js_heap_bytes"]) {
     bytes[key] = trace[key];
   }
+  const missingMemory = trace.memoryUnavailable === true && trace.js_heap_bytes === undefined;
+  if (missingMemory) bytes.js_heap_bytes = null;
+  if (trace.error) errors.add("host_error");
   for (const [key, size] of Object.entries(bytes)) {
+    if (key === "js_heap_bytes" && missingMemory) continue;
     if (!count(size)) errors.add(`invalid_${key}`);
     else if (key !== "wasm_brotli" && size > CAPS[key]) errors.add(key);
   }
@@ -98,7 +104,8 @@ export function evaluateColdRouteLedger(trace, manifest) {
     if (loss?.formatsReselected !== true) errors.add("missing_format_reselection");
   }
   return {
-    ok: errors.size === 0, errors: [...errors], bytes, wasmExcess, nonWasmCut,
+    ...(missingMemory && !errors.size ? { hold: true, reason: "performance.memory is unavailable" } : {}),
+    ok: !missingMemory && errors.size === 0, errors: [...errors], bytes, wasmExcess, nonWasmCut,
     transfers, firstInputFate: trace.firstInputFate ?? null,
     on_submitted_work_done: trace.on_submitted_work_done,
     lossCheck: Boolean(trace.lossCheck), loss: trace.loss,

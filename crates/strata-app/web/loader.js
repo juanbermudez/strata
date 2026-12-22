@@ -22,12 +22,13 @@ const trace = window.__strataTrace = {
     const elapsedMs = performance.now();
     const entries = [...performance.getEntriesByType("navigation"),
       ...performance.getEntriesByType("resource")];
-    trace.transfers = entries.filter(entry => entry.responseEnd <= elapsedMs).map(entry => {
+    trace.transfers = entries.filter(entry => entry.responseEnd > 0 && entry.responseEnd <= elapsedMs
+      && /^https?:/.test(entry.name)).map(entry => {
       const url = entry.name.split("#")[0];
       return {
         url, category: trace.manifest.assets.find(asset => asset.url === url)?.category,
+        // CDP supplies actual header lengths and confirms the encoded size.
         transferBytes: entry.encodedBodySize,
-        framingBytes: entry.transferSize - entry.encodedBodySize,
       };
     });
     trace.firstInputFate = { tick, elapsedMs, action, fateOrdinal };
@@ -44,12 +45,16 @@ async function readManifest() {
   const response = await fetch("./manifest.json");
   if (!response.ok) throw new Error(`Manifest HTTP ${response.status}`);
   const manifest = await response.json();
-  for (const asset of manifest.assets) asset.url = new URL(asset.url, response.url).href;
+  for (const asset of manifest.assets) {
+    // A directory request serves index.html without a redirect.
+    asset.url = asset.url === "index.html" ? location.href.split("#")[0] : new URL(asset.url, response.url).href;
+  }
   // The index cannot contain its own digest. The server supplies its lock ID separately.
   const product = response.headers.get("X-Strata-Product");
   manifest.assets.push({
     url: response.url, category: "html_css_js", asset_id: product?.split("@")[0], product,
-    wireBytes: performance.getEntriesByName(response.url).at(-1)?.encodedBodySize,
+    wireBytes: response.headers.has("Content-Length") ? Number(response.headers.get("Content-Length"))
+      : performance.getEntriesByName(response.url).at(-1)?.encodedBodySize,
   });
   return manifest;
 }
@@ -64,7 +69,7 @@ function fail(error) {
 async function boot() {
   const surface = canvas.getContext("webgpu");
   if (!surface || !navigator.gpu) throw new Error("This device requires WebGPU support.");
-  const [{ instance }, manifest] = await Promise.all([
+  const [{ instance, module }, manifest] = await Promise.all([
     WebAssembly.instantiateStreaming(fetch("./strata.wasm"), host?.imports ?? {}),
     readManifest(),
   ]);
@@ -73,10 +78,13 @@ async function boot() {
   async function connect(recovering) {
     const gen = ++generation;
     const adapter = await navigator.gpu.requestAdapter();
+    if (gen !== generation) return;
     if (!adapter) throw new Error("No WebGPU adapter available");
     const variants = ["texture-compression-bc", "texture-compression-astc"];
     const requiredFeatures = route === "empty" ? [] : variants.filter(f => adapter.features.has(f));
-    device = await adapter.requestDevice({ requiredFeatures });
+    const active = await adapter.requestDevice({ requiredFeatures });
+    if (gen !== generation) return active.destroy();
+    device = active;
     bridge.attach(device, gen, event => {
       trace.ready = false;
       trace.loss = { forced: trace.loss.forced, observed: true, reason: event.reason };
@@ -84,7 +92,7 @@ async function boot() {
     });
     const format = device.features.has(variants[0]) ? "Bc"
       : device.features.has(variants[1]) ? "Astc" : "Raw256";
-    const context = { instance, manifest, route, surface, device, format, gen, trace };
+    const context = { instance, module, manifest, route, surface, device, format, gen, trace };
     if (recovering) {
       trace.loss.formatsReselected = true;
       if (!host?.restore) throw new Error("Missing renderer restore hook");
