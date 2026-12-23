@@ -1003,7 +1003,7 @@ impl RevisionHistory {
 
     pub fn entry(&self, rev: RevisionId) -> Result<&RevisionEntry, HistoryError> {
         self.entries
-            .get(rev.0 as usize)
+            .get(usize::try_from(rev.0).unwrap_or(usize::MAX))
             .ok_or(HistoryError::UnknownRevision(rev))
     }
 
@@ -1094,6 +1094,85 @@ impl RevisionHistory {
         Ok(self.push(&format!("revert to {target}"), doc, programs, ops))
     }
 
+    /// Undoes one revision while preserving subsequent independent changes.
+    pub fn invert_revision(&mut self, target: RevisionId) -> Result<PatchOutcome, PatchRejection> {
+        let head = self.head();
+        let reject = |detail| PatchRejection {
+            head,
+            errors: vec![SceneError::new(
+                SceneErrorKind::StaleRevision,
+                None,
+                String::new(),
+                detail,
+            )],
+        };
+        let entry = self
+            .entry(target)
+            .map_err(|_| reject(format!("unknown revision {target}")))?;
+        let parent = entry
+            .parent
+            .ok_or_else(|| reject(format!("revision {target} has no parent")))?;
+        let before = &self.entry(parent).expect("revision parent exists").doc;
+        let after = &entry.doc;
+        let inverse = diff_docs(after, before);
+        let parts: BTreeSet<_> = inverse.iter().map(revision_part).collect();
+        let mut prev = after;
+        for later in &self.entries[target.0 as usize + 1..] {
+            let next = &later.doc;
+            for op in diff_docs(prev, next) {
+                let (key, part) = revision_part(&op);
+                let overlaps = parts.contains(&(key, part))
+                    || (key.is_some()
+                        && (parts.contains(&(key, None))
+                            || (part.is_none() && parts.iter().any(|(k, _)| *k == key))));
+                if overlaps {
+                    return Err(reject(format!(
+                        "revision {} overlaps revision {target} at {key:?} {part:?}",
+                        later.rev
+                    )));
+                }
+            }
+            for (field, changed, later_changed) in [
+                (
+                    "version",
+                    before.version != after.version,
+                    prev.version != next.version,
+                ),
+                ("name", before.name != after.name, prev.name != next.name),
+                ("seed", before.seed != after.seed, prev.seed != next.seed),
+                (
+                    "actions",
+                    before.actions != after.actions,
+                    prev.actions != next.actions,
+                ),
+            ] {
+                if changed && later_changed {
+                    return Err(reject(format!(
+                        "revision {} overlaps revision {target} at {field}",
+                        later.rev
+                    )));
+                }
+            }
+            prev = next;
+        }
+        let mut doc = apply_ops(self.head_doc(), &inverse)
+            .map_err(|errors| PatchRejection { head, errors })?;
+        if before.version != after.version {
+            doc.version = before.version;
+        }
+        if before.name != after.name {
+            doc.name = before.name.clone();
+        }
+        if before.seed != after.seed {
+            doc.seed = before.seed;
+        }
+        if before.actions != after.actions {
+            doc.actions = before.actions.clone();
+        }
+        let programs = validate_doc(&doc).map_err(|errors| PatchRejection { head, errors })?;
+        Ok(self.push(&format!("invert {target}"), doc, programs, inverse))
+    }
+
     /// Net typed ops between two revisions.
     pub fn diff_revisions(
         &self,
@@ -1111,4 +1190,17 @@ pub fn touched_keys(a: &SceneDoc, b: &SceneDoc) -> Vec<String> {
         .filter(|k| a.entities.get(*k) != b.entities.get(*k))
         .cloned()
         .collect()
+}
+
+fn revision_part(op: &ScenePatchOp) -> (Option<&str>, Option<&str>) {
+    match op {
+        ScenePatchOp::AddEntity { id, .. } | ScenePatchOp::RemoveEntity { id, .. } => {
+            (Some(id), None)
+        }
+        ScenePatchOp::SetComponent { id, component, .. }
+        | ScenePatchOp::RemoveComponent { id, component } => (Some(id), Some(component)),
+        ScenePatchOp::Reparent { id, .. } => (Some(id), Some("parent")),
+        ScenePatchOp::AttachBehavior { id, .. } => (Some(id), Some("behavior")),
+        ScenePatchOp::DefineBehavior { name, .. } => (None, Some(name)),
+    }
 }
