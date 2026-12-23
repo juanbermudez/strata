@@ -2103,7 +2103,6 @@ mod metal {
             let load_before = load();
             for first in (0..WARM + FRAMES).step_by(BATCH) {
                 let count = BATCH.min(WARM + FRAMES - first);
-                let mut frames = Vec::with_capacity(count);
                 for i in 0..count {
                     let mut enc = self.d.create_command_encoder(&Default::default());
                     self.studio.encode(
@@ -2115,10 +2114,11 @@ mod metal {
                         reverse,
                         false,
                     );
-                    frames.push(enc.finish());
+                    self.q.submit([enc.finish()]);
+                    while !self.d.poll(g::Maintain::Poll).is_queue_empty() {
+                        std::hint::spin_loop();
+                    }
                 }
-                let rendered = self.q.submit(frames);
-                self.d.poll(g::Maintain::WaitForSubmissionIndex(rendered));
 
                 let query_count = QUERIES * count as u32;
                 let size = u64::from(query_count) * 8;
