@@ -8,7 +8,7 @@ use crate::{
     diff_worlds,
     presentation::{presentation_digest, PresentationState},
     scene::{validate_doc, SceneDoc},
-    FieldDivergence, StepFault, TickInputs, World, WorldSnapshot,
+    FieldDivergence, StepFault, TickInputs, TickReport, World, WorldSnapshot,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,7 +43,8 @@ pub struct Mismatch {
     pub tick: u64,
     pub expected: u64,
     pub actual: u64,
-    /// Exact fields that differ from the next recorded keyframe.
+    /// Exact fields at the mismatch when a reference is available. Otherwise,
+    /// fields at the next keyframe or a hash witness for transient divergence.
     pub divergences: Vec<FieldDivergence>,
 }
 
@@ -54,6 +55,7 @@ pub struct SegmentVerdict {
     pub to_tick: u64,
     pub ok: bool,
     pub mismatch: Option<Mismatch>,
+    pub work_mismatch: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,11 +70,28 @@ impl ReplayVerdict {
     pub fn from_segments(ticks: u64, segments: &[SegmentVerdict]) -> Self {
         let first_mismatch = segments.iter().find_map(|s| s.mismatch.clone());
         Self {
-            ok: first_mismatch.is_none(),
+            ok: segments.iter().all(|s| s.ok),
             ticks,
             first_mismatch,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkMismatch {
+    pub tick: u64,
+    pub expected: u64,
+    pub actual: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkCheckOutcome {
+    pub ok: bool,
+    pub ticks: u64,
+    pub first_mismatch: Option<Mismatch>,
+    /// Absent when work was unchecked or the recording lacks enough samples.
+    pub work_ok: Option<bool>,
+    pub first_work_mismatch: Option<WorkMismatch>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,6 +111,8 @@ pub struct ReplayTape {
     frames: Vec<TickInputs>,
     hashes: Vec<u64>,
     keyframes: Vec<WorldSnapshot>,
+    work_at_keyframe: Vec<Option<u64>>,
+    cumulative_work: Option<u64>,
     presentation_keyframes: Vec<PresentationKeyframe>,
 }
 
@@ -105,29 +126,85 @@ impl ReplayTape {
             frames: Vec::new(),
             hashes: alloc::vec![world.state_hash()],
             keyframes: alloc::vec![world.snapshot()],
+            work_at_keyframe: alloc::vec![Some(0)],
+            cumulative_work: Some(0),
             presentation_keyframes: Vec::new(),
         }
     }
 
-    /// Records one step: the inputs and the world after the step.
+    /// Records one step without a work sample. Subsequent cumulative totals
+    /// are unknown because a tick's work cannot be recovered from its world.
     pub fn record(&mut self, inputs: &TickInputs, after: &World) {
+        self.cumulative_work = None;
+        self.record_frame(inputs, after, after.state_hash());
+    }
+
+    /// Records one step, reusing the hash when the report includes it.
+    pub fn record_step(&mut self, inputs: &TickInputs, after: &World, report: &TickReport) {
+        self.record_step_with_fuel(inputs, after, report, 0);
+    }
+
+    /// Records the step's deterministic work, including externally measured guest fuel.
+    pub fn record_step_with_fuel(
+        &mut self,
+        inputs: &TickInputs,
+        after: &World,
+        report: &TickReport,
+        guest_fuel: u64,
+    ) {
+        self.cumulative_work = self.cumulative_work.map(|work| {
+            work.saturating_add(phase_work(report))
+                .saturating_add(guest_fuel)
+        });
+        let hash = if report.state_hash == 0 {
+            after.state_hash()
+        } else {
+            report.state_hash
+        };
+        self.record_frame(inputs, after, hash);
+    }
+
+    fn record_frame(&mut self, inputs: &TickInputs, after: &World, hash: u64) {
         self.frames.push(inputs.clone());
-        self.hashes.push(after.state_hash());
+        self.hashes.push(hash);
         if after.tick() % self.keyframe_every == 0 {
-            self.keyframes.push(after.snapshot());
+            self.push_keyframe(after, hash);
         }
     }
 
-    /// Records one step along with its `TickReport` for downstream hash reuse and work tracking.
-    pub fn record_step(&mut self, inputs: &TickInputs, after: &World, _report: &crate::TickReport) {
-        self.record(inputs, after);
+    fn push_keyframe(&mut self, world: &World, hash: u64) {
+        self.keyframes.push(WorldSnapshot {
+            world: world.clone(),
+            hash,
+        });
+        self.work_at_keyframe.push(self.cumulative_work);
     }
 
     /// Adds a closing keyframe so the last segment can locate divergences.
     pub fn finish(&mut self, last: &World) {
         if self.keyframes.last().map(WorldSnapshot::tick) != Some(last.tick()) {
-            self.keyframes.push(last.snapshot());
+            self.push_keyframe(last, last.state_hash());
         }
+    }
+
+    /// Cumulative work samples in keyframe order, with unknown totals marked absent.
+    pub fn work_at_keyframe(&self) -> &[Option<u64>] {
+        &self.work_at_keyframe
+    }
+
+    /// Supplies or replaces an independently measured cumulative sample at a keyframe.
+    pub fn record_work_sample(&mut self, tick: u64, work: u64) -> bool {
+        let Ok(i) = self
+            .keyframes
+            .binary_search_by_key(&tick, WorldSnapshot::tick)
+        else {
+            return false;
+        };
+        if tick == 0 {
+            return work == 0;
+        }
+        self.work_at_keyframe[i] = Some(work);
+        true
     }
 
     /// Records presentation state at `tick`, replacing any previous entry at that tick.
@@ -212,10 +289,10 @@ impl ReplayTape {
         while world.tick() < to {
             let t = world.tick();
             let frame = &self.frames[t as usize];
-            world
+            let report = world
                 .step(frame)
                 .map_err(|fault| ReplayError::Step { tick: t, fault })?;
-            let actual = world.state_hash();
+            let actual = report.state_hash;
             let expected = self.hashes[t as usize + 1];
             if actual != expected {
                 return Err(ReplayError::Desync {
@@ -293,91 +370,233 @@ impl ReplayTape {
         self.seek_with_stats(tick).map(|(world, _)| world)
     }
 
-    /// Re-runs segment `i` from its keyframe (segment 0 from a fresh
-    /// instantiation) to the next keyframe, checking every tick hash.
+    /// Re-runs a segment from its starting keyframe, checking every tick hash.
     pub fn verify_segment(&self, i: usize) -> SegmentVerdict {
-        let from = self.keyframes.get(i).map_or(0, WorldSnapshot::tick);
-        let to = self
-            .keyframes
-            .get(i + 1)
-            .map_or(self.end_tick(), WorldSnapshot::tick);
+        self.verify_segment_with_work(i, false)
+    }
+
+    /// Optionally compares recorded work against work performed by the world
+    /// replay. The replay executes world steps and consumes no external guest fuel.
+    pub fn verify_segment_with_work(&self, i: usize, check_work: bool) -> SegmentVerdict {
+        self.verify_segment_inner(i, check_work, self, |_| None)
+    }
+
+    /// Compares a segment to a reference recording and reconstructs its first
+    /// mismatching tick from the reference keyframe.
+    pub fn verify_segment_against(&self, i: usize, reference: &ReplayTape) -> SegmentVerdict {
+        self.verify_segment_inner(i, false, reference, |tick| {
+            let from = self.keyframes[i].tick();
+            let key = &reference.keyframes[reference.nearest_keyframe_index(from)];
+            let mut world = key.to_world();
+            reference.run(&mut world, tick).ok()?;
+            Some(WorldSnapshot {
+                world,
+                hash: reference.hash_at(tick)?,
+            })
+        })
+    }
+
+    /// Uses an exact recorded snapshot when one is available at the first bad tick.
+    pub fn verify_segment_with_snapshots(
+        &self,
+        i: usize,
+        snapshot_at: impl Fn(u64) -> Option<WorldSnapshot>,
+    ) -> SegmentVerdict {
+        self.verify_segment_inner(i, false, self, snapshot_at)
+    }
+
+    fn verify_segment_inner(
+        &self,
+        i: usize,
+        check_work: bool,
+        reference: &ReplayTape,
+        snapshot_at: impl Fn(u64) -> Option<WorldSnapshot>,
+    ) -> SegmentVerdict {
+        let from = self.keyframes[i].tick();
+        let next = self.keyframes.get(i + 1);
+        let to = next.map_or(self.end_tick(), WorldSnapshot::tick);
         let mut verdict = SegmentVerdict {
             segment: i,
             from_tick: from,
             to_tick: to,
             ok: true,
             mismatch: None,
+            work_mismatch: None,
         };
         let start = if i == 0 {
             self.instantiate()
         } else {
             Ok(self.keyframes[i].to_world())
         };
+        let expected = reference.hash_at(from).unwrap_or_default();
         let mut world = match start {
             Ok(w) => w,
             Err(_) => {
                 verdict.ok = false;
                 verdict.mismatch = Some(Mismatch {
                     tick: from,
-                    expected: self.hashes[from as usize],
+                    expected,
                     actual: 0,
                     divergences: Vec::new(),
                 });
                 return verdict;
             }
         };
-        if world.state_hash() != self.hashes[from as usize] {
+        let actual = if i == 0 {
+            world.state_hash()
+        } else {
+            self.keyframes[i].state_hash()
+        };
+        if Some(actual) != reference.hash_at(from) {
             verdict.ok = false;
             verdict.mismatch = Some(Mismatch {
                 tick: from,
-                expected: self.hashes[from as usize],
-                actual: world.state_hash(),
-                divergences: diff_worlds(&world, &self.keyframes[i]),
+                expected,
+                actual,
+                divergences: snapshot_at(from)
+                    .filter(|s| s.tick() == from && s.state_hash() == expected)
+                    .map_or_else(
+                        || diff_worlds(&world, &self.keyframes[i]),
+                        |s| diff_worlds(&world, s),
+                    ),
             });
             return verdict;
         }
+
+        let mut work = if check_work {
+            self.work_at_keyframe[i]
+        } else {
+            None
+        };
         while world.tick() < to {
             let t = world.tick();
-            if let Err(fault) = world.step(&self.frames[t as usize]) {
+            let expected_hash = reference.hash_at(t + 1);
+            let expected = expected_hash.unwrap_or_default();
+            let report = match world.step(&self.frames[t as usize]) {
+                Ok(report) => report,
+                Err(fault) => {
+                    verdict.ok = false;
+                    let mismatch = verdict.mismatch.get_or_insert_with(|| Mismatch {
+                        tick: t,
+                        expected,
+                        actual: 0,
+                        divergences: alloc::vec![FieldDivergence {
+                            entity: None,
+                            key: None,
+                            component: "world",
+                            field: "step_fault".into(),
+                            left: alloc::format!("{fault:?}"),
+                            right: "ok".into(),
+                        }],
+                    });
+                    add_hash_witness(mismatch);
+                    return verdict;
+                }
+            };
+            work = work.map(|total| total.saturating_add(phase_work(&report)));
+            let actual = report.state_hash;
+            if Some(actual) != expected_hash && verdict.mismatch.is_none() {
                 verdict.ok = false;
-                verdict.mismatch = Some(Mismatch {
-                    tick: t,
-                    expected: self.hashes[t as usize + 1],
-                    actual: 0,
-                    divergences: alloc::vec![FieldDivergence {
-                        entity: None,
-                        key: None,
-                        component: "world",
-                        field: "step_fault".into(),
-                        left: alloc::format!("{fault:?}"),
-                        right: "ok".into(),
-                    }],
-                });
-                return verdict;
-            }
-            let actual = world.state_hash();
-            let expected = self.hashes[t as usize + 1];
-            if actual != expected && verdict.mismatch.is_none() {
-                verdict.ok = false;
-                verdict.mismatch = Some(Mismatch {
+                let mut mismatch = Mismatch {
                     tick: t + 1,
                     expected,
                     actual,
                     divergences: Vec::new(),
-                });
+                };
+                if let Some(snapshot) = snapshot_at(mismatch.tick)
+                    .filter(|s| s.tick() == mismatch.tick && Some(s.state_hash()) == expected_hash)
+                {
+                    mismatch.divergences = diff_worlds(&world, snapshot);
+                    add_hash_witness(&mut mismatch);
+                    verdict.mismatch = Some(mismatch);
+                    return verdict;
+                }
+                verdict.mismatch = Some(mismatch);
             }
         }
-        if let (Some(m), Some(next)) = (verdict.mismatch.as_mut(), self.keyframes.get(i + 1)) {
-            m.divergences = diff_worlds(&world, next);
+        if let Some(m) = verdict.mismatch.as_mut() {
+            if let Some(next) = next.filter(|s| Some(s.state_hash()) == reference.hash_at(to)) {
+                m.divergences = diff_worlds(&world, next);
+            }
+            add_hash_witness(m);
+        }
+        if let (Some(actual), Some(Some(expected))) = (work, self.work_at_keyframe.get(i + 1)) {
+            if *expected != actual {
+                verdict.ok = false;
+                verdict.work_mismatch = Some((*expected, actual));
+            }
         }
         verdict
     }
 
     /// Serial verification over every segment.
     pub fn verify(&self) -> ReplayVerdict {
-        let segments: Vec<SegmentVerdict> = (0..self.segment_count())
-            .map(|i| self.verify_segment(i))
-            .collect();
+        self.fold_segments(|i| self.verify_segment(i))
+    }
+
+    /// Serial verification against a reference, stopping at the first mismatch.
+    pub fn verify_against(&self, reference: &ReplayTape) -> ReplayVerdict {
+        let first_mismatch = (0..self.segment_count())
+            .find_map(|i| self.verify_segment_against(i, reference).mismatch);
+        ReplayVerdict {
+            ok: first_mismatch.is_none(),
+            ticks: self.end_tick(),
+            first_mismatch,
+        }
+    }
+
+    fn fold_segments(&self, verify: impl Fn(usize) -> SegmentVerdict) -> ReplayVerdict {
+        let segments: Vec<_> = (0..self.segment_count()).map(verify).collect();
         ReplayVerdict::from_segments(self.end_tick(), &segments)
+    }
+
+    /// Checks the recorded hashes and optionally the cumulative work at each keyframe.
+    pub fn verify_with_work(&self, check_work: bool) -> WorkCheckOutcome {
+        let segments: Vec<_> = (0..self.segment_count())
+            .map(|i| self.verify_segment_with_work(i, check_work))
+            .collect();
+        let first_work_mismatch = segments.iter().find_map(|s| {
+            s.work_mismatch.map(|(expected, actual)| WorkMismatch {
+                tick: s.to_tick,
+                expected,
+                actual,
+            })
+        });
+        let hashes = ReplayVerdict::from_segments(self.end_tick(), &segments);
+        let work_ok = if first_work_mismatch.is_some() {
+            Some(false)
+        } else if check_work
+            && hashes.ok
+            && self.keyframes.last().map(WorldSnapshot::tick) == Some(self.end_tick())
+            && self.work_at_keyframe.iter().all(Option::is_some)
+        {
+            Some(true)
+        } else {
+            None
+        };
+        WorkCheckOutcome {
+            ok: hashes.ok,
+            ticks: hashes.ticks,
+            first_mismatch: hashes.first_mismatch,
+            work_ok,
+            first_work_mismatch,
+        }
+    }
+}
+
+fn phase_work(report: &TickReport) -> u64 {
+    report.profile.phase_units.into_iter().map(u64::from).sum()
+}
+
+fn add_hash_witness(m: &mut Mismatch) {
+    if m.divergences.is_empty() {
+        m.divergences.push(FieldDivergence {
+            entity: None,
+            key: None,
+            component: "world",
+            field: "transient_hash".into(),
+            left: alloc::format!("{:016x}", m.actual),
+            right: alloc::format!("{:016x}", m.expected),
+        });
     }
 }

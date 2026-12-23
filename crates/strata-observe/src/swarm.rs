@@ -7,6 +7,7 @@
 extern crate std;
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use strata_world::{ReplayTape, ReplayVerdict, SceneDoc, SegmentVerdict, WorldSnapshot};
 
@@ -44,16 +45,21 @@ impl SwarmJob {
 pub fn run_swarm_scenarios(jobs: &[SwarmJob], workers: usize) -> Vec<PlayVerdict> {
     let workers = workers.clamp(1, jobs.len().max(1));
     let mut slots: Vec<Option<PlayVerdict>> = (0..jobs.len()).map(|_| None).collect();
+    let next = AtomicUsize::new(0);
     thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
-            .map(|w| {
+            .map(|_| {
+                let next = &next;
                 scope.spawn(move || {
-                    jobs.iter()
-                        .enumerate()
-                        .skip(w)
-                        .step_by(workers)
-                        .map(|(i, job)| (i, job.run()))
-                        .collect::<Vec<_>>()
+                    let mut results = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(i) else {
+                            break;
+                        };
+                        results.push((i, job.run()));
+                    }
+                    results
                 })
             })
             .collect();
@@ -74,14 +80,21 @@ pub fn verify_tape_parallel(tape: &ReplayTape, workers: usize) -> ReplayVerdict 
     let n = tape.segment_count();
     let workers = workers.clamp(1, n.max(1));
     let mut slots: Vec<Option<SegmentVerdict>> = (0..n).map(|_| None).collect();
+    let next = AtomicUsize::new(0);
     thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
-            .map(|w| {
+            .map(|_| {
+                let next = &next;
                 scope.spawn(move || {
-                    (w..n)
-                        .step_by(workers)
-                        .map(|i| (i, tape.verify_segment(i)))
-                        .collect::<Vec<_>>()
+                    let mut results = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        results.push((i, tape.verify_segment(i)));
+                    }
+                    results
                 })
             })
             .collect();

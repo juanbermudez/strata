@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 use strata_core::math::sqrt_f32;
 use strata_world::{
     scene::{validate_doc, ShapeKind},
-    to_mm, ActionDef, ExternalEvent, FateRecord, InputFate, InputFateLedger, JumpTrace,
-    RuleTrigger, SceneDoc, ScenePatchOp, Stamp, TickInputs, Transform3D, TriggerEnter,
+    to_mm, ActionDef, ExternalEvent, FateRecord, HashMode, InputFate, InputFateLedger, JumpTrace,
+    RuleTrigger, SceneDoc, ScenePatchOp, Stamp, TickInputs, TickProfile, Transform3D, TriggerEnter,
     VarsComponent, World,
 };
 
@@ -144,7 +144,6 @@ fn ceil_tenth(v: f32) -> f32 {
 /// Static scene and behavior lints. Reads the document only.
 pub fn check(doc: &SceneDoc) -> Vec<DiagnosticFinding> {
     let mut out = Vec::new();
-    // Pass 1: contract.
     if let Err(errors) = validate_doc(doc) {
         for e in errors {
             out.push(DiagnosticFinding::new(
@@ -155,7 +154,6 @@ pub fn check(doc: &SceneDoc) -> Vec<DiagnosticFinding> {
             ));
         }
     }
-    // Pass 2: links.
     let mut handled: BTreeSet<&str> = BTreeSet::new();
     let mut attached: BTreeSet<&str> = BTreeSet::new();
     let has_free_character = doc
@@ -249,7 +247,6 @@ pub fn check(doc: &SceneDoc) -> Vec<DiagnosticFinding> {
             }
         }
     }
-    // Pass 3: placement.
     let boxes = solid_boxes(doc);
     for (k, r) in &doc.entities {
         let c = &r.components;
@@ -300,8 +297,6 @@ pub fn check(doc: &SceneDoc) -> Vec<DiagnosticFinding> {
             }
         }
     }
-    // Pass 4: reach. Platforms that carry a trigger must be within the jump
-    // envelope of every character: apex v^2 / (2g) above its support.
     let triggers: Vec<(&str, [f32; 3], [f32; 3])> = doc
         .entities
         .iter()
@@ -361,7 +356,6 @@ pub fn check(doc: &SceneDoc) -> Vec<DiagnosticFinding> {
             }
         }
     }
-    // Light budget.
     let lights: Vec<(&String, bool, bool)> = doc
         .entities
         .iter()
@@ -476,8 +470,6 @@ pub fn check_ui(doc: &SceneDoc, viewport_px: [u32; 2]) -> Vec<DiagnosticFinding>
     sort_findings(&mut out);
     out
 }
-
-// --------------------------------------------------------------- playtester
 
 /// One scripted tick. `axes` persists until the next scripted value.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -745,6 +737,15 @@ fn failed_verdict(findings: Vec<DiagnosticFinding>, scenario: &PlayScenario) -> 
 /// Runs a scripted scenario headlessly and returns a verdict with causal
 /// blame for every failed goal.
 pub fn play(doc: &SceneDoc, scenario: &PlayScenario) -> PlayVerdict {
+    play_with_hash_mode(doc, scenario, HashMode::EveryTick)
+}
+
+/// Runs a headless scenario using the requested hash schedule.
+pub fn play_with_hash_mode(
+    doc: &SceneDoc,
+    scenario: &PlayScenario,
+    hash_mode: HashMode,
+) -> PlayVerdict {
     let world = match World::from_scene(doc) {
         Ok(w) => w,
         Err(errors) => {
@@ -762,12 +763,31 @@ pub fn play(doc: &SceneDoc, scenario: &PlayScenario) -> PlayVerdict {
             return failed_verdict(findings, scenario);
         }
     };
-    play_world(world, scenario)
+    play_world_with_hash_mode(world, scenario, hash_mode)
 }
 
 /// Same as [`play`] but starts from an existing world (for example a
 /// snapshot shared by many swarm jobs).
-pub fn play_world(mut world: World, scenario: &PlayScenario) -> PlayVerdict {
+pub fn play_world(world: World, scenario: &PlayScenario) -> PlayVerdict {
+    play_world_with_hash_mode(world, scenario, HashMode::EveryTick)
+}
+
+/// Runs from an existing world using the requested hash schedule.
+pub fn play_world_with_hash_mode(
+    world: World,
+    scenario: &PlayScenario,
+    hash_mode: HashMode,
+) -> PlayVerdict {
+    play_world_profiled(world, scenario, hash_mode, |_| {})
+}
+
+/// Runs a scenario and delivers each successful tick's work profile to the caller.
+pub fn play_world_profiled(
+    mut world: World,
+    scenario: &PlayScenario,
+    hash_mode: HashMode,
+    mut on_profile: impl FnMut(&TickProfile),
+) -> PlayVerdict {
     if let Some(seed) = scenario.seed {
         world = world.with_seed(seed);
     }
@@ -805,7 +825,7 @@ pub fn play_world(mut world: World, scenario: &PlayScenario) -> PlayVerdict {
             inputs.external = s.external.clone();
         }
         inputs.axes = axes;
-        let report = match world.step(&inputs) {
+        let report = match world.step_with_hash_mode(&inputs, hash_mode) {
             Ok(r) => r,
             Err(fault) => {
                 let code = code_for_step_fault(&fault);
@@ -819,6 +839,7 @@ pub fn play_world(mut world: World, scenario: &PlayScenario) -> PlayVerdict {
                 break;
             }
         };
+        on_profile(&report.profile);
         ledger.extend(&report.fates);
         jumps.extend(report.jumps.iter().copied());
         enters.extend(report.trigger_enters.iter().cloned());
@@ -881,7 +902,6 @@ pub fn play_world(mut world: World, scenario: &PlayScenario) -> PlayVerdict {
                 pass_tick[gi] = Some(t);
             }
         }
-        // Track closest approach for reach goals (blame fallback).
         for (gi, goal) in scenario.goals.iter().enumerate() {
             if let GoalSpec::ReachTrigger { entity, trigger } = goal {
                 let a = goal_entity(&world, entity).and_then(|e| world.get::<Transform3D>(e));
@@ -982,7 +1002,6 @@ fn blame_for(
                     key: trigger.clone(),
                 };
             }
-            // 1. Newest missed jump of the entity.
             if let Some(j) = jumps.iter().rev().find(|j| j.actor == e && !j.cleared) {
                 return Blame::JumpMiss {
                     actor: entity.clone(),
@@ -996,7 +1015,6 @@ fn blame_for(
                     end_tick: j.end_tick - start,
                 };
             }
-            // 2. Newest blocked input.
             if let Some(f) = fates.iter().rev().find(|f| {
                 matches!(
                     f.fate,
@@ -1005,7 +1023,6 @@ fn blame_for(
             }) {
                 return fate_blame(f);
             }
-            // 3. Closest approach.
             let (d, t) = closest.get(&gi).copied().unwrap_or((i32::MAX, 0));
             Blame::Closest {
                 entity: entity.clone(),
