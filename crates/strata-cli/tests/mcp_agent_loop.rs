@@ -215,7 +215,7 @@ fn schema_budget_and_alias_parity() {
     assert_eq!(mcp.list_changed(), 2);
     assert_eq!(mcp.tool_names().len(), 18);
     mcp.call("tools_enable", json!({ "toolsets": ["profile", "render"] }));
-    assert_eq!(mcp.tool_names().len(), 28);
+    assert_eq!(mcp.tool_names().len(), 31);
 
     // Unknown tool: JSON-RPC invalid params.
     let r = mcp.request("tools/call", json!({ "name": "nope", "arguments": {} }));
