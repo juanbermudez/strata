@@ -51,6 +51,17 @@ pub(crate) struct Intent {
     pub jump: bool,
 }
 
+/// A diagnostic write, collected only during a traced replay.
+pub(crate) struct VmWriteRecord {
+    pub entity: EntityId,
+    pub behavior: String,
+    pub rule: u16,
+    pub pc: u32,
+    pub component: &'static str,
+    pub field: String,
+    pub cause: Cause,
+}
+
 /// Per-step scratch space.
 #[derive(Debug, Default)]
 pub(crate) struct Scratch {
@@ -206,7 +217,6 @@ impl World {
             match verdict {
                 Ok(()) => pc += 1,
                 Err(rejection) => {
-                    // Forward jump to the rule's End (INV-20).
                     debug_assert!(ins.jump as usize > pc);
                     return Err(rejection);
                 }
@@ -223,7 +233,7 @@ impl World {
         rule: usize,
         cause: Cause,
         check_guards: bool,
-        scratch: &mut Scratch,
+        (scratch, mut writes): (&mut Scratch, Option<&mut Vec<VmWriteRecord>>),
     ) -> bool {
         if check_guards && self.eval_guards(e, program, rule, scratch).is_err() {
             return false;
@@ -231,17 +241,33 @@ impl World {
         let r = &program.rules[rule];
         let i = e.index();
         let tick = self.tick;
-        for pc in r.body_start as usize..r.end as usize {
-            let ins = program.code[pc];
+        let tracing = writes.is_some();
+        let mut record = |entity, pc, component, field: &str| {
+            if let Some(writes) = &mut writes {
+                writes.push(VmWriteRecord {
+                    entity,
+                    behavior: program.name.clone(),
+                    rule: rule as u16,
+                    pc: u32::from(pc),
+                    component,
+                    field: field.into(),
+                    cause,
+                });
+            }
+        };
+        for pc in r.body_start..r.end {
+            let ins = program.code[pc as usize];
             scratch.charge(Phase::Behavior, e, 1);
             match ins.op {
                 OpCode::Jump => {
                     if self.cols.character.contains(i) {
                         scratch.intent(e).jump = true;
+                        record(e, pc, "character_intent", "jump");
                     } else {
                         scratch
                             .faults
                             .push(RunFault::CharacterMissing { entity: e });
+                        record(e, pc, "run_fault", "character_missing");
                     }
                 }
                 OpCode::MoveAxes => {
@@ -249,10 +275,12 @@ impl World {
                         let s = c.move_speed * (ins.b as f32 / 1000.0);
                         let axes = scratch.axes;
                         scratch.intent(e).movement = [axes[0] * s, axes[2] * s];
+                        record(e, pc, "character_intent", "movement");
                     } else {
                         scratch
                             .faults
                             .push(RunFault::CharacterMissing { entity: e });
+                        record(e, pc, "run_fault", "character_missing");
                     }
                 }
                 OpCode::SetVar | OpCode::AddVar => {
@@ -261,14 +289,23 @@ impl World {
                     } else {
                         ins.b
                     };
-                    let name = String::from(program.string(ins.a));
-                    let mut vars = self.cols.vars.get(i).cloned().unwrap_or_default();
-                    let slot = vars.vars.entry(name).or_insert(0);
+                    let name = program.string(ins.a);
+                    let previous = self.cols.vars.get(i);
+                    let mut vars = previous.cloned().unwrap_or_default();
+                    let slot = vars.vars.entry(name.into()).or_insert(0);
                     *slot = if ins.op == OpCode::SetVar {
                         operand
                     } else {
                         slot.saturating_add(operand)
                     };
+                    if tracing {
+                        if previous.and_then(|v| v.vars.get(name)) != Some(slot) {
+                            record(e, pc, "vars", name);
+                        }
+                        if previous.is_none() {
+                            record(e, pc, "vars", "<present>");
+                        }
+                    }
                     self.cols.vars.insert(i, vars);
                 }
                 OpCode::SetUiVisible => {
@@ -282,13 +319,23 @@ impl World {
                     match target {
                         Some(j) => {
                             if let Some(u) = self.cols.ui.get_mut(j) {
-                                u.visible = ins.b != 0;
+                                if u.visible != (ins.b != 0) {
+                                    u.visible = ins.b != 0;
+                                    if tracing {
+                                        if let Some(target) = self.entity_at(j) {
+                                            record(target, pc, "ui", "visible");
+                                        }
+                                    }
+                                }
                             }
                         }
-                        None => scratch.faults.push(RunFault::UiNodeMissing {
-                            entity: e,
-                            node: node.into(),
-                        }),
+                        None => {
+                            scratch.faults.push(RunFault::UiNodeMissing {
+                                entity: e,
+                                node: node.into(),
+                            });
+                            record(e, pc, "run_fault", "ui_node_missing");
+                        }
                     }
                 }
                 OpCode::Emit => scratch.emitted.push(EmittedEvent {
@@ -298,7 +345,9 @@ impl World {
                     payload: ins.b,
                 }),
                 OpCode::Despawn => {
-                    scratch.despawn.insert(e);
+                    if scratch.despawn.insert(e) {
+                        record(e, pc, "entity", "<present>");
+                    }
                 }
                 OpCode::Teleport => {
                     let k = ins.a as usize;
@@ -308,14 +357,38 @@ impl World {
                         program.consts[k + 2],
                     );
                     if let Some(t) = self.cols.transform.get_mut(i) {
-                        t.pos = p;
+                        if t.pos != p {
+                            t.pos = p;
+                            record(e, pc, "transform", "pos");
+                        }
                     }
                     if let Some(v) = self.cols.velocity.get_mut(i) {
-                        v.lin = Vec3::ZERO;
+                        if v.lin != Vec3::ZERO {
+                            v.lin = Vec3::ZERO;
+                            record(e, pc, "velocity", "lin");
+                        }
                     }
                 }
-                OpCode::GrantTag => self.grant_tag(e, program.string(ins.a)),
-                OpCode::RevokeTag => self.revoke_tag(e, program.string(ins.a)),
+                OpCode::GrantTag | OpCode::RevokeTag => {
+                    let tag = program.string(ins.a);
+                    let present = tracing
+                        && self
+                            .cols
+                            .name
+                            .get(i)
+                            .is_some_and(|n| n.tags.iter().any(|t| t == tag));
+                    if ins.op == OpCode::GrantTag {
+                        self.grant_tag(e, tag);
+                    } else {
+                        self.revoke_tag(e, tag);
+                    }
+                    if tracing
+                        && present != (ins.op == OpCode::GrantTag)
+                        && self.cols.name.contains(i)
+                    {
+                        record(e, pc, "name", "tags");
+                    }
+                }
                 OpCode::Cue => {
                     let phase = match ins.flags {
                         1 => CuePhase::Activated,
@@ -326,6 +399,7 @@ impl World {
                 }
                 OpCode::ClaimSlot => {
                     if let Ok(claim) = self.claim_smart_slot(e, program.string(ins.a)) {
+                        record(claim.station, pc, "smart_object_runtime", "slots");
                         let i = claim.station.index();
                         let cue = self
                             .cols
@@ -350,6 +424,7 @@ impl World {
         if let Some(rt) = self.cols.behavior_rt.get_mut(i) {
             if let Some(slot) = rt.last_fired.get_mut(rule) {
                 *slot = tick as i64;
+                record(e, r.end, "behavior_runtime", "last_fired");
             }
         }
         scratch.firings.push(RuleFiring {

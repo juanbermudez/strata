@@ -14,7 +14,8 @@ use crate::{
     behavior::{BehaviorProgram, EdgeKind},
     components::*,
     delta::{ColumnDelta, DeltaError},
-    input::{FateRecord, InputFate, TickInputs, BUILTIN_CHARACTER_HANDLER},
+    diff_blame::TickWriterTrace,
+    input::{BodyIntent, FateRecord, InputFate, TickInputs, BUILTIN_CHARACTER_HANDLER},
     motion::JumpTrace,
     scene::{
         validate_doc, EntityRecord, LightKindDoc, ProgramTable, SceneDoc, SceneEdit, SceneError,
@@ -135,6 +136,37 @@ pub trait ColumnAccess<T> {
     fn col_mut(&mut self) -> &mut PagedColumn<T>;
 }
 
+macro_rules! aligned_row {
+    (parent, $worlds:expr, $location:expr, $values:expr, $out:expr) => {
+        diff_reference_row(
+            $location,
+            $values,
+            $out,
+            ParentLink::NAME,
+            "parent",
+            |(a, b), l, r| (a.entity_ref(l.parent), b.entity_ref(r.parent)),
+            $worlds,
+        )
+    };
+    (character_rt, $worlds:expr, $location:expr, $values:expr, $out:expr) => {
+        diff_character_runtime($worlds, $location, $values, $out)
+    };
+    (smart_object_rt, $worlds:expr, $location:expr, $values:expr, $out:expr) => {
+        diff_reference_row(
+            $location,
+            $values,
+            $out,
+            SmartObjectRuntime::NAME,
+            "slots",
+            |(a, b), l, r| (slot_refs(a, l), slot_refs(b, r)),
+            $worlds,
+        )
+    };
+    ($field:ident, $worlds:expr, $location:expr, $values:expr, $out:expr) => {
+        diff_aligned_row($location, $values, $out)
+    };
+}
+
 macro_rules! columns {
     ($($field:ident : $ty:ty),* $(,)?) => {
         /// One column per built-in component, in canonical component order.
@@ -176,6 +208,23 @@ macro_rules! columns {
                     let (e, k) = entity(i);
                     FieldDivergence::rows::<$ty>(e, k, l, r, out);
                 }); )*
+            }
+            fn diff_aligned(
+                &self,
+                other: &Self,
+                pairs: &[(EntityId, EntityId, Option<&str>)],
+                worlds: (&World, &World),
+                out: &mut Vec<FieldDivergence>,
+            ) {
+                $( for &(a, b, key) in pairs {
+                    aligned_row!(
+                        $field,
+                        worlds,
+                        (a, key),
+                        (self.$field.get(a.index()), other.$field.get(b.index())),
+                        out
+                    );
+                } )*
             }
             /// Changed pages of every column relative to `base`.
             pub(crate) fn delta_from(&self, base: Option<&Self>, out: &mut Vec<ColumnDelta>) {
@@ -383,6 +432,79 @@ impl World {
         Self::instantiate(e.doc.clone(), e.programs.clone(), e.rev)
     }
 
+    /// Builds two fresh worlds, sharing candidate pages whose starting rows match.
+    pub fn pair_from_histories(
+        base: &crate::scene::RevisionHistory,
+        candidate: &crate::scene::RevisionHistory,
+    ) -> (Self, Self) {
+        let base = Self::from_history(base);
+        let entry = candidate.entry(candidate.head()).expect("head exists");
+        let mut next = base.clone();
+        next.seed = entry.doc.seed;
+        next.revision = entry.rev;
+        next.doc = entry.doc.clone();
+        next.doc_digest = entry.digest;
+        next.programs = entry.programs.clone();
+        if !base.keys.keys().eq(next.doc.entities.keys()) {
+            let mut alloc = EntityAllocator::default();
+            next.keys = Arc::new(
+                next.doc
+                    .entities
+                    .keys()
+                    .filter_map(|key| alloc.alloc().map(|entity| (key.clone(), entity)))
+                    .collect(),
+            );
+            next.alloc = Arc::new(alloc);
+
+            for entity in base.entities() {
+                if next.entity_at(entity.index()).is_none() {
+                    next.cols.remove_entity(entity.index());
+                }
+            }
+        }
+        let actions_changed = base.doc.actions != next.doc.actions;
+        for (key, &entity) in next.keys.clone().iter() {
+            let index = entity.index();
+            let record = &entry.doc.entities[key];
+            let same_slot = base.entity_by_key(key) == Some(entity);
+            let same_program = record.components.behavior.as_ref().is_none_or(|name| {
+                base.program(name).map(|p| p.digest) == next.program(name).map(|p| p.digest)
+            });
+            if !same_slot
+                || base.doc.entities.get(key) != Some(record)
+                || !same_program
+                || (actions_changed && record.components.ui.is_some())
+            {
+                next.cols.remove_entity(index);
+                next.cols.name.insert(
+                    index,
+                    NameTag {
+                        key: key.clone(),
+                        tags: Vec::new(),
+                    },
+                );
+                next.write_record(
+                    entity,
+                    None,
+                    record,
+                    &entry.doc,
+                    &entry.programs,
+                    actions_changed,
+                );
+            }
+            let parent = record.parent.as_ref().and_then(|p| next.entity_by_key(p));
+            if next.cols.parent.get(index).map(|p| p.parent) != parent {
+                if let Some(parent) = parent {
+                    next.cols.parent.insert(index, ParentLink { parent });
+                } else {
+                    next.cols.parent.remove(index);
+                }
+            }
+        }
+        next.cols.commit();
+        (base, next)
+    }
+
     fn instantiate(doc: Arc<SceneDoc>, programs: Arc<ProgramTable>, rev: RevisionId) -> World {
         let edit = SceneEdit::initial(doc.clone(), programs);
         let mut w = World {
@@ -547,8 +669,6 @@ impl World {
     pub fn restore(&mut self, snapshot: &WorldSnapshot) {
         *self = snapshot.world.clone();
     }
-
-    // ---------------------------------------------------------------- edits
 
     fn spawn(&mut self, key: &str) -> Option<EntityId> {
         let e = Arc::make_mut(&mut self.alloc).alloc()?;
@@ -847,7 +967,6 @@ impl World {
                 self.cols.vars.insert(i, cur);
             }
         }
-        // Behavior binding last so program vars can fill gaps left by `vars`.
         match &c.behavior {
             Some(name) => {
                 let program = programs.get(name);
@@ -885,8 +1004,6 @@ impl World {
         }
     }
 
-    // ----------------------------------------------------------------- step
-
     /// Advances one tick. On a fault the world is left exactly as before the
     /// call (`INV-07`) and no column holds dirty pages afterwards (`INV-08`).
     pub fn step(&mut self, inputs: &TickInputs) -> Result<TickReport, StepFault> {
@@ -899,8 +1016,17 @@ impl World {
         inputs: &TickInputs,
         hash_mode: HashMode,
     ) -> Result<TickReport, StepFault> {
+        self.step_traced(inputs, hash_mode, None)
+    }
+
+    pub(crate) fn step_traced(
+        &mut self,
+        inputs: &TickInputs,
+        hash_mode: HashMode,
+        trace: Option<&mut TickWriterTrace>,
+    ) -> Result<TickReport, StepFault> {
         let backup = self.clone();
-        match self.step_inner(inputs, hash_mode) {
+        match self.step_inner(inputs, hash_mode, trace) {
             Ok(r) => Ok(r),
             Err(f) => {
                 *self = backup;
@@ -913,6 +1039,7 @@ impl World {
         &mut self,
         inputs: &TickInputs,
         hash_mode: HashMode,
+        mut trace: Option<&mut TickWriterTrace>,
     ) -> Result<TickReport, StepFault> {
         let t = self.tick;
         let mut report = TickReport {
@@ -921,7 +1048,6 @@ impl World {
         };
         let mut scratch = Scratch::default();
 
-        // Admit.
         for edit in &inputs.edits {
             if edit.from != self.revision {
                 return Err(StepFault::StalePatch {
@@ -930,6 +1056,9 @@ impl World {
                 });
             }
             scratch.units[Phase::Admit as usize] += 1 + self.apply_edit(edit);
+            if let Some(trace) = &mut trace {
+                trace.scene_edit(self);
+            }
         }
         let mut captures = Vec::with_capacity(inputs.edges.len());
         for edge in &inputs.edges {
@@ -958,7 +1087,6 @@ impl World {
             }
         }
 
-        // Route.
         let ui_order = self.ui_order();
         let modal_active = ui_order
             .iter()
@@ -983,15 +1111,27 @@ impl World {
             });
         }
 
-        // Behavior.
+        if let Some(trace) = &mut trace {
+            trace.admit_inputs(self, &report.fates);
+        }
         self.release_expired_smart_slots(&mut scratch);
         let pending = core::mem::take(Arc::make_mut(&mut self.pending));
-        self.run_behaviors(inputs, &accepted, &pending, &mut scratch);
+        self.run_behaviors(
+            inputs,
+            &accepted,
+            &pending,
+            &mut scratch,
+            trace.as_deref_mut(),
+        );
+        if let Some(trace) = &mut trace {
+            trace.before_motion(self);
+        }
 
-        // Motion.
         self.run_motion(&mut scratch, &mut report);
+        if let Some(trace) = &mut trace {
+            trace.motion(self);
+        }
 
-        // Commit.
         for e in core::mem::take(&mut scratch.despawn) {
             self.despawn_now(e);
             scratch.units[Phase::Commit as usize] += 1;
@@ -1065,8 +1205,6 @@ impl World {
             EdgeKind::Release
         };
         scratch.units[Phase::Route as usize] += 1;
-        // UI stage: topmost visible node that binds the action consumes it; a
-        // modal node captures everything below it.
         for &(e, layer) in ui_order {
             scratch.units[Phase::Route as usize] += 1;
             let Some(ui) = self.cols.ui.get(e.index()) else {
@@ -1098,7 +1236,6 @@ impl World {
                 };
             }
         }
-        // Gameplay stage: ascending EntityId, then rule order.
         let mut candidates: Vec<u32> = self
             .cols
             .behavior
@@ -1142,7 +1279,6 @@ impl World {
                 && pressed
                 && self.action_name(action) == Some("jump")
             {
-                // Built-in character handler: jump guarded by grounded.
                 scratch.units[Phase::Route as usize] += 1;
                 match self.grounded_margin(e, 0) {
                     Ok(()) => {
@@ -1181,6 +1317,7 @@ impl World {
         accepted: &[Accepted],
         pending: &[PendingEnter],
         scratch: &mut Scratch,
+        mut trace: Option<&mut TickWriterTrace>,
     ) {
         let t = self.tick;
         let bound: Vec<(u32, String)> = self
@@ -1216,7 +1353,7 @@ impl World {
                                 ri,
                                 Cause::Input(acc.seq),
                                 !acc.guards_checked,
-                                scratch,
+                                (scratch, trace.as_mut().map(|t| &mut t.vm)),
                             );
                         }
                     }
@@ -1233,12 +1370,26 @@ impl World {
                                 }
                             }
                             let other = if p.trigger == e { p.other } else { p.trigger };
-                            self.fire(e, &program, ri, Cause::Enter(other), true, scratch);
+                            self.fire(
+                                e,
+                                &program,
+                                ri,
+                                Cause::Enter(other),
+                                true,
+                                (scratch, trace.as_mut().map(|t| &mut t.vm)),
+                            );
                         }
                     }
                     T::Tick { every } => {
                         if t % (*every as u64) == 0 {
-                            self.fire(e, &program, ri, Cause::Tick, true, scratch);
+                            self.fire(
+                                e,
+                                &program,
+                                ri,
+                                Cause::Tick,
+                                true,
+                                (scratch, trace.as_mut().map(|t| &mut t.vm)),
+                            );
                         }
                     }
                     T::External { channel } => {
@@ -1256,7 +1407,7 @@ impl World {
                                 ri,
                                 Cause::External(ev.payload_i64),
                                 true,
-                                scratch,
+                                (scratch, trace.as_mut().map(|t| &mut t.vm)),
                             );
                         }
                     }
@@ -1266,7 +1417,6 @@ impl World {
         for acc in accepted.iter().filter(|a| a.rule.is_none()) {
             scratch.intent(acc.entity).jump = true;
         }
-        // Characters without a behavior follow the input axes directly.
         let axes = scratch.axes;
         let free: Vec<(u32, f32)> = self
             .cols
@@ -1289,8 +1439,8 @@ impl World {
 }
 
 /// Locates every `(entity, component, field)` that differs between two
-/// worlds. Pointer-equal pages and pages with equal digests are skipped; the
-/// output is ordered by component, then entity index, then field.
+/// worlds. Matching key maps use page-level comparisons. Different key maps
+/// align authored entities by stable key and compare keyless entities by slot.
 pub fn diff_worlds(a: impl AsRef<World>, b: impl AsRef<World>) -> Vec<FieldDivergence> {
     let (a, b) = (a.as_ref(), b.as_ref());
     let mut out = Vec::new();
@@ -1328,16 +1478,31 @@ pub fn diff_worlds(a: impl AsRef<World>, b: impl AsRef<World>) -> Vec<FieldDiver
         format!("{:016x}", a.alloc.digest),
         format!("{:016x}", b.alloc.digest),
     );
-    header(
-        "overlaps",
-        format!("{:?}", a.overlaps),
-        format!("{:?}", b.overlaps),
-    );
-    header(
-        "pending",
-        format!("{:?}", a.pending),
-        format!("{:?}", b.pending),
-    );
+    if a.keys == b.keys {
+        if a.overlaps != b.overlaps {
+            header(
+                "overlaps",
+                format!("{:?}", a.overlaps),
+                format!("{:?}", b.overlaps),
+            );
+        }
+        if a.pending != b.pending {
+            header(
+                "pending",
+                format!("{:?}", a.pending),
+                format!("{:?}", b.pending),
+            );
+        }
+    } else {
+        let (al, bl) = (a.overlap_refs(), b.overlap_refs());
+        if al != bl {
+            header("overlaps", format!("{al:?}"), format!("{bl:?}"));
+        }
+        let (al, bl) = (a.pending_refs(), b.pending_refs());
+        if al != bl {
+            header("pending", format!("{al:?}"), format!("{bl:?}"));
+        }
+    }
     let entity = |i: u32| {
         let e = a.entity_at(i).or_else(|| b.entity_at(i));
         let k = e
@@ -1345,8 +1510,245 @@ pub fn diff_worlds(a: impl AsRef<World>, b: impl AsRef<World>) -> Vec<FieldDiver
             .map(String::from);
         (e.or(Some(EntityId::new(i, 0))), k)
     };
-    a.cols.diff(&b.cols, &entity, &mut out);
+    if a.keys == b.keys {
+        a.cols.diff(&b.cols, &entity, &mut out);
+        a.body_intents.diff(&b.body_intents, |index, left, right| {
+            diff_body_intent(entity(index), left, right, &mut out);
+        });
+        return out;
+    }
+
+    let mut pairs = Vec::new();
+    for key in a
+        .keys
+        .keys()
+        .chain(b.keys.keys().filter(|key| !a.keys.contains_key(*key)))
+    {
+        let left = a.entity_by_key(key);
+        let right = b.entity_by_key(key);
+        if let (Some(left), Some(right)) = (left, right) {
+            pairs.push((left, right, Some(key.as_str())));
+        } else {
+            out.push(presence(
+                left.or(right),
+                Some(key.clone()),
+                "entity",
+                left.is_some(),
+                right.is_some(),
+            ));
+        }
+    }
+
+    let keyless = |world: &World| {
+        let keyed: BTreeSet<_> = world.keys.values().copied().collect();
+        world
+            .entities()
+            .filter(|e| !keyed.contains(e))
+            .map(|e| (e.index(), e))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let (left, right) = (keyless(a), keyless(b));
+    let indices: BTreeSet<_> = left.keys().chain(right.keys()).collect();
+    for index in indices {
+        match (left.get(index), right.get(index)) {
+            (Some(&l), Some(&r)) => pairs.push((l, r, None)),
+            (l, r) => out.push(presence(
+                l.or(r).copied(),
+                None,
+                "entity",
+                l.is_some(),
+                r.is_some(),
+            )),
+        }
+    }
+
+    a.cols.diff_aligned(&b.cols, &pairs, (a, b), &mut out);
+    for (left, right, key) in pairs {
+        diff_body_intent(
+            (Some(left), key.map(String::from)),
+            a.get_body_intent(left),
+            b.get_body_intent(right),
+            &mut out,
+        );
+    }
     out
+}
+
+fn presence(
+    entity: Option<EntityId>,
+    key: Option<String>,
+    component: &'static str,
+    left: bool,
+    right: bool,
+) -> FieldDivergence {
+    FieldDivergence {
+        entity,
+        key,
+        component,
+        field: "<present>".into(),
+        left: left.to_string(),
+        right: right.to_string(),
+    }
+}
+
+fn diff_body_intent(
+    (entity, key): (Option<EntityId>, Option<String>),
+    left: Option<&BodyIntent>,
+    right: Option<&BodyIntent>,
+    out: &mut Vec<FieldDivergence>,
+) {
+    if left == right {
+        return;
+    }
+    if let (Some(left), Some(right)) = (left, right) {
+        macro_rules! field {
+            ($name:ident) => {
+                if left.$name != right.$name {
+                    out.push(FieldDivergence {
+                        entity,
+                        key: key.clone(),
+                        component: BodyIntent::NAME,
+                        field: stringify!($name).into(),
+                        left: format!("{:?}", left.$name),
+                        right: format!("{:?}", right.$name),
+                    });
+                }
+            };
+        }
+        field!(move_xz);
+        field!(aim_yaw_pitch);
+        field!(jump);
+        field!(buttons);
+    } else {
+        out.push(presence(
+            entity,
+            key,
+            BodyIntent::NAME,
+            left.is_some(),
+            right.is_some(),
+        ));
+    }
+}
+
+fn diff_aligned_row<T: Component>(
+    (entity, key): (EntityId, Option<&str>),
+    (left, right): (Option<&T>, Option<&T>),
+    out: &mut Vec<FieldDivergence>,
+) {
+    if left != right {
+        FieldDivergence::rows(Some(entity), key.map(String::from), left, right, out);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EntityRef<'a> {
+    Key(&'a str),
+    Id(EntityId),
+}
+
+impl World {
+    fn entity_ref(&self, e: EntityId) -> EntityRef<'_> {
+        self.key_of(e).map_or(EntityRef::Id(e), EntityRef::Key)
+    }
+
+    fn overlap_refs(&self) -> BTreeSet<(EntityRef<'_>, EntityRef<'_>)> {
+        self.overlaps
+            .iter()
+            .map(|(trigger, other)| (self.entity_ref(*trigger), self.entity_ref(*other)))
+            .collect()
+    }
+
+    fn pending_refs(&self) -> Vec<(EntityRef<'_>, EntityRef<'_>)> {
+        self.pending
+            .iter()
+            .map(|p| (self.entity_ref(p.trigger), self.entity_ref(p.other)))
+            .collect()
+    }
+}
+
+fn slot_refs<'a>(
+    world: &'a World,
+    runtime: &SmartObjectRuntime,
+) -> Vec<(Option<EntityRef<'a>>, u64, bool)> {
+    runtime
+        .slots
+        .iter()
+        .map(|s| {
+            (
+                s.claimed_by.map(|e| world.entity_ref(e)),
+                s.expires_tick,
+                s.enabled,
+            )
+        })
+        .collect()
+}
+
+fn diff_ref_field(
+    (entity, key): (EntityId, Option<&str>),
+    component: &'static str,
+    field: &str,
+    (left, right): (impl core::fmt::Debug, impl core::fmt::Debug),
+    out: &mut Vec<FieldDivergence>,
+) {
+    out.push(FieldDivergence {
+        entity: Some(entity),
+        key: key.map(String::from),
+        component,
+        field: field.into(),
+        left: format!("{left:?}"),
+        right: format!("{right:?}"),
+    });
+}
+
+fn diff_reference_row<'a, T: Component, R: PartialEq + core::fmt::Debug>(
+    location: (EntityId, Option<&str>),
+    values: (Option<&T>, Option<&T>),
+    out: &mut Vec<FieldDivergence>,
+    component: &'static str,
+    field: &str,
+    refs: impl FnOnce((&'a World, &'a World), &T, &T) -> (R, R),
+    worlds: (&'a World, &'a World),
+) {
+    if let (Some(left), Some(right)) = values {
+        let (left, right) = refs(worlds, left, right);
+        if left != right {
+            diff_ref_field(location, component, field, (left, right), out);
+        }
+    } else {
+        diff_aligned_row(location, values, out);
+    }
+}
+
+fn diff_character_runtime(
+    (a, b): (&World, &World),
+    location: (EntityId, Option<&str>),
+    values: (Option<&CharacterRuntime>, Option<&CharacterRuntime>),
+    out: &mut Vec<FieldDivergence>,
+) {
+    if let (Some(left), Some(right)) = values {
+        let (mut left, mut right) = (*left, *right);
+        let jump_ref = |world, mut jump: JumpState| {
+            let target = jump
+                .target
+                .take()
+                .map(|target| World::entity_ref(world, target));
+            (jump, target)
+        };
+        let left_jump = left.jump.take().map(|jump| jump_ref(a, jump));
+        let right_jump = right.jump.take().map(|jump| jump_ref(b, jump));
+        diff_aligned_row(location, (Some(&left), Some(&right)), out);
+        if left_jump != right_jump {
+            diff_ref_field(
+                location,
+                CharacterRuntime::NAME,
+                "jump",
+                (left_jump, right_jump),
+                out,
+            );
+        }
+    } else {
+        diff_aligned_row(location, values, out);
+    }
 }
 
 impl World {
