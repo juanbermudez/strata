@@ -194,8 +194,8 @@ fn default_list_stays_twelve_core_tools_and_toolsets_load_lazily() {
     let all = mcp.call("tools.enable", json!({ "toolsets": ["all"] }));
     let names = mcp.tool_names();
     println!("all toolsets: {} tools", names.len());
-    assert_eq!(all["listed"], 31);
-    assert_eq!(names.len(), 31);
+    assert_eq!(all["listed"], 34);
+    assert_eq!(names.len(), 34);
     for t in NEW_TOOLS {
         assert!(names.iter().any(|n| n == t), "{t} not listed");
     }

@@ -9,6 +9,7 @@ extern crate alloc;
 
 pub mod codec4;
 pub mod crypto;
+pub mod digest_probe;
 pub mod keys;
 pub mod rollback;
 pub mod wire;

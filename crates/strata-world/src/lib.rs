@@ -24,6 +24,7 @@ extern crate alloc;
 pub mod behavior;
 pub mod components;
 pub mod delta;
+pub mod diff_blame;
 pub mod id;
 pub mod input;
 pub mod motion;
@@ -71,6 +72,6 @@ pub use tags::{
 };
 pub use visual_spring::RollbackVisualSpring;
 pub use world::{
-    diff_worlds, EmittedEvent, Phase, RunFault, StepFault, TickProfile, TickReport, TriggerEnter,
-    World, WorldSnapshot, COMPONENT_NAMES,
+    diff_worlds, EmittedEvent, HashMode, Phase, RunFault, StepFault, TickProfile, TickReport,
+    TriggerEnter, World, WorldSnapshot, COMPONENT_NAMES,
 };

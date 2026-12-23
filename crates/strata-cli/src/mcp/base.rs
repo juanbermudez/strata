@@ -19,7 +19,7 @@ use super::{
         fail, fate_row, inside, pretty, read_json, valid_name, PlaySession, DEFAULT_ACTIONS,
         FATE_COLS, MANIFEST,
     },
-    swarm, Session, ToolError, ToolResult, Toolset,
+    Session, ToolError, ToolResult, Toolset,
 };
 
 // ------------------------------------------------------------------ helpers
@@ -650,7 +650,7 @@ pub fn play_step(s: &mut Session, a: &Value) -> ToolResult {
                 "Reset with play_step {\"reset\":true}.",
             )
         })?;
-        p.tape.record(&tick_inputs, &p.world);
+        p.tape.record_step(&tick_inputs, &p.world, &report);
         p.engine.commit(&p.world, &report);
         for f in report
             .fates

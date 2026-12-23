@@ -20,7 +20,7 @@ strata-ui.workspace = true
 strata-server.workspace = true
 strata-net.workspace = true
 strata-world.workspace = true
-strata-observe.workspace = true
+strata-observe = { workspace = true, features = ["std"] }
 strata-spec.workspace = true
 strata-asset.workspace = true
 strata-app = { workspace = true, features = ["native", "vector-ui-cpu", "a11y-native"] }

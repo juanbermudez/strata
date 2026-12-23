@@ -8,11 +8,13 @@
 
 mod assets;
 mod base;
+mod change_prove;
 mod engine;
 mod extra;
+mod inspect_pixel;
+mod profile_ab;
 mod resources;
 pub mod session;
-mod swarm;
 mod table;
 
 use std::{
@@ -171,7 +173,16 @@ pub const TOOLS: &[ToolSpec] = &[
         r#"{"type":"object","properties":{"from":{"type":"integer"},"to":{"type":"integer"},"limit":{"type":"integer"}}}"#),
     tool!("replay_verify", Profile, read, extra::replay_verify,
         "Re-simulate the live session tape segment by segment and report the first mismatch.",
-        r#"{"type":"object","properties":{"rows":{"type":"integer"}}}"#),
+        r#"{"type":"object","properties":{"rows":{"type":"integer"},"check_work":{"type":"boolean"}}}"#),
+    tool!("change_prove", Profile, read, change_prove::change_prove,
+        "Prove a candidate scene patch in CoW memory against baseline across a scenario.",
+        r#"{"type":"object","properties":{"scene":{"type":"string"},"expect_rev":{"type":"integer"},"ops":{"type":"array"},"scenario":{},"allow":{"type":"array"},"says":{"type":"array"},"expect_end":{"type":"array"},"limit":{"type":"integer"}},"required":["ops"]}"#),
+    tool!("profile_ab", Profile, read, profile_ab::profile_ab,
+        "Run paired whole-run ABBA rounds comparing baseline and candidate scene ops.",
+        r#"{"type":"object","properties":{"scene":{"type":"string"},"scenario":{},"candidate_ops":{"type":"array"},"rounds":{"type":"integer"},"metric":{"enum":["work","time"]}}}"#),
+    tool!("render_inspect_pixel", Render, read, inspect_pixel::render_inspect_pixel,
+        "Cast a deterministic CPU ray into the scene and report hit, froxel cluster, and shadow state.",
+        r#"{"type":"object","properties":{"scene":{"type":"string"},"eye":{"type":"array"},"target":{"type":"array"},"fov_deg":{"type":"number"},"u":{"type":"number"},"v":{"type":"number"}},"required":["u","v"]}"#),
     tool!("ui_tree", Ui, read, extra::ui_tree,
         "UI nodes top-down with the node that would consume each action.",
         r#"{"type":"object","properties":{"scene":{"type":"string"},"view":{"type":"string","enum":["authored","resolved"]}}}"#),
