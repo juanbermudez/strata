@@ -306,44 +306,47 @@ mod project {
     /// Subdivision retains the previous level's vertex prefix. Keep the facial
     /// strips and cards intact and use the coarser topology for every ellipsoid.
     fn coarse(m: &mut Str2Mesh) {
-        let mut sphere = MeshBuilder::default();
-        sphere.add_icosphere(1., 1);
-        let mut low = LodRange48B {
-            vertex_start: m.vertices.len() as u32,
-            index_start: m.indices.len() as u32,
-            span_start: m.spans.len() as u32,
-            world_error_m: 0.02,
-            flags: 0,
-            ..bytemuck::Zeroable::zeroed()
-        };
-        for (i, part) in m.submeshes.clone().iter().enumerate() {
-            let start = part.index_start as usize;
-            let idx = &m.indices[start..start + part.index_count as usize];
-            let base = *idx.iter().min().unwrap() as usize;
-            let (count, local) = if i < fixture::forms().len() {
-                (sphere.vertices.len(), sphere.indices.clone())
-            } else {
-                (
-                    *idx.iter().max().unwrap() as usize + 1 - base,
-                    idx.iter().map(|j| j - base as u32).collect(),
-                )
-            };
-            m.vertices.extend_from_within(base..base + count);
-            m.influences
-                .extend_from_within(2 * base..2 * (base + count));
-            m.submeshes.push(Submesh16B {
-                lod: 1,
+        let parts = m.submeshes.clone();
+        let ellipsoids = fixture::forms().len();
+        for (level, subdivisions, world_error_m) in [(1, 1, 0.02), (2, 0, 0.05)] {
+            let mut sphere = MeshBuilder::default();
+            sphere.add_icosphere(1., subdivisions);
+            let mut low = LodRange48B {
+                vertex_start: m.vertices.len() as u32,
                 index_start: m.indices.len() as u32,
-                index_count: local.len() as u32,
-                material_slot: part.material_slot,
-            });
-            m.indices.extend(local.iter().map(|i| low.vertex_count + i));
-            low.vertex_count += count as u32;
-            low.index_count += local.len() as u32;
+                span_start: m.spans.len() as u32,
+                world_error_m,
+                groom_count: m.groom.len() as u32,
+                flags: LOD_FLAG_GROOM,
+                ..bytemuck::Zeroable::zeroed()
+            };
+            for (i, part) in parts.iter().enumerate() {
+                let start = part.index_start as usize;
+                let idx = &m.indices[start..start + part.index_count as usize];
+                let base = *idx.iter().min().unwrap() as usize;
+                let (count, local) = if i < ellipsoids {
+                    (sphere.vertices.len(), sphere.indices.clone())
+                } else {
+                    (
+                        *idx.iter().max().unwrap() as usize + 1 - base,
+                        idx.iter().map(|j| j - base as u32).collect(),
+                    )
+                };
+                m.vertices.extend_from_within(base..base + count);
+                m.influences
+                    .extend_from_within(2 * base..2 * (base + count));
+                m.submeshes.push(Submesh16B {
+                    lod: level,
+                    index_start: m.indices.len() as u32,
+                    index_count: local.len() as u32,
+                    material_slot: part.material_slot,
+                });
+                m.indices.extend(local.iter().map(|i| low.vertex_count + i));
+                low.vertex_count += count as u32;
+                low.index_count += local.len() as u32;
+            }
+            m.lods.push(low);
         }
-        low.groom_count = m.groom.len() as u32;
-        low.flags = LOD_FLAG_GROOM;
-        m.lods.push(low);
     }
 
     fn textures(root: &Path, albedo: &[u8]) -> (Value, [u8; 32]) {
@@ -838,7 +841,7 @@ mod metal {
     const OUTPUT: F = F::Rgba8UnormSrgb;
     const WARM: usize = 120;
     const FRAMES: usize = 1000;
-    const BATCH: usize = 40;
+    const BATCH: usize = 16;
     const PASSES: [&str; 9] = [
         "deform",
         "shadow",
@@ -994,7 +997,7 @@ mod metal {
         weight: f32,
         indices: g::Buffer,
         groom: g::Buffer,
-        ranges: [Vec<(usize, std::ops::Range<u32>)>; 2],
+        ranges: [Vec<(usize, std::ops::Range<u32>)>; 3],
     }
 
     impl Family {
@@ -1044,6 +1047,34 @@ mod metal {
         }
     }
 
+    fn crowd_palette(mesh: &Str2Mesh) -> Vec<[f32; 12]> {
+        let bind = &mesh.inverse_binds[1];
+        let inverse_bind = Mat4::from_cols(
+            bind.rows[0].into(),
+            bind.rows[1].into(),
+            bind.rows[2].into(),
+            glam::Vec4::W,
+        )
+        .transpose();
+        let pivot = inverse_bind.inverse().transform_point3(Vec3::ZERO);
+        let posed = Mat4::from_translation(pivot)
+            * Mat4::from_rotation_y(0.05)
+            * Mat4::from_translation(-pivot);
+        let neck = posed.transpose().to_cols_array()[..12].try_into().unwrap();
+        let identity = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
+        let mut palette = Vec::with_capacity(mesh.joints.len());
+        for (i, joint) in mesh.joints.iter().enumerate() {
+            palette.push(if i == 1 {
+                neck
+            } else if joint.parent == NO_PARENT {
+                identity
+            } else {
+                palette[joint.parent as usize]
+            });
+        }
+        palette
+    }
+
     struct Crowd {
         arena: DeformArena,
         compute: DeformPipeline,
@@ -1066,6 +1097,7 @@ mod metal {
             let mut pages = vec![];
             for (f, family) in families.iter().enumerate() {
                 let mesh = &family.mesh;
+                let palette = crowd_palette(mesh);
                 let vertex = src.len() as u32;
                 src.extend_from_slice(&mesh.vertices);
                 influences.extend_from_slice(&mesh.influences);
@@ -1075,11 +1107,12 @@ mod metal {
                 blob.extend_from_slice(bytemuck::cast_slice::<_, u32>(&mesh.deltas));
                 let scales = blob.len() as u32;
                 blob.extend_from_slice(bytemuck::cast_slice::<_, u32>(&mesh.scales));
-                for (level, lod) in mesh.lods.iter().enumerate() {
+                for (level, subjects_in_lod) in [0..15, 15..35, 35..55].into_iter().enumerate() {
+                    let lod = &mesh.lods[level];
                     let first = jobs.len() as u32;
                     let start = vertex + lod.vertex_start;
-                    for (i, subject) in subjects.iter_mut().enumerate() {
-                        if i % 2 != f || usize::from(i >= 15 && i % 4 >= 2) != level {
+                    for i in subjects_in_lod {
+                        if i % 2 != f {
                             continue;
                         }
                         let DeformAllocation::Ready(slot) =
@@ -1088,9 +1121,7 @@ mod metal {
                             panic!("arena exhausted at {i}")
                         };
                         let palette_row_base = pal.len() as u32;
-                        for _ in &mesh.joints {
-                            pal.extend([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]]);
-                        }
+                        pal.extend_from_slice(bytemuck::cast_slice(&palette));
                         let weight_vec4_base = pal.len() as u32;
                         pal.push([family.weight, 0., 0., 0.]);
                         if i < 2 {
@@ -1103,7 +1134,7 @@ mod metal {
                             weight_vec4_base,
                             flags: if level == 0 { SKIN_JOB_FLAG_MORPHS } else { 0 },
                         });
-                        *subject = (f, level, slot.dst_vertex_base);
+                        subjects[i] = (f, level, slot.dst_vertex_base);
                     }
                     batches.push(DeformBatch {
                         uniform: SkinBatch48 {
@@ -1149,7 +1180,7 @@ mod metal {
             assert_eq!(
                 self.compute
                     .encode_pass0(&mut encoder, Some(&self.prepared), None),
-                4
+                6
             );
             q.submit([encoder.finish()]);
 
@@ -1157,7 +1188,9 @@ mod metal {
             for (i, family) in families.iter().enumerate() {
                 let mesh = &family.mesh;
                 let mut cpu = Vec::new();
-                let palette = vec![[1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.]; 33];
+                let palette = crowd_palette(mesh);
+                let (subject_family, lod, start) = self.subjects[i];
+                assert_eq!((subject_family, lod), (i, 0));
                 deform_lod(
                     &DeformInput {
                         mesh: mesh.view(),
@@ -1178,7 +1211,7 @@ mod metal {
                 let mut encoder = d.create_command_encoder(&Default::default());
                 encoder.copy_buffer_to_buffer(
                     self.arena.buffer(),
-                    u64::from(self.subjects[i].2) * 44,
+                    u64::from(start) * 44,
                     &staging,
                     0,
                     len,
@@ -1738,7 +1771,7 @@ mod metal {
                     end_of_pass_write_index: Some(base + 1),
                 }),
             );
-            assert_eq!(count, 4);
+            assert_eq!(count, 6);
             let color = |view, resolve, clear| {
                 Some(g::RenderPassColorAttachment {
                     view,
@@ -1816,22 +1849,15 @@ mod metal {
                         variant.color_pipeline(body[slot])
                     }
                 };
-                pass.set_pipeline(&self.high.pipelines[pipeline(1, DrawVariant::Steady)]);
-                pass.set_bind_group(1, &self.materials[1].material_organic, &[]);
-                pass.set_vertex_buffer(0, self.rigid_control.slice(..));
-                pass.set_index_buffer(self.rigid_indices.slice(..), g::IndexFormat::Uint32);
-                pass.draw_indexed(0..self.rigid_count, 0, 55..56);
-                for index in 0..world.subjects.len() {
-                    let i = if reverse {
-                        world.subjects.len() - index - 1
-                    } else {
-                        index
-                    };
+                let subject_order = |count| {
+                    (0..count).map(move |index| if reverse { count - index - 1 } else { index })
+                };
+                let bind_subject = |pass: &mut g::RenderPass<'_>, i: usize, card| {
                     let (f, lod, start) = world.subjects[i];
                     let family = &families[f];
                     pass.set_vertex_buffer(0, world.arena.buffer().slice(u64::from(start) * 44..));
                     pass.set_index_buffer(family.indices.slice(..), g::IndexFormat::Uint32);
-                    if main {
+                    if card {
                         pass.set_vertex_buffer(
                             1,
                             family
@@ -1839,37 +1865,56 @@ mod metal {
                                 .slice(u64::from(family.mesh.lods[lod].vertex_start) * 16..),
                         );
                     }
-                    for (slot, range) in &family.ranges[lod] {
-                        if !main && *slot == 5 {
+                    &family.ranges[lod]
+                };
+                let transition = transition && !shadow;
+                let slots = if main {
+                    self.materials.len()
+                } else {
+                    body.len()
+                };
+                for slot in 0..slots {
+                    pass.set_pipeline(&self.high.pipelines[pipeline(slot, DrawVariant::Steady)]);
+                    pass.set_bind_group(1, &self.materials[slot].material_organic, &[]);
+                    if slot == 1 {
+                        pass.set_vertex_buffer(0, self.rigid_control.slice(..));
+                        pass.set_index_buffer(self.rigid_indices.slice(..), g::IndexFormat::Uint32);
+                        pass.draw_indexed(0..self.rigid_count, 0, 55..56);
+                    }
+                    for i in subject_order(world.subjects.len()) {
+                        if transition && i == 0 && slot == 0 {
                             continue;
                         }
-                        if transition && !shadow && i == 0 && *slot == 0 {
-                            for side in if reverse { [1, 0] } else { [0, 1] } {
-                                let row = 56 + side;
-                                let mat = side as usize;
-                                pass.set_pipeline(
-                                    &self.high.pipelines[pipeline(mat, DrawVariant::Dither)],
-                                );
-                                pass.set_bind_group(1, &self.materials[mat].material_organic, &[]);
-                                pass.draw_indexed(range.clone(), 0, row..row + 1);
-                            }
-                        } else {
-                            pass.set_pipeline(
-                                &self.high.pipelines[pipeline(*slot, DrawVariant::Steady)],
-                            );
-                            pass.set_bind_group(1, &self.materials[*slot].material_organic, &[]);
-                            pass.draw_indexed(range.clone(), 0, i as u32..i as u32 + 1);
-                        }
+                        let ranges = bind_subject(&mut pass, i, slot == 5);
+                        pass.draw_indexed(ranges[slot].1.clone(), 0, i as u32..i as u32 + 1);
                     }
-                    if main && i < 15 && !(transition && i == 0) {
-                        let row = 58 + i as u32 * 6;
-                        pass.set_pipeline(&self.high.pipelines["organic_shell"]);
-                        pass.set_bind_group(
-                            1,
-                            self.materials[0].material_organic_shell.as_ref().unwrap(),
-                            &[],
+                }
+                if transition {
+                    let ranges = bind_subject(&mut pass, 0, false);
+                    for side in if reverse { [1, 0] } else { [0, 1] } {
+                        let row = 56 + side;
+                        let slot = side as usize;
+                        pass.set_pipeline(
+                            &self.high.pipelines[pipeline(slot, DrawVariant::Dither)],
                         );
-                        pass.draw_indexed(family.ranges[lod][0].1.clone(), 0, row..row + 6);
+                        pass.set_bind_group(1, &self.materials[slot].material_organic, &[]);
+                        pass.draw_indexed(ranges[0].1.clone(), 0, row..row + 1);
+                    }
+                }
+                if main {
+                    pass.set_pipeline(&self.high.pipelines["organic_shell"]);
+                    pass.set_bind_group(
+                        1,
+                        self.materials[0].material_organic_shell.as_ref().unwrap(),
+                        &[],
+                    );
+                    for i in subject_order(15) {
+                        if transition && i == 0 {
+                            continue;
+                        }
+                        let ranges = bind_subject(&mut pass, i, false);
+                        let row = 58 + i as u32 * 6;
+                        pass.draw_indexed(ranges[0].1.clone(), 0, row..row + 6);
                     }
                 }
             }
@@ -2043,9 +2088,7 @@ mod metal {
                 transition,
             );
             self.q.submit([enc.finish()]);
-            while !self.d.poll(g::Maintain::Poll).is_queue_empty() {
-                std::hint::spin_loop();
-            }
+            self.d.poll(g::Maintain::Wait);
         }
 
         fn run(&self, reverse: bool, expected: u64) -> Run {
@@ -2059,18 +2102,34 @@ mod metal {
             let mut bad = 0;
             let load_before = load();
             for first in (0..WARM + FRAMES).step_by(BATCH) {
-                for i in 0..BATCH {
-                    self.render(i as u32, reverse, false);
+                let count = BATCH.min(WARM + FRAMES - first);
+                let mut frames = Vec::with_capacity(count);
+                for i in 0..count {
+                    let mut enc = self.d.create_command_encoder(&Default::default());
+                    self.studio.encode(
+                        &mut enc,
+                        self.crowd,
+                        self.families,
+                        &self.queries,
+                        i as u32 * QUERIES,
+                        reverse,
+                        false,
+                    );
+                    frames.push(enc.finish());
                 }
-                let mut enc = self.d.create_command_encoder(&Default::default());
-                enc.resolve_query_set(&self.queries, 0..QUERIES * BATCH as u32, &self.resolve, 0);
-                enc.copy_buffer_to_buffer(&self.resolve, 0, &self.staging, 0, BYTES);
-                self.q.submit([enc.finish()]);
-                self.staging
-                    .slice(..)
-                    .map_async(g::MapMode::Read, |r| r.unwrap());
+                let rendered = self.q.submit(frames);
+                self.d.poll(g::Maintain::WaitForSubmissionIndex(rendered));
+
+                let query_count = QUERIES * count as u32;
+                let size = u64::from(query_count) * 8;
+                let mut resolver = self.d.create_command_encoder(&Default::default());
+                resolver.resolve_query_set(&self.queries, 0..query_count, &self.resolve, 0);
+                resolver.copy_buffer_to_buffer(&self.resolve, 0, &self.staging, 0, size);
+                self.q.submit([resolver.finish()]);
+                let staging = self.staging.slice(..size);
+                staging.map_async(g::MapMode::Read, |r| r.unwrap());
                 self.d.poll(g::Maintain::Wait);
-                let bytes = self.staging.slice(..).get_mapped_range();
+                let bytes = staging.get_mapped_range();
                 for (i, pairs) in bytemuck::cast_slice::<_, [[u64; 2]; 9]>(&bytes)
                     .iter()
                     .enumerate()
@@ -2217,7 +2276,7 @@ mod metal {
         ];
         let mut crowd = Crowd::new(&d, &families);
         let deform_err = crowd.verify(&d, &q, &families);
-        assert!(deform_err <= 0.05);
+        assert!(deform_err > 0.0 && deform_err <= 0.05);
         let (wet, reversed, seq_json) = sequence(&mut crowd.arena, &families[0].mesh);
         let studio = Studio::new(&d, &q, root, &families[0].mesh, wet, reversed);
 
@@ -2249,16 +2308,22 @@ mod metal {
             staging,
         };
 
-        bench.render(0, false, true);
-        let fwd_pixels = studio.pixels(&d, &q);
-        check_pixels(&fwd_pixels);
-        let fwd_digest = fnv1a64(&fwd_pixels);
-        bench.render(0, true, true);
-        let rev_digest = fnv1a64(&studio.pixels(&d, &q));
+        let transition_digests = |reverse| {
+            [0, 1].map(|_| {
+                bench.render(0, reverse, true);
+                let pixels = studio.pixels(&d, &q);
+                check_pixels(&pixels);
+                fnv1a64(&pixels)
+            })
+        };
+        let forward = transition_digests(false);
+        let reverse = transition_digests(true);
         assert_eq!(
-            fwd_digest, rev_digest,
+            forward, reverse,
             "coplanar transition changed with submission order"
         );
+        let [_, fwd_digest] = forward;
+        let [_, rev_digest] = reverse;
 
         bench.render(0, false, false);
         bench.render(0, false, false);
