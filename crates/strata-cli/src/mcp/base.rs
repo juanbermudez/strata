@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, fs};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use strata_observe::{
-    check, codes::code_for_scene_error, codes::code_for_step_fault, explain_code, swarm, DiagCode,
+    check, codes::code_for_scene_error, codes::code_for_step_fault, explain_code, DiagCode,
     DiagnosticFinding, PlayVerdict, Query, ScriptedInput, Select, Severity,
 };
 use strata_world::{
