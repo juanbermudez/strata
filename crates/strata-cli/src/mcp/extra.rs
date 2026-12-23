@@ -23,8 +23,6 @@ use super::{
     Session, ToolResult,
 };
 
-// ------------------------------------------------------------------ profile
-
 pub fn profile_blame(s: &mut Session, a: &Value) -> ToolResult {
     let by = match opt::<String>(a, "by")?.as_deref() {
         None | Some("phase") => BlameBy::Phase,
@@ -67,11 +65,47 @@ pub fn profile_ticks(s: &mut Session, a: &Value) -> ToolResult {
 
 pub fn replay_verify(s: &mut Session, a: &Value) -> ToolResult {
     let rows = opt::<usize>(a, "rows")?.unwrap_or_default();
+    let check_work = opt::<bool>(a, "check_work")?.unwrap_or_default();
     let p = s.play.as_ref().ok_or_else(no_play)?;
     let mut tape = p.tape.clone();
     tape.finish(&p.world);
-    let v = swarm::verify_tape_parallel(&tape, super::workers());
-    let mismatch = v.first_mismatch.as_ref().map(|m| {
+    let work = check_work.then(|| tape.verify_with_work(true));
+    let (ok, ticks, mut first_mismatch) = if let Some(w) = &work {
+        (w.ok, w.ticks, w.first_mismatch.clone())
+    } else {
+        let verdict = swarm::verify_tape_parallel(&tape, super::workers());
+        (verdict.ok, verdict.ticks, verdict.first_mismatch)
+    };
+
+    let exact_rows = first_mismatch.as_mut().and_then(|m| {
+        let transient = matches!(m.divergences.as_slice(), [d] if d.field == "transient_hash");
+        if !transient && rows == 0 {
+            return None;
+        }
+        let expected_snapshot = p.engine.history().get(m.tick)?;
+        if expected_snapshot.state_hash() != m.expected {
+            return None;
+        }
+        let keys = tape.keyframe_ticks();
+        let segment = keys
+            .partition_point(|tick| *tick < m.tick)
+            .saturating_sub(1);
+        let exact = tape
+            .verify_segment_with_snapshots(segment, |tick| {
+                (tick == m.tick).then(|| expected_snapshot.clone())
+            })
+            .mismatch?;
+        if exact.tick != m.tick {
+            return None;
+        }
+        if transient {
+            m.divergences = exact.divergences;
+            None
+        } else {
+            Some(exact.divergences)
+        }
+    });
+    let mismatch = first_mismatch.as_ref().map(|m| {
         json!({
             "tick": m.tick,
             "expected": format!("{:016x}", m.expected),
@@ -80,15 +114,22 @@ pub fn replay_verify(s: &mut Session, a: &Value) -> ToolResult {
         })
     });
     let mut result = json!({
-        "ok": v.ok,
-        "ticks": v.ticks,
+        "ok": ok,
+        "ticks": ticks,
         "segments": tape.segment_count(),
         "first_mismatch": mismatch,
     });
-    if let Some(m) = v.first_mismatch.filter(|_| rows > 0) {
+    if let Some(work) = work {
+        result["work_ok"] = json!(work.work_ok);
+        result["first_work_mismatch"] = json!(work
+            .first_work_mismatch
+            .map(|m| { json!({"tick": m.tick, "expected": m.expected, "actual": m.actual}) }));
+    }
+    if let Some(m) = first_mismatch.filter(|_| rows > 0) {
         result["cols"] = json!(["entity", "field", "expected", "actual"]);
         result["rows"] = Value::Array(
-            m.divergences
+            exact_rows
+                .unwrap_or(m.divergences)
                 .into_iter()
                 .take(rows)
                 .map(|d| {
@@ -105,8 +146,6 @@ pub fn replay_verify(s: &mut Session, a: &Value) -> ToolResult {
     }
     Ok(result)
 }
-
-// ----------------------------------------------------------------------- ui
 
 pub fn ui_tree(s: &mut Session, a: &Value) -> ToolResult {
     let view: Option<String> = opt(a, "view")?;
@@ -129,7 +168,6 @@ pub fn ui_tree(s: &mut Session, a: &Value) -> ToolResult {
         .iter()
         .filter_map(|(k, r)| {
             let ui = r.components.ui.as_ref()?;
-            // A node consumes an action it captures or one its behavior handles.
             let mut binds = ui.captures.clone();
             if let Some(def) = r
                 .components
@@ -287,8 +325,6 @@ pub fn critic_check_ui(s: &mut Session, a: &Value) -> ToolResult {
     }))
 }
 
-// ------------------------------------------------------------------- render
-
 const NEAR: f32 = 0.1;
 const FAR: f32 = 200.0;
 
@@ -425,8 +461,6 @@ pub fn render_stats(s: &mut Session, a: &Value) -> ToolResult {
         "stats": stats_json(&stats),
     }))
 }
-
-// ---------------------------------------------------------------------- net
 
 pub fn net_relay_bench(_: &mut Session, a: &Value) -> ToolResult {
     let c = crate::relay_bench::config(

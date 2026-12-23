@@ -58,6 +58,41 @@ impl TickProfileRing {
     }
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkSummary {
+    pub ticks: u64,
+    pub total_phase_units: u64,
+    pub total_dirty_pages: u64,
+    pub peak_tick_units: u64,
+    pub peak_tick: u64,
+}
+
+impl WorkSummary {
+    /// Adds one tick, keeping the earliest tick on a tie for peak work.
+    pub fn record(&mut self, profile: &TickProfile) {
+        let units: u64 = profile.phase_units.into_iter().map(u64::from).sum();
+        if self.ticks == 0
+            || units > self.peak_tick_units
+            || (units == self.peak_tick_units && profile.tick < self.peak_tick)
+        {
+            self.peak_tick_units = units;
+            self.peak_tick = profile.tick;
+        }
+        self.ticks += 1;
+        self.total_phase_units += units;
+        self.total_dirty_pages += u64::from(profile.dirty_pages);
+    }
+}
+
+/// Summarizes retained tick profiles in the inclusive range `[from, to]`.
+pub fn summarize_work(ring: &TickProfileRing, from: u64, to: u64) -> WorkSummary {
+    let mut summary = WorkSummary::default();
+    for profile in ring.range(from, to) {
+        summary.record(profile);
+    }
+    summary
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BlameBy {
     Phase,
