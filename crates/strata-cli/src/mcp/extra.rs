@@ -10,7 +10,7 @@ use strata_net::{
     RollbackSession, RollbackWorld, RoomEpoch, RoomId, SeatId, SeatInput, SeatKey, StateHash, Tick,
     MAX_DATAGRAM_LEN,
 };
-use strata_observe::{check_ui, profile_blame as blame_rows, BlameBy, DiagnosticFinding};
+use strata_observe::{check_ui, profile_blame as blame_rows, swarm, BlameBy, DiagnosticFinding};
 use strata_render::{
     CameraDesc, ClusterBuildStats, ClusterGridConfig, ClusteredLightGrid, PointSpotLight64B,
     CLUSTER_DIMS,
@@ -20,7 +20,7 @@ use strata_world::{scene::LightKindDoc, Phase};
 use super::{
     base::{no_play, opt},
     session::fail,
-    swarm, Session, ToolResult,
+    Session, ToolResult,
 };
 
 // ------------------------------------------------------------------ profile
@@ -66,12 +66,6 @@ pub fn profile_ticks(s: &mut Session, a: &Value) -> ToolResult {
 }
 
 pub fn replay_verify(s: &mut Session, a: &Value) -> ToolResult {
-    #[allow(
-        unused_imports,
-        reason = "Prefer observe's swarm module when its std feature is enabled"
-    )]
-    use strata_observe::*;
-
     let rows = opt::<usize>(a, "rows")?.unwrap_or_default();
     let p = s.play.as_ref().ok_or_else(no_play)?;
     let mut tape = p.tape.clone();
@@ -309,7 +303,7 @@ pub(super) fn camera(eye: [f32; 3], target: [f32; 3]) -> CameraDesc {
     )
 }
 
-fn grid(cap: u32) -> Result<ClusteredLightGrid, super::ToolError> {
+pub(super) fn grid(cap: u32) -> Result<ClusteredLightGrid, super::ToolError> {
     ClusteredLightGrid::new(ClusterGridConfig {
         dims: CLUSTER_DIMS,
         near: NEAR,

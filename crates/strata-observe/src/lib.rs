@@ -12,6 +12,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod change_prove;
 pub mod codes;
 pub mod critic;
 pub mod profile;

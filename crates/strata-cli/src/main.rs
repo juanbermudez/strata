@@ -1,6 +1,7 @@
 mod cook;
 mod dcc;
 mod determinism;
+mod dev;
 mod import;
 mod lookdev;
 mod mcp;
@@ -14,18 +15,15 @@ use std::{
     io::Write,
     path::{Component, Path},
 };
-use strata_app::{AppConfig, HeadlessHostApp, HostApp};
 use strata_core::{
     Bitboard64, BuildingState16B, DetHasher, EntityDelta24B, FxEvent32B, Pcg32, Planar8x8,
     PoseInstance80B,
 };
-use strata_server::{ServerConfig, ShardDrainState};
 
-const FIXTURE_TICKS: u32 = 120;
+pub(crate) const FIXTURE_TICKS: u32 = 120;
 const FIXTURE_HASH: u64 = 0xce55_a5f5_6b9e_bc2f;
-const USAGE: &str =
+pub(crate) const USAGE: &str =
     "usage: strata verify | sim [--ticks N] | pack [--lint] PATH | init DIR | dev [--port PORT] [--headless [--ticks N]] | ui-lab --out PNG [--width W] [--height H] | vfx-lab <FILE | --builtin energy-beam|detonation> --out PNG [--tonemap aces|agx|agx-punchy] | lookdev --out PNG [--glb FILE] [--hdr FILE] [--tonemap aces|agx|agx-punchy] [--interior] [--debug-albedo] [--ref IMAGE] [--gate-strict] | import ... | cook [--target TARGET] [--profile PROFILE] [--verify-lock] ... | qa-gate ... | dcc run ... | mcp [--project DIR] [--dump-tools] | tool NAME [--project DIR] [--args JSON] | relay-bench [--sessions N] [--rooms R] [--seats S] [--ticks T] [--json] | determinism run|compare [--suite organic] [--shard K/N] ...";
-use strata_render::FramePacket;
 fn fixture(ticks: u32) -> u64 {
     let mut rng = Pcg32::from_seed(1);
     let mut h = DetHasher::new();
@@ -98,22 +96,6 @@ fn pack(path: &Path) -> Result<(), String> {
     println!("manifest {:016x}", candidate.content_digest());
     Ok(())
 }
-#[derive(Default)]
-struct Preview {
-    ticks: u64,
-}
-
-impl HostApp for Preview {
-    fn step(&mut self) {
-        self.ticks += 1;
-    }
-    fn frame(&self) -> FramePacket<'_> {
-        FramePacket::triangles(
-            &[[-0.5, -0.5, 0.], [0.5, -0.5, 0.], [0., 0.5, 0.]],
-            [0., 0., 0., 1.],
-        )
-    }
-}
 fn verify() -> Result<(), String> {
     let hash = fixture(FIXTURE_TICKS);
     let mut occupancy = BuildingState16B::new_planar(1, 2, Bitboard64::<Planar8x8>::full().bits);
@@ -137,52 +119,6 @@ fn verify() -> Result<(), String> {
     }
     println!("verified {hash:016x}");
     Ok(())
-}
-
-fn dev(mut args: &[&str]) -> Result<(), String> {
-    let mut port = None;
-    let mut ticks = None;
-    let mut headless = false;
-    while !args.is_empty() {
-        args = match args {
-            ["--port", value, rest @ ..] if port.is_none() => {
-                port = Some(value.parse().map_err(|_| "invalid port")?);
-                rest
-            }
-            ["--headless", rest @ ..] if !headless => {
-                headless = true;
-                rest
-            }
-            ["--ticks", value, rest @ ..] if ticks.is_none() => {
-                ticks = Some(value.parse().map_err(|_| "invalid ticks")?);
-                rest
-            }
-            _ => return Err(USAGE.into()),
-        };
-    }
-    let dev_port = port.unwrap_or(0);
-    ServerConfig {
-        bind: ([127, 0, 0, 1], dev_port).into(),
-        max_clients: 1,
-        drain: ShardDrainState::Ok,
-    }
-    .validate()
-    .map_err(|e| e.to_string())?;
-    let config = AppConfig {
-        dev_port,
-        ..AppConfig::default()
-    };
-    if headless {
-        let ticks = ticks.unwrap_or(FIXTURE_TICKS);
-        let mut host = HeadlessHostApp::new(&config, Preview::default())?;
-        host.run(ticks);
-        println!("previewed {} ticks", host.app.ticks);
-        Ok(())
-    } else if ticks.is_some() {
-        Err("--ticks requires --headless".into())
-    } else {
-        strata_app::run_window(config, Preview::default())
-    }
 }
 
 fn init(path: &Path) -> Result<(), String> {
@@ -227,7 +163,7 @@ fn main() -> Result<std::process::ExitCode, String> {
         }
         ["pack", p] | ["pack", "--lint", p] => pack(Path::new(p)),
         ["init", p] => init(Path::new(p)),
-        ["dev", rest @ ..] => dev(rest),
+        ["dev", rest @ ..] => dev::run(rest),
         ["ui-lab", rest @ ..] => ui_lab::run_ui_lab(rest),
         ["mcp", rest @ ..] => mcp::run_server(rest),
         ["tool", name, rest @ ..] => mcp::run_tool(name, rest),

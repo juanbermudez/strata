@@ -62,6 +62,14 @@ impl Phase {
     }
 }
 
+/// Controls whether `World::step_with_hash_mode` folds `state_hash` every tick.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum HashMode {
+    #[default]
+    EveryTick,
+    EndOnly,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EntityAllocator {
     pub(crate) generations: Vec<u32>,
@@ -882,8 +890,17 @@ impl World {
     /// Advances one tick. On a fault the world is left exactly as before the
     /// call (`INV-07`) and no column holds dirty pages afterwards (`INV-08`).
     pub fn step(&mut self, inputs: &TickInputs) -> Result<TickReport, StepFault> {
+        self.step_with_hash_mode(inputs, HashMode::EveryTick)
+    }
+
+    /// Advances one tick, optionally deferring `state_hash` folding until end of run.
+    pub fn step_with_hash_mode(
+        &mut self,
+        inputs: &TickInputs,
+        hash_mode: HashMode,
+    ) -> Result<TickReport, StepFault> {
         let backup = self.clone();
-        match self.step_inner(inputs) {
+        match self.step_inner(inputs, hash_mode) {
             Ok(r) => Ok(r),
             Err(f) => {
                 *self = backup;
@@ -892,7 +909,11 @@ impl World {
         }
     }
 
-    fn step_inner(&mut self, inputs: &TickInputs) -> Result<TickReport, StepFault> {
+    fn step_inner(
+        &mut self,
+        inputs: &TickInputs,
+        hash_mode: HashMode,
+    ) -> Result<TickReport, StepFault> {
         let t = self.tick;
         let mut report = TickReport {
             tick: t,
@@ -999,7 +1020,10 @@ impl World {
         self.tick += 1;
 
         report.revision = self.revision;
-        report.state_hash = self.state_hash();
+        report.state_hash = match hash_mode {
+            HashMode::EveryTick => self.state_hash(),
+            HashMode::EndOnly => 0,
+        };
         report.emitted = core::mem::take(&mut scratch.emitted);
         report.faults = core::mem::take(&mut scratch.faults);
         report.firings = core::mem::take(&mut scratch.firings);

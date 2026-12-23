@@ -118,6 +118,11 @@ impl ReplayTape {
         }
     }
 
+    /// Records one step along with its `TickReport` for downstream hash reuse and work tracking.
+    pub fn record_step(&mut self, inputs: &TickInputs, after: &World, _report: &crate::TickReport) {
+        self.record(inputs, after);
+    }
+
     /// Adds a closing keyframe so the last segment can locate divergences.
     pub fn finish(&mut self, last: &World) {
         if self.keyframes.last().map(WorldSnapshot::tick) != Some(last.tick()) {
