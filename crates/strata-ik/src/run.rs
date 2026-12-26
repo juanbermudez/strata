@@ -18,6 +18,12 @@ pub struct RunSpec {
     pub run_mps: [f32; 2],
     /// Seconds from one footfall to the next, walking, running and flat out.
     pub step_s: [f32; 3],
+    /// Seconds each foot stays down, as a share of a step: walking and running.
+    pub stance: [f32; 2],
+    /// How far a foot lands to the side of its hip, as a share of the hip's height.
+    pub aside: f32,
+    /// How far the feet shift against an acceleration, in metres for each m/s2.
+    pub lean_s2: f32,
     /// The speed that counts as flat out.
     pub top_mps: f32,
 }
@@ -46,6 +52,9 @@ pub struct RunState {
     /// What each foot pushes up with, as a share of the body's weight.
     pub push: [f32; 2],
 }
+
+/// The mean of `sin(PI * t^0.75)` for t from 0 to 1.
+const PULSE_MEAN: f32 = 0.6560;
 
 fn wrap01(v: f32) -> f32 {
     let v = v - (v as i32) as f32;
@@ -76,7 +85,7 @@ impl RunSpec {
         );
         let [walk_s, run_s, top_s] = self.step_s;
         let step = lerp_f32(lerp_f32(walk_s, run_s, run), top_s, fast) * (1.0 - 0.30 * sideways);
-        let stance = step * lerp_f32(1.24, 0.62, run);
+        let stance = step * lerp_f32(self.stance[0], self.stance[1], run);
         (step, min_f32(stance, self.stance_m / max_f32(0.1, speed)))
     }
 }
@@ -128,16 +137,25 @@ impl RunState {
             self.stepping = false;
             self.push = [0.0; 2];
             for i in 0..2 {
-                fly(&mut gait.legs[i], i, hip(i), vel.y, fwd, yaw, dt, rig, &ground);
+                fly(&mut gait.legs[i], i, hip(i), vel, fwd, yaw, dt, rig, &ground);
             }
             return out;
         }
 
         let moving = speed > 0.35 || abs_f32(yaw_rate) > 0.18;
+        let under = ground(at.x, at.z).height_m;
+        let hip_m = max_f32(1.0, at.y + rig.hip_up_m - under - rig.sole_offset_m);
         let (step_s, stance_s) = spec.timing(speed, sideways);
+        // A hip opens less far to the side than it swings ahead.
+        let aside_m = spec.aside * hip_m;
+        let stance_s = min_f32(stance_s, 2.0 * aside_m / max_f32(0.1, abs_f32(vel_flat.dot(right))));
         let duty = clamp_f32(stance_s / (2.0 * step_s), 0.08, 0.70);
         let track_gap = min_f32(min_foot_gap_m(rig), 1.6 * track);
 
+        // Lands turned halfway to where the body will point when the foot leaves again.
+        let foot_yaw = |ahead: f32| {
+            wrap_angle_f32(yaw + clamp_f32(yaw_rate * (ahead + 0.5 * stance_s), -0.6, 0.6))
+        };
         // Where foot `i` should come down, `ahead` seconds from now.
         let place = |i: usize, ahead: f32, other: Vec3| {
             let side = if i == 0 { -1.0 } else { 1.0 };
@@ -150,16 +168,25 @@ impl RunState {
             };
             let out_m = right.scale(side * track) + fwd.scale(rig.hip_fwd_m + idle);
             let turn = Vec3::new(yaw_rate * out_m.z, 0.0, -yaw_rate * out_m.x);
-            let mut lean = acc_flat.scale(-0.035);
-            let most = 0.55;
+            // To push the body along, a foot stands behind it. To hold it back, ahead of it.
+            let mut lean = acc_flat.scale(-spec.lean_s2);
+            let most = 1.2;
             if lean.len() > most {
                 lean = lean.normalize_or_zero().scale(most);
             }
+            let mut reach = vel_flat.scale(0.5 * stance_s) + if moving { lean } else { Vec3::ZERO };
+            // The lower the body, the less a leg can stretch out along the ground and still carry.
+            let far = 0.62 * hip_m;
+            if reach.len() > far {
+                reach = reach.normalize_or_zero().scale(far);
+            }
+            let over = reach.dot(right);
+            reach = reach + right.scale(clamp_f32(over, -aside_m, aside_m) - over);
             let mut p = at
                 + out_m
-                + vel_flat.scale(ahead + 0.5 * stance_s)
+                + vel_flat.scale(ahead)
                 + turn.scale(min_f32(ahead + 0.5 * stance_s, 0.5))
-                + if moving { lean } else { Vec3::ZERO };
+                + reach;
             // A foot stays on its own side of the other one. In flight the body has moved on, so
             // the other foot counts from where the body will leave it.
             let apart = side * (p - other).dot(right);
@@ -226,7 +253,8 @@ impl RunState {
                         self.stepping = true;
                         self.set_foot_phase(i, duty);
                     }
-                    lift(leg, i, yaw, run, spec, &place, other_at, (1.0 - self.foot_phase(i)) * 2.0 * step_s, &ground);
+                    let swing_s = (1.0 - self.foot_phase(i)) * 2.0 * step_s;
+                    lift(leg, i, foot_yaw(swing_s), run, spec, &place, other_at, swing_s, &ground);
                     out.lifted_leg = Some(i as u8);
                 } else {
                     let done = if self.stepping { clamp_f32(phase / duty, 0.0, 1.0) } else { 0.0 };
@@ -247,7 +275,7 @@ impl RunState {
                     leg.target_pos.y = surf.height_m;
                     leg.target_normal = surf.normal;
                     leg.surface_mat = surf.material;
-                    leg.target_yaw = yaw;
+                    leg.target_yaw = foot_yaw(left_s);
                 }
                 if due || leg.swing_t >= 0.985 {
                     if !due {
@@ -289,13 +317,14 @@ impl RunState {
             self.stepping = false;
         }
 
-        // A foot pushes in one smooth pulse. Over a whole step the pulses add up to the weight.
-        let peak = 0.5 * PI * step_s / max_f32(0.05, 2.0 * step_s * duty);
+        // A foot takes the load fast and lets it go slowly. Over a whole step the pushes add up to
+        // the weight.
+        let peak = step_s / PULSE_MEAN / max_f32(0.05, 2.0 * step_s * duty);
         self.push = [0, 1].map(|i| {
             if gait.legs[i].mode != FootMode::Planted {
                 0.0
             } else if self.stepping {
-                max_f32(0.02, peak * sin_f32(PI * clamp_f32(self.foot_phase(i) / duty, 0.0, 1.0)))
+                max_f32(0.02, peak * sin_f32(PI * pow_f32(clamp_f32(self.foot_phase(i) / duty, 0.0, 1.0), 0.75)))
             } else {
                 0.5
             }
@@ -417,14 +446,14 @@ fn fly(
     leg: &mut FootState,
     i: usize,
     hip: Vec3,
-    vy: f32,
+    vel: Vec3,
     fwd: Vec3,
     yaw: f32,
     dt: f32,
     rig: &LegRigSpec,
     ground: &impl Fn(f32, f32) -> strata_physics::TerrainSample,
 ) {
-    let stand = rig.stand_waist_y_m + rig.hip_up_m;
+    let (stand, vy) = (rig.stand_waist_y_m + rig.hip_up_m, vel.y);
     let lead = i == 1;
     let (reach, sweep, pitch) = if vy > 7.5 {
         (1.0, if lead { -0.5 } else { -1.3 }, 0.55)
@@ -435,7 +464,8 @@ fn fly(
     };
     let at = hip + fwd.scale(sweep);
     let target = Vec3::new(at.x, max_f32(ground(at.x, at.z).height_m, hip.y - reach * stand), at.z);
-    let pull = (target - leg.world_pos).scale(190.0) - leg.foot_vel.scale(25.0);
+    // Damped against the body, which carries the legs along.
+    let pull = (target - leg.world_pos).scale(190.0) + (vel - leg.foot_vel).scale(25.0);
     leg.foot_vel = leg.foot_vel + pull.scale(dt);
     leg.world_pos = leg.world_pos + leg.foot_vel.scale(dt);
     let longest = max_f32(1.0, rig.travel.longest_m - 0.1);

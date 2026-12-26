@@ -1317,6 +1317,8 @@ pub fn step_airborne_leg(
 }
 
 mod multi_leg;
+mod hip;
+pub use hip::*;
 mod run;
 pub use run::*;
 pub use multi_leg::FootLayout;
