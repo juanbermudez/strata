@@ -22,6 +22,9 @@ pub struct RunSpec {
     pub stance: [f32; 2],
     /// How far a foot lands to the side of its hip, as a share of the hip's height.
     pub aside: f32,
+    /// How far ahead of its hip a foot swings, as a share of how far below it is. Keeps a raised
+    /// thigh clear of the body.
+    pub reach: f32,
     /// How far the feet shift against an acceleration, in metres for each m/s2.
     pub lean_s2: f32,
     /// The speed that counts as flat out.
@@ -137,7 +140,7 @@ impl RunState {
             self.stepping = false;
             self.push = [0.0; 2];
             for i in 0..2 {
-                fly(&mut gait.legs[i], i, hip(i), vel, fwd, yaw, dt, rig, &ground);
+                fly(&mut gait.legs[i], i, hip(i), vel, fwd, yaw, dt, spec.reach, rig, &ground);
             }
             return out;
         }
@@ -249,7 +252,7 @@ impl RunState {
                 let late = longest > 0.0 && leg.ankle(fwd, rig).dist(pin) > longest;
                 let phase = self.foot_phase(i);
                 if late || (self.stepping && phase >= duty && phase < 0.995) {
-                    if late && phase < duty {
+                    if late && (phase < duty || !self.stepping) {
                         self.stepping = true;
                         self.set_foot_phase(i, duty);
                     }
@@ -304,6 +307,8 @@ impl RunState {
                     leg.pass_around(other_at, smootherstep_f32(leg.swing_t), rig.travel.pass_m * (1.0 - run));
                     // No higher than the leg can fold, and never into the ground.
                     let ceiling = pin.y - rig.sole_offset_m - rig.travel.shortest_m;
+                    let ahead = max_f32(0.0, (leg.world_pos - pin).dot(fwd));
+                    let ceiling = min_f32(ceiling, pin.y - rig.sole_offset_m - ahead / spec.reach);
                     let floor = ground(leg.world_pos.x, leg.world_pos.z).height_m;
                     leg.world_pos.y = max_f32(min_f32(leg.world_pos.y, ceiling), floor);
                     fastest = max_f32(fastest, flat(leg.target_pos - leg.start_pos).len() / max_f32(0.18, leg.swing_duration));
@@ -450,6 +455,7 @@ fn fly(
     fwd: Vec3,
     yaw: f32,
     dt: f32,
+    most_ahead: f32,
     rig: &LegRigSpec,
     ground: &impl Fn(f32, f32) -> strata_physics::TerrainSample,
 ) {
@@ -458,7 +464,7 @@ fn fly(
     let (reach, sweep, pitch) = if vy > 7.5 {
         (1.0, if lead { -0.5 } else { -1.3 }, 0.55)
     } else if vy > -2.5 {
-        (0.62, if lead { 0.9 } else { -0.7 }, 0.40)
+        (0.72, if lead { 0.9 } else { -0.7 }, 0.40)
     } else {
         (0.97, if lead { 0.9 } else { -0.1 }, 0.10)
     };
@@ -472,6 +478,12 @@ fn fly(
     let off = leg.world_pos - hip;
     if off.len() > longest {
         leg.world_pos = hip + off.normalize_or_zero().scale(longest);
+    }
+    let ahead = max_f32(0.0, (leg.world_pos - hip).dot(fwd));
+    let ceiling = hip.y - rig.sole_offset_m - max_f32(rig.travel.shortest_m, ahead / most_ahead);
+    if leg.world_pos.y > ceiling {
+        leg.world_pos.y = ceiling;
+        leg.foot_vel.y = min_f32(vy, leg.foot_vel.y);
     }
     let surf = ground(leg.world_pos.x, leg.world_pos.z);
     if leg.world_pos.y < surf.height_m {
