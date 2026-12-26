@@ -19,7 +19,7 @@ const RIG: LegRigSpec = LegRigSpec {
     max_step_height_m: 1.45,
     max_stride_reach_m: 2.65,
     foot_out_m: 0.0,
-    min_reach_m: 0.0,
+    travel: LegTravel::FREE,
 };
 const UP: Vec3 = Vec3::new(0.0, 1.0, 0.0);
 const FORWARD: Vec3 = Vec3::new(1.0, 0.0, 0.0);
@@ -309,64 +309,131 @@ fn splayed_feet_walk_outside_their_hips_and_keep_their_gap_in_a_sidestep() {
             if vx > 0.0 {
                 assert!((apart - 3.10).abs() < 0.05, "tick {frame}: {apart}");
             } else {
-                assert!(apart > 1.5, "tick {frame}: {apart}");
+                assert!(apart > 2.0, "tick {frame}: {apart}");
+                // The feet may close up, but the body stays between them.
+                let body = vz * t;
+                let [left, right] = [0, 1].map(|i| gait.legs[i].world_pos.z);
+                assert!(
+                    left > body && right < body,
+                    "tick {frame}: {left} {body} {right}"
+                );
             }
         }
     }
 }
 
-#[test]
-fn a_swinging_leg_never_folds_shorter_than_it_can() {
+/// Shortest hip to ankle, highest knee over the hip and lowest sole of a low, brisk walk.
+fn crouch_walk(rig: &LegRigSpec) -> [f32; 3] {
     let terrain = TerrainField::new_flat(0., 400., -12., 12.);
     let obstacles = ObstacleRegistry::new();
-    let shortest = |rig: &LegRigSpec| {
+    let mut gait = BipedalGaitState::default();
+    gait.reset_standing(34., 0., 0., rig, &terrain, &obstacles);
+    let waist = rig.stand_waist_y_m - rig.crouch_drop_m;
+    let speed = 5.0f32;
+    let [mut shortest, mut knee, mut sole] = [f32::MAX, f32::MIN, f32::MAX];
+    for frame in 1..=360 {
+        let x = 34. + frame as f32 * speed / 60.;
+        gait.step_with_support(
+            x,
+            waist,
+            0.,
+            0.,
+            speed,
+            0.,
+            0.,
+            0.,
+            0.8,
+            40.,
+            0.,
+            0.,
+            false,
+            0.,
+            waist + rig.hip_up_m - rig.sole_offset_m,
+            1. / 60.,
+            rig,
+            &terrain,
+            &obstacles,
+        );
+        for (i, foot) in gait.legs.iter().enumerate() {
+            let side = if i == 0 {
+                rig.hip_lat_m
+            } else {
+                -rig.hip_lat_m
+            };
+            let hip = Vec3::new(x + rig.hip_fwd_m, waist + rig.hip_up_m, side);
+            let ankle = foot.ankle(FORWARD, rig);
+            let leg = solve_two_link(hip, ankle, -FORWARD, UP, rig.l1_thigh_m, rig.l2_shin_m);
+            shortest = shortest.min(hip.dist(ankle));
+            knee = knee.max(leg.knee.y - hip.y);
+            sole = sole.min(foot.world_pos.y);
+        }
+    }
+    [shortest, knee, sole]
+}
+
+#[test]
+fn a_swinging_leg_stays_inside_its_travel() {
+    let [shortest, knee, _] = crouch_walk(&RIG);
+    assert!(shortest < 2.6 && knee > 0.6, "{shortest} {knee}");
+    let travel = LegTravel {
+        shortest_m: 2.9,
+        ..LegTravel::FREE
+    };
+    let [shortest, _, sole] = crouch_walk(&LegRigSpec { travel, ..RIG });
+    assert!(shortest > 2.9 - 1e-3, "{shortest}");
+    assert!(sole >= 0.0, "a foot went through the ground: {sole}");
+    let travel = LegTravel {
+        knee_over_hip_m: 0.2,
+        ..LegTravel::FREE
+    };
+    let [_, knee, sole] = crouch_walk(&LegRigSpec { travel, ..RIG });
+    assert!(knee < 0.21, "{knee}");
+    assert!(sole >= 0.0, "a foot went through the ground: {sole}");
+}
+
+#[test]
+fn a_swinging_foot_goes_around_the_planted_one_in_a_spin() {
+    let terrain = TerrainField::new_flat(-20., 20., -20., 20.);
+    let obstacles = ObstacleRegistry::new();
+    let closest = |rig: &LegRigSpec| {
         let mut gait = BipedalGaitState::default();
-        gait.reset_standing(34., 0., 0., rig, &terrain, &obstacles);
-        let waist = rig.stand_waist_y_m - rig.crouch_drop_m;
-        let (speed, mut least, mut lowest) = (5.0f32, f32::MAX, f32::MAX);
-        for frame in 1..=360 {
-            let x = 34. + frame as f32 * speed / 60.;
+        gait.reset_standing(0., 0., 0., rig, &terrain, &obstacles);
+        let (rate, mut least) = (4.2f32, f32::MAX);
+        for frame in 1..=600 {
             gait.step_with_support(
-                x,
-                waist,
                 0.,
-                0.,
-                speed,
+                rig.stand_waist_y_m,
                 0.,
                 0.,
                 0.,
+                0.,
+                frame as f32 * rate / 60.,
+                rate,
                 0.8,
                 40.,
                 0.,
                 0.,
                 false,
                 0.,
-                waist + rig.hip_up_m - rig.sole_offset_m,
+                rig.stand_waist_y_m + rig.hip_up_m - rig.sole_offset_m,
                 1. / 60.,
                 rig,
                 &terrain,
                 &obstacles,
             );
-            for (i, foot) in gait.legs.iter().enumerate() {
-                let side = if i == 0 {
-                    rig.hip_lat_m
-                } else {
-                    -rig.hip_lat_m
-                };
-                let hip = Vec3::new(x + rig.hip_fwd_m, waist + rig.hip_up_m, side);
-                least = least.min(hip.dist(foot.ankle(FORWARD, rig)));
-                lowest = lowest.min(foot.world_pos.y);
-            }
+            let apart = gait.legs[0].world_pos - gait.legs[1].world_pos;
+            least = least.min(Vec3::new(apart.x, 0., apart.z).len());
         }
-        (least, lowest)
+        least
     };
-    assert!(shortest(&RIG).0 < 2.6);
-    let (least, lowest) = shortest(&LegRigSpec {
-        min_reach_m: 2.9,
-        ..RIG
-    });
-    assert!(least > 2.9 - 1e-3, "{least}");
-    assert!(lowest >= 0.0, "a foot went through the ground: {lowest}");
+    let straight = closest(&SPLAYED);
+    let travel = LegTravel {
+        pass_m: 2.1,
+        ..LegTravel::FREE
+    };
+    let around = closest(&LegRigSpec { travel, ..SPLAYED });
+    assert!(straight < 1.8, "{straight}");
+    assert!(around > 2.1 - 1e-3, "{around}");
 }
 
 #[test]
@@ -385,5 +452,52 @@ fn a_nested_strut_spans_its_pins_without_stretching() {
         }
         let up = frame.transform_dir(UP);
         assert!(up.dist((upper - lower).normalize_or_zero()) < 1e-5);
+    }
+}
+
+#[test]
+fn a_foot_outside_its_legs_travel_moves_in_one_piece() {
+    let rig = LegRigSpec {
+        travel: LegTravel {
+            shortest_m: 2.5,
+            longest_m: 5.8,
+            ..LegTravel::FREE
+        },
+        pole_mode: 2,
+        ..RIG
+    };
+    let hip = Vec3::new(0., 2., 0.);
+    let solve = |foot: Vec3, yaw: f32| {
+        let right = Vec3::new(0., 0., 1.);
+        solve_analytical_leg_3d(
+            hip,
+            foot,
+            UP,
+            FORWARD,
+            right,
+            yaw,
+            0.,
+            0.,
+            0.,
+            0.,
+            Vec3::ZERO,
+            &rig,
+        )
+    };
+    for (foot, span) in [
+        (Vec3::new(0.3, 0., 0.9), 2.5),
+        (Vec3::new(-6., -3., 0.4), 5.8),
+    ] {
+        let leg = solve(foot, 0.);
+        assert!((leg.ankle_gl.dist(hip) - span).abs() < 1e-4);
+        assert!((leg.ankle_gl.dist(leg.foot_gl) - rig.sole_offset_m).abs() < 1e-4);
+    }
+
+    // Pole mode 2 keeps the hinge square to the body, whichever way the foot points.
+    for yaw in [-0.8, 0., 0.8] {
+        let leg = solve(Vec3::new(1.2, -2.5, 0.8), yaw);
+        let hinge = leg.thigh_mat.transform_dir(Vec3::new(0., 0., 1.));
+        assert!(hinge.dot(FORWARD).abs() < 1e-5, "{yaw}: {hinge:?}");
+        assert!(hinge.z > 0.9);
     }
 }

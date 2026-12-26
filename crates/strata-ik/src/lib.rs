@@ -54,8 +54,30 @@ pub struct LegRigSpec {
 
     /// How far outside its hip each foot stands. Zero puts it straight below.
     pub foot_out_m: f32,
-    /// Shortest hip to ankle this leg can fold to. Zero leaves that to the two links.
-    pub min_reach_m: f32,
+    pub travel: LegTravel,
+}
+
+/// How far a leg can fold and straighten, when more than its two links decide that. A zero is no
+/// limit.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct LegTravel {
+    /// Shortest and longest hip to ankle.
+    pub shortest_m: f32,
+    pub longest_m: f32,
+    /// Highest the knee may rise above the hip, for hips tucked under the body.
+    pub knee_over_hip_m: f32,
+    /// Closest a swinging foot may pass the planted one, centre to centre.
+    pub pass_m: f32,
+}
+
+impl LegTravel {
+    pub const FREE: Self = Self {
+        shortest_m: 0.0,
+        longest_m: 0.0,
+        knee_over_hip_m: 0.0,
+        pass_m: 0.0,
+    };
 }
 
 impl LegRigSpec {
@@ -106,9 +128,11 @@ impl FootAxes {
 }
 
 /// Closest two feet may stand, centre to centre across the body: two soles and
-/// over half a metre of clear ground, and never so wide that a narrow rig has to splay.
+/// over half a metre of clear ground, and never so wide that a narrow rig has to splay. A wide rig
+/// keeps a wider gap, or its trailing foot would close up past the middle of the body.
 pub fn min_foot_gap_m(rig: &LegRigSpec) -> f32 {
-    min_f32(2.0 * rig.foot_radius_m + 0.60, 1.5 * rig.track_m())
+    let clear = max_f32(2.0 * rig.foot_radius_m + 0.60, 1.375 * rig.track_m());
+    min_f32(clear, 1.5 * rig.track_m())
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -190,16 +214,54 @@ impl FootState {
             + Vec3::new(0.0, self.heel_lift_m, 0.0)
     }
 
-    /// Lowers a lifted foot until its leg is as long as the shortest it can fold to. The ground
-    /// comes first, so a foot never goes through it.
-    fn keep_min_reach(&mut self, hip: Vec3, ground_y: f32, body_fwd: Vec3, rig: &LegRigSpec) {
-        if rig.min_reach_m <= 0.0 {
+    /// Bends a swing around the planted foot. A sharp turn puts that foot right on the straight
+    /// line, and the swinging leg would pass through the planted one.
+    fn pass_around(&mut self, planted: Vec3, along: f32, room_m: f32) {
+        let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
+        let path = flat(self.target_pos - self.start_pos).normalize_or_zero();
+        if room_m <= 0.0 || path == Vec3::ZERO {
             return;
         }
+        let from = flat(self.start_pos - planted).len();
+        let to = flat(self.target_pos - planted).len();
+        let room = min_f32(room_m, lerp_f32(from, to, along));
+        let aside = Vec3::new(-path.z, 0.0, path.x);
+        let off = flat(self.world_pos - planted);
+        let (ahead, beside) = (off.dot(path), off.dot(aside));
+        let need = sqrt_f32(max_f32(0.0, room * room - ahead * ahead));
+        if abs_f32(beside) < need {
+            let side = if beside < 0.0 { -1.0 } else { 1.0 };
+            self.world_pos = self.world_pos + aside.scale(side * need - beside);
+        }
+    }
+
+    /// Lowers a lifted foot until its leg folds no further than it can. The ground comes first, so
+    /// a foot never goes through it.
+    fn keep_travel(&mut self, hip: Vec3, ground_y: f32, body_fwd: Vec3, rig: &LegRigSpec) {
+        let LegTravel {
+            shortest_m,
+            knee_over_hip_m,
+            ..
+        } = rig.travel;
         let ankle = self.ankle(body_fwd, rig);
-        let (dx, dz) = (ankle.x - hip.x, ankle.z - hip.z);
-        let drop = rig.min_reach_m * rig.min_reach_m - dx * dx - dz * dz;
-        let over = ankle.y - (hip.y - sqrt_f32(max_f32(0.0, drop)));
+        let mut over = 0.0;
+        if shortest_m > 0.0 {
+            let (dx, dz) = (ankle.x - hip.x, ankle.z - hip.z);
+            let drop = shortest_m * shortest_m - dx * dx - dz * dz;
+            over = max_f32(0.0, ankle.y - (hip.y - sqrt_f32(max_f32(0.0, drop))));
+        }
+        if knee_over_hip_m > 0.0 {
+            let (upper, lower) = (rig.l1_thigh_m, rig.l2_shin_m);
+            for _ in 0..8 {
+                let at = ankle - Vec3::new(0.0, over, 0.0);
+                let leg = solve_two_link(hip, at, -body_fwd, body_fwd, upper, lower);
+                let high = leg.knee.y - hip.y - knee_over_hip_m;
+                if high < 1e-3 {
+                    break;
+                }
+                over += high;
+            }
+        }
         if over > 0.0 {
             self.world_pos.y = max_f32(self.world_pos.y - over, ground_y);
             self.foot_vel.y = min_f32(self.foot_vel.y, 0.0);
@@ -530,6 +592,58 @@ impl BipedalGaitState {
             obstacles.project_outside_solids(raw_x, raw_z, rig.foot_radius_m, rig.max_step_height_m)
         };
 
+        // Starts a swing from where the foot stands.
+        let lift_off = |leg: &mut FootState, idx: usize, (tx, tz): (f32, f32)| {
+            let (d_leg, d_other) = (d_legs[idx], d_legs[1 - idx]);
+            let start = leg.world_pos;
+            let span = sqrt_f32((tx - start.x) * (tx - start.x) + (tz - start.z) * (tz - start.z));
+            let surf_t = obstacles.sample_surface(
+                terrain,
+                tx,
+                tz,
+                rig.foot_radius_m,
+                rig.max_step_height_m,
+            );
+
+            let mut peak_obs_y = max_f32(start.y, surf_t.height_m);
+            for u in [0.20f32, 0.35, 0.50, 0.65, 0.80] {
+                let sx = lerp_f32(start.x, tx, u);
+                let sz = lerp_f32(start.z, tz, u);
+                let mid_s = obstacles.sample_surface(
+                    terrain,
+                    sx,
+                    sz,
+                    rig.foot_radius_m * 0.75,
+                    rig.max_step_height_m,
+                );
+                peak_obs_y = max_f32(peak_obs_y, mid_s.height_m);
+            }
+            let base_mid_y = 0.5 * (start.y + surf_t.height_m);
+            let h_nom = clamp_f32(0.84 + 0.16 * span, 0.84, 1.58)
+                * (1.0 - 0.40 * d_leg)
+                * (1.0 - 0.30 * tau);
+            let h_clear = max_f32(h_nom, (peak_obs_y - base_mid_y) + 0.44);
+
+            let base_dur = clamp_f32(0.42 - 0.20 * speed_norm + span * 0.012, 0.19, 0.48);
+            let dur = base_dur
+                * clamp_f32(load_ratio, 0.85, 1.35)
+                * (1.0 + 0.38 * d_leg)
+                * (1.0 - 0.12 * d_other)
+                * (1.0 + 0.30 * tau);
+
+            leg.mode = FootMode::Swinging;
+            leg.swing_t = 0.0;
+            leg.start_pos = start;
+            leg.start_yaw = leg.foot_yaw;
+            leg.start_pitch = leg.foot_pitch;
+            leg.target_pos = Vec3::new(tx, surf_t.height_m, tz);
+            leg.target_normal = surf_t.normal;
+            leg.surface_mat = surf_t.material;
+            leg.target_yaw = heading_yaw;
+            leg.swing_duration = clamp_f32(dur, 0.19, 0.70);
+            leg.arc_clearance_m = clamp_f32(h_clear, 0.65, 2.25);
+        };
+
         let mut stance_lag = [0.0f32; 2];
         for (i, lag) in stance_lag.iter_mut().enumerate() {
             let side = if i == 0 { -1.0 } else { 1.0 };
@@ -581,7 +695,7 @@ impl BipedalGaitState {
                     rig.foot_radius_m,
                     rig.max_step_height_m,
                 );
-                leg.keep_min_reach(hip_pin, min_f32(ground.height_m, foot.y), fwd, rig);
+                leg.keep_travel(hip_pin, min_f32(ground.height_m, foot.y), fwd, rig);
                 continue;
             }
 
@@ -661,6 +775,7 @@ impl BipedalGaitState {
                     leg.world_pos.x = lerp_f32(leg.start_pos.x, leg.target_pos.x, h_t);
                     leg.world_pos.z = lerp_f32(leg.start_pos.z, leg.target_pos.z, h_t);
                     leg.world_pos.y = base_y + lift_curve * leg.arc_clearance_m;
+                    leg.pass_around(footing[1 - i], h_t, rig.travel.pass_m);
                     leg.foot_yaw = lerp_angle_f32(leg.start_yaw, leg.target_yaw, h_t);
                     leg.heel_lift_m = 0.0;
 
@@ -691,7 +806,7 @@ impl BipedalGaitState {
                     leg.foot_pitch_vel += a_acc * dt;
                     leg.foot_pitch =
                         clamp_f32(leg.foot_pitch + leg.foot_pitch_vel * dt, -0.58, 0.58);
-                    leg.keep_min_reach(hip_pin, base_y, fwd, rig);
+                    leg.keep_travel(hip_pin, base_y, fwd, rig);
 
                     let hang = sin_f32(PI * clamp_f32(t * 1.05, 0.0, 1.0));
                     let front_tgt = leg.foot_pitch * 0.35 + 0.42 * hang;
@@ -785,6 +900,15 @@ impl BipedalGaitState {
                 leg.toe_front_ang =
                     clamp_f32(leg.toe_front_ang + leg.toe_front_vel * dt, -0.58, 0.58);
                 leg.toe_back_ang = clamp_f32(leg.toe_back_ang + leg.toe_back_vel * dt, -0.58, 0.58);
+
+                // Out of length. It leaves the ground now, even with the other foot in the air, or
+                // the body would drag it along.
+                let longest_m = rig.travel.longest_m;
+                if longest_m > 0.0 && leg.ankle(fwd, rig).dist(hip_pin) > longest_m {
+                    lift_off(leg, i, ideal_target(i, est_swing_dur));
+                    self.step_parity = (1 - i) as u8;
+                    out.lifted_leg = Some(i as u8);
+                }
             }
         }
 
@@ -811,8 +935,6 @@ impl BipedalGaitState {
                     self.transfer.active = false;
                     let idx = (self.transfer.swing_leg_idx as usize).min(1);
                     let other = 1 - idx;
-                    let d_leg = d_legs[idx];
-                    let d_other = d_legs[other];
 
                     let (tx, tz) = ideal_target(idx, est_swing_dur);
                     self.legs[idx].mode = FootMode::Planted;
@@ -822,54 +944,7 @@ impl BipedalGaitState {
                     let yaw_err = abs_f32(wrap_angle_f32(heading_yaw - self.legs[idx].foot_yaw));
 
                     if span > 0.22 || yaw_err > 0.24 {
-                        let surf_t = obstacles.sample_surface(
-                            terrain,
-                            tx,
-                            tz,
-                            rig.foot_radius_m,
-                            rig.max_step_height_m,
-                        );
-
-                        let mut peak_obs_y = max_f32(start.y, surf_t.height_m);
-                        for u in [0.20f32, 0.35, 0.50, 0.65, 0.80] {
-                            let sx = lerp_f32(start.x, tx, u);
-                            let sz = lerp_f32(start.z, tz, u);
-                            let mid_s = obstacles.sample_surface(
-                                terrain,
-                                sx,
-                                sz,
-                                rig.foot_radius_m * 0.75,
-                                rig.max_step_height_m,
-                            );
-                            peak_obs_y = max_f32(peak_obs_y, mid_s.height_m);
-                        }
-                        let base_mid_y = 0.5 * (start.y + surf_t.height_m);
-                        let h_nom = clamp_f32(0.84 + 0.16 * span, 0.84, 1.58)
-                            * (1.0 - 0.40 * d_leg)
-                            * (1.0 - 0.30 * tau);
-                        let h_clear = max_f32(h_nom, (peak_obs_y - base_mid_y) + 0.44);
-
-                        let base_dur =
-                            clamp_f32(0.42 - 0.20 * speed_norm + span * 0.012, 0.19, 0.48);
-                        let dur = base_dur
-                            * clamp_f32(load_ratio, 0.85, 1.35)
-                            * (1.0 + 0.38 * d_leg)
-                            * (1.0 - 0.12 * d_other)
-                            * (1.0 + 0.30 * tau);
-
-                        let leg = &mut self.legs[idx];
-                        leg.mode = FootMode::Swinging;
-                        leg.swing_t = 0.0;
-                        leg.start_pos = start;
-                        leg.start_yaw = leg.foot_yaw;
-                        leg.start_pitch = leg.foot_pitch;
-                        leg.target_pos = Vec3::new(tx, surf_t.height_m, tz);
-                        leg.target_normal = surf_t.normal;
-                        leg.surface_mat = surf_t.material;
-                        leg.target_yaw = heading_yaw;
-                        leg.swing_duration = clamp_f32(dur, 0.19, 0.70);
-                        leg.arc_clearance_m = clamp_f32(h_clear, 0.65, 2.25);
-
+                        lift_off(&mut self.legs[idx], idx, (tx, tz));
                         self.step_parity = other as u8;
                         out.lifted_leg = Some(idx as u8);
                     }
@@ -1026,15 +1101,21 @@ pub fn solve_analytical_leg_3d(
         up: u_tilted,
     } = FootAxes::new(foot_normal_gl, pelvis_fwd_gl, foot_yaw, foot_pitch);
 
-    let mut ankle_raw =
-        foot_gl + u_tilted.scale(rig.sole_offset_m) + Vec3::new(0.0, heel_lift_m, 0.0);
-    let span = ankle_raw - hip_gl;
-    if span.len() < rig.min_reach_m {
-        let mut away = span.normalize_or_zero();
+    let sole_to_ankle = u_tilted.scale(rig.sole_offset_m) + Vec3::new(0.0, heel_lift_m, 0.0);
+    let (mut foot_gl, mut ankle_raw) = (foot_gl, foot_gl + sole_to_ankle);
+    let span_m = ankle_raw.dist(hip_gl);
+    let mut can_m = max_f32(span_m, rig.travel.shortest_m);
+    if rig.travel.longest_m > 0.0 {
+        can_m = min_f32(can_m, rig.travel.longest_m);
+    }
+    if can_m != span_m {
+        // Out of this leg's travel. The whole foot moves, so it stays on its ankle.
+        let mut away = (ankle_raw - hip_gl).normalize_or_zero();
         if away == Vec3::ZERO {
             away = Vec3::new(0.0, -1.0, 0.0);
         }
-        ankle_raw = hip_gl + away.scale(rig.min_reach_m);
+        ankle_raw = hip_gl + away.scale(can_m);
+        foot_gl = ankle_raw - sole_to_ankle;
     }
     let mut f_leg = (pelvis_fwd_gl + f_slope).normalize_or_zero();
     if f_leg.len_sq() < 0.01 || rig.pole_mode == 2 {
