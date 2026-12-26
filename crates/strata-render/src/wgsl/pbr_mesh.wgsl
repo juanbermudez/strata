@@ -20,22 +20,119 @@ fn wind_position(v: Vertex, i: u32) -> vec3f {
     return shadow_alpha_at(v, vec4f(wind_position(v, i), 1.));
 }
 
+// Slope of small wind-and-current ripples at p, from a metre long down to a hand's
+// width. Each size fades out before it shrinks below a pixel.
+fn ripple_slope(p: vec2f, pixel_m: f32) -> vec2f {
+    let turn = mat2x2f(0.80, 0.60, -0.60, 0.80);
+    var slope = vec2f(0.);
+    var q = p;
+    var back = mat2x2f(1., 0., 0., 1.);
+    var freq = 0.9;
+    var gain = 0.085;
+    for (var octave = 0; octave < 4; octave++) {
+        let keep = 1. - smoothstep(0.25, 0.9, pixel_m * freq);
+        slope += back * noise2d_grad_xy(q * freq + 17.3 * f32(octave)).yz * gain * keep;
+        q = turn * q;
+        back = back * transpose(turn);
+        freq *= 2.3;
+        gain *= 0.80;
+    }
+    return slope;
+}
+
+// Shallow running water: ripples ride the current, the bed shows through by depth, and
+// the sheet thins to wet ground at the bank.
+fn stream_surface(i: Vary, v: vec3f, dist: f32, z: f32, g: GroundSample) -> Output {
+    let flow = mat.water_flow;
+    let depth = clamp(i.uv.y, 0., 1.) * flow.y;
+    let p = i.world.xz;
+    let dx = dpdx(p);
+    let dy = dpdy(p);
+    let pixel_m = max(length(dx), length(dy));
+    let down = normalize(i.t.xz + vec2f(1e-6, 0.));
+
+    // Two copies of the pattern slide a stretch downstream and swap while unseen.
+    let reach = 1.5;
+    let phase = fract(f.eye.w * flow.x + noise2d_grad_xy(p * 0.11).x);
+    let half_phase = fract(phase + 0.5);
+    let swap = abs(2. * phase - 1.);
+    var slope = mix(ripple_slope(p - down * phase * reach, pixel_m),
+                    ripple_slope(p - down * half_phase * reach + 41.7, pixel_m), swap);
+    // Fast over the shallows, glassy over the pools.
+    let riffle = smoothstep(0.35, 0.75, noise2d_grad_xy(p * 0.19 + 5.1).x) * (1. - smoothstep(0.12, 0.60, depth));
+    slope -= down * dot(slope, down) * 0.40;
+    slope *= mat.water.y * mix(0.50, 1.60, riffle);
+    let n = normalize(vec3f(-slope.x, 1., -slope.y));
+
+    // Look down the bent ray to the bed.
+    let bent = refract(-v, n, 0.752);
+    let path = depth / max(-bent.y, 0.35);
+    let scale = mat.water.x;
+    let bed_uv = (p + bent.xz * path) * scale;
+    // At the bank the sheet is only wet ground, in uneven laps.
+    let film = smoothstep(0.01, 0.13, depth + 0.05 * (noise2d_grad_xy(p * 1.7).x - 0.5));
+    let wet = mix(0.95, 0.55, smoothstep(0., 0.12, depth));
+    let bed = textureSampleGrad(albedo, surf_sampler, bed_uv, dx * scale, dy * scale).rgb * mat.water_bed.rgb * wet;
+    if f.extra.y > 0.5 {
+        return output(bed, 0., z, 1.);
+    }
+    let sun = f.sun_dir.xyz;
+    var shadow = cloud_shadow(i.world);
+    if z < f.shadow_splits.z * 0.95 {
+        shadow = visibility(i.world, vec3f(0., 1., 0.), max(sun.y, 0.), z, i.pos.xy);
+    }
+    let sunlight = f.sun.rgb * max(sun.y, 0.) * shadow;
+    let ambient = ambient_irradiance(vec3f(0., 1., 0.), g) / 3.14159;
+    // Ripples focus sunlight into a faint moving net on the bed.
+    let net = 1. - abs(2. * noise2d_grad_xy((p + slope * 2.) * 2.6).x - 1.);
+    let caustic = 1. + (net * net * 1.4 - 0.45) * smoothstep(0.03, 0.25, depth) * (1. - smoothstep(12., 40., dist));
+    let clear = exp(-vec3f(0.85, 0.58, 0.95) * mat.water.z * (depth + path));
+    let murk = mat.color.rgb * (ambient + sunlight * 0.35);
+    var under = bed * (ambient + sunlight * caustic) * clear + murk * (1. - clear);
+
+    // Broken water where it runs thin and fast.
+    let foam_a = p - down * phase * reach;
+    let foam_b = p - down * half_phase * reach + 9.4;
+    let lace = mix(noise2d_grad_xy(foam_a * 3.1).x * 0.6 + noise2d_grad_xy(foam_a * 11.).x * 0.4,
+                   noise2d_grad_xy(foam_b * 3.1).x * 0.6 + noise2d_grad_xy(foam_b * 11.).x * 0.4, swap);
+    let foam = flow.w * riffle * smoothstep(0.03, 0.12, depth) * smoothstep(0.50, 0.82, lace);
+    under = mix(under, vec3f(0.62) * (ambient + sunlight), clamp(foam, 0., 0.75));
+
+    let rough = mix(0.045, 0.16, smoothstep(10., 160., dist));
+    let mirror = reflect(-v, n);
+    var reflection = f.landscape.z * textureSampleLevel(env, clamp_sampler, vec3f(mirror.x, max(mirror.y, 0.02), mirror.z), rough * 5.).rgb;
+    if f.extra.x > 0.5 && f.misc.x == 0.0 {
+        let uv = i.pos.xy / f.viewport.xy + n.xz * 0.05;
+        let border = min(uv, 1. - uv);
+        let valid = smoothstep(0., 0.02, min(border.x, border.y)) * (1. - smoothstep(0.08, 0.5, abs(i.world.y - f.horizon.w)));
+        reflection = mix(reflection, textureSampleLevel(planar, clamp_sampler, uv, 0.).rgb, valid);
+    }
+    // Up to the skyline (flow.z, as the sine of its elevation) a stream mirrors what grows
+    // along its banks, and only above that the sky. The ripples break up the line.
+    let skyline = flow.z;
+    let banks = mat.color.rgb * 1.3 * (ambient + sunlight * 0.45);
+    reflection = mix(banks, reflection, smoothstep(skyline * 0.55, skyline * 1.25 + 1e-3, mirror.y));
+    let fresnel = (0.0204 + 0.9796 * pow(1. - clamp(dot(n, v), 0., 1.), 5.)) * film * (1. - clamp(foam, 0., 0.75));
+    let f0 = vec3f(0.0204);
+    var glint = direct(n, v, sun, f0, 1., rough) * f.sun.rgb * shadow;
+    if dist < 160. {
+        glint += local_lighting(i.world, n, v, f0, 1., rough, i.pos.xy);
+    }
+    var color = mix(under, reflection, fresnel) + glint * mat.water.w * film;
+    color = surface_media(i.world, color, g.height);
+    return output_ssr(color, 0.092 - 0.02 * depth, z, clamp(fresnel * 0.92, 0., 1.), 1.);
+}
+
 fn water_surface(i: Vary) -> Output {
     let to_eye = f.eye.xyz - i.world;
     let dist = length(to_eye);
     let v = to_eye / max(dist, 0.0001);
     let z = distance_z(i.world);
     let g = ground_at(i.world);
-    var n = water_wave_normal(i.world.xz, f.eye.w, dist, mat.water.x, mat.water.y);
-    let flow = mat.water_flow;
-    let depth_m = clamp(i.uv.y, 0., 1.) * flow.y;
-    if flow.y > 0.001 && flow.x > 0.001 {
-        let phase = fract(f.eye.w * flow.x);
-        let tangent = normalize(i.t.xz + vec2f(1e-6, 0.));
-        let a = water_wave_normal(i.world.xz - tangent*phase, f.eye.w, dist, mat.water.x, mat.water.y);
-        let b = water_wave_normal(i.world.xz - tangent*fract(phase+0.5), f.eye.w, dist, mat.water.x, mat.water.y);
-        n = normalize(mix(a, b, abs(2.*phase-1.)));
+    if mat.water_flow.y > 0.001 {
+        return stream_surface(i, v, dist, z, g);
     }
+    let n = water_wave_normal(i.world.xz, f.eye.w, dist, mat.water.x, mat.water.y);
     let fresnel = 0.0204 + 0.9796 * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 5.0);
     // An absent depth channel (constant zero UV) represents open water.
     let depth = select(1.0, clamp(i.uv.y, 0.0, 1.0), i.uv.y > 0.0 || fwidth(i.uv.y) > 0.0);
@@ -72,18 +169,9 @@ fn water_surface(i: Vary) -> Output {
     let chop_crest = smoothstep(0.12, 0.28, length(n.xz)) * (1.0 - smoothstep(55.0, 260.0, dist)) * 0.20;
     let trough_ao = 0.58 + 0.42 * clamp(n.y, 0.0, 1.0);
     let wave_slope_shade = clamp(0.76 + 0.48 * dot(n.xz, normalize(sun.xz + vec2f(0.001))), 0.45, 1.35);
-    var ambient = f.landscape.z * irradiance(n);
-    if flow.y > 0.001 { ambient = ambient_irradiance(n, g); }
+    let ambient = f.landscape.z * irradiance(n);
     let illumination = (ambient / 3.14159 + f.sun.rgb * max(dot(n, sun), 0.0) * shadow) * trough_ao * wave_slope_shade;
-    var water_body = mix(body, vec3f(0.62, 0.70, 0.72), clamp(foam * 0.58 + chop_crest, 0.0, 0.68));
-    if flow.y > 0.001 {
-        let transmission = exp(-vec3f(0.45, 0.09, 0.06) * max(mat.water.z, 0.05) * depth_m * 2.);
-        let deep = vec3f(0.009, 0.026, 0.052) * mat.color.rgb * 2.;
-        water_body = mix(deep, mat.water_bed.rgb * flow.z, transmission);
-        let foam_noise = smoothstep(0.28, 0.72, lattice_noise(i.world * 3.2 + vec3f(f.eye.w*0.4)));
-        water_body = mix(water_body, vec3f(0.8), clamp(flow.w * (1.-smoothstep(0.02, 0.16, depth_m)) * foam_noise, 0., 1.));
-        reflection *= mix(g.sky_vis, 1., 0.25);
-    }
+    let water_body = mix(body, vec3f(0.62, 0.70, 0.72), clamp(foam * 0.58 + chop_crest, 0.0, 0.68));
     var color = mix(water_body * illumination, reflection * trough_ao * 0.92, fresnel * 0.88)
               + direct_glint * max(mat.water.w, 0.0) * 1.55;
     if celestial_enabled() {
