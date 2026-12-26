@@ -22,6 +22,8 @@ pub struct RunSpec {
     pub stance: [f32; 2],
     /// How far a foot lands to the side of its hip, as a share of the hip's height.
     pub aside: f32,
+    /// Least a foot is out from the middle of the body on its own side when it lifts.
+    pub keep_m: f32,
     /// How far ahead of its hip a foot swings, as a share of how far below it is. Keeps a raised
     /// thigh clear of the body.
     pub reach: f32,
@@ -194,6 +196,25 @@ impl RunState {
             // the other foot counts from where the body will leave it.
             let apart = side * (p - other).dot(right);
             p = p + right.scale(side * max_f32(0.0, track_gap - apart) * (1.0 - run * (1.0 - sideways)));
+            // The body drifts and turns over a foot that carries it. The foot must be on its own
+            // side when it lands and still be there when it lifts, or the other leg swings into it.
+            let own = |p: Vec3, then: f32| {
+                let (_, right) = sim_heading_basis(yaw + clamp_f32(yaw_rate * then, -0.9, 0.9));
+                let body = at + vel_flat.scale(then) + acc_flat.scale(0.5 * then * then);
+                (side * (p - body).dot(right), right.scale(side))
+            };
+            let (at_lift, out) = own(p, ahead + stance_s);
+            p = p + out.scale(clamp_f32(spec.keep_m - at_lift, 0.0, aside_m));
+            // No further out than the hip opens.
+            let (landing, out) = own(p, ahead);
+            p = p + out.scale(clamp_f32(landing, spec.keep_m, rig.hip_lat_m + aside_m) - landing);
+            // Shorter steps on to rising ground, or the thigh would come up into the body.
+            let pin = hip(i) + vel_flat.scale(ahead);
+            let off = flat(p - pin);
+            let most = spec.reach * max_f32(1.0, pin.y - rig.sole_offset_m - ground(p.x, p.z).height_m);
+            if off.dot(fwd) > 0.0 && off.len() > most {
+                p = Vec3::new(pin.x, p.y, pin.z) + off.normalize_or_zero().scale(most);
+            }
             let x = clamp_f32(p.x, terrain.x_min + 1.5, terrain.x_max - 1.5);
             let z = clamp_f32(p.z, terrain.z_min, terrain.z_max);
             obstacles.project_outside_solids(x, z, rig.foot_radius_m, rig.max_step_height_m)
@@ -280,7 +301,31 @@ impl RunState {
                     leg.surface_mat = surf.material;
                     leg.target_yaw = foot_yaw(left_s);
                 }
-                if due || leg.swing_t >= 0.985 {
+                let landing = due || leg.swing_t >= 0.985;
+                // The ground may have dropped away. Then the leg hangs at its full length over the
+                // place it is going to until the body has come down far enough.
+                let hangs = landing && rig.travel.longest_m > 0.0 && {
+                    let (x, z) = if leg.swing_t > 0.985 { place(i, 0.0, other_at) } else { (leg.target_pos.x, leg.target_pos.z) };
+                    let surf = ground(x, z);
+                    let there = FootState { world_pos: Vec3::new(x, surf.height_m, z), foot_yaw: leg.target_yaw, ..*leg };
+                    let most = 0.985 * rig.travel.longest_m;
+                    let off = there.ankle(fwd, rig) - pin;
+                    let short = off.len() > most;
+                    if short {
+                        let flat = Vec3::new(off.x, 0.0, off.z);
+                        let down = sqrt_f32(max_f32(1.0, most * most - flat.dot(flat)));
+                        leg.target_pos = there.world_pos;
+                        leg.target_normal = surf.normal;
+                        leg.surface_mat = surf.material;
+                        leg.swing_t = 0.99;
+                        leg.world_pos = there.world_pos + Vec3::new(0.0, max_f32(0.0, -off.y - down), 0.0);
+                        self.set_foot_phase(i, 0.0);
+                    }
+                    short
+                };
+                if hangs {
+                    leg.foot_vel = vel;
+                } else if landing {
                     if !due {
                         self.set_foot_phase(i, 0.0);
                     }
@@ -305,9 +350,18 @@ impl RunState {
                 } else {
                     swing(leg, vel_flat, run, dt);
                     leg.pass_around(other_at, smootherstep_f32(leg.swing_t), rig.travel.pass_m * (1.0 - run));
+                    // Leans in no further when folded than it does on the ground, so the knee clears
+                    // the body as it passes.
+                    let side = if i == 0 { -1.0 } else { 1.0 };
+                    let own = side * (leg.world_pos - at).dot(right);
+                    let drop = clamp_f32((pin.y - rig.sole_offset_m - leg.world_pos.y) / hip_m, 0.0, 1.0);
+                    let least = lerp_f32(rig.hip_lat_m, spec.keep_m, drop);
+                    let ease = smoothstep_f32(clamp_f32(leg.swing_t * 4.0, 0.0, 1.0));
+                    leg.world_pos = leg.world_pos + right.scale(side * max_f32(0.0, least - own) * ease);
                     // No higher than the leg can fold, and never into the ground.
                     let ceiling = pin.y - rig.sole_offset_m - rig.travel.shortest_m;
-                    let ahead = max_f32(0.0, (leg.world_pos - pin).dot(fwd));
+                    let off = flat(leg.world_pos - pin);
+                    let ahead = if off.dot(fwd) > 0.0 { off.len() } else { 0.0 };
                     let ceiling = min_f32(ceiling, pin.y - rig.sole_offset_m - ahead / spec.reach);
                     let floor = ground(leg.world_pos.x, leg.world_pos.z).height_m;
                     leg.world_pos.y = max_f32(min_f32(leg.world_pos.y, ceiling), floor);
