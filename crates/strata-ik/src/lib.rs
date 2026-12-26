@@ -4,7 +4,7 @@ use core::f32::consts::PI;
 use strata_physics::{ObstacleRegistry, TerrainField};
 
 use strata_core::math::{
-    abs_f32, atan2_f32, clamp_f32, cos_f32, exp_f32, lerp_angle_f32, lerp_f32, max_f32, pow_f32,
+    abs_f32, atan2_f32, clamp_f32, cos_f32, exp_f32, lerp_angle_f32, lerp_f32, max_f32, min_f32, pow_f32,
     sin_f32, smootherstep_f32, smoothstep_f32, sqrt_f32, wrap_angle_f32,
 };
 use strata_core::{Mat3x4, Quat, Vec3};
@@ -49,6 +49,12 @@ pub struct LegRigSpec {
     pub toe_back_len_m: f32,
     pub max_step_height_m: f32,
     pub max_stride_reach_m: f32,
+}
+
+/// Closest two feet may stand, centre to centre across the body: two soles and
+/// over half a metre of clear ground, and never so wide that a narrow rig has to splay.
+pub fn min_foot_gap_m(rig: &LegRigSpec) -> f32 {
+    min_f32(2.0 * rig.foot_radius_m + 0.60, 1.5 * rig.hip_lat_m)
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -376,6 +382,17 @@ impl BipedalGaitState {
 
         let mut peak_swing_mps = 0.0f32;
 
+        // Where each foot stands, or is about to land.
+        let footing = [0, 1].map(|i| {
+            let leg = &self.legs[i];
+            if leg.mode == FootMode::Swinging {
+                leg.target_pos
+            } else {
+                leg.world_pos
+            }
+        });
+        let foot_gap = min_foot_gap_m(rig);
+
         let ideal_target = |idx: usize, swing_dur_est: f32| -> (f32, f32) {
             let side = if idx == 0 { -1.0 } else { 1.0 };
             let d_leg = d_legs[idx];
@@ -406,8 +423,23 @@ impl BipedalGaitState {
                 lx *= s;
                 lz *= s;
             }
-            let raw_x = clamp_f32(hip_x + lx, terrain.x_min + 1.5, terrain.x_max - 1.5);
-            let raw_z = clamp_f32(hip_z + lz, terrain.z_min, terrain.z_max);
+            // Going sideways the lead foot lands far enough out that the chassis is
+            // still between the feet when that foot lifts again.
+            let drift = (vx * right.x + vz * right.z) * 0.9 * swing_dur_est;
+            lx += right.x * drift;
+            lz += right.z * drift;
+            // A foot stays on its own side of the other one, so a sidestep is a
+            // shuffle: the lead foot reaches out, the trailing foot closes up to it.
+            let other = footing[1 - idx];
+            let apart = side
+                * ((hip_x + lx - other.x) * right.x + (hip_z + lz - other.z) * right.z);
+            let open = side * max_f32(0.0, foot_gap - apart);
+            let raw_x = clamp_f32(
+                hip_x + lx + right.x * open,
+                terrain.x_min + 1.5,
+                terrain.x_max - 1.5,
+            );
+            let raw_z = clamp_f32(hip_z + lz + right.z * open, terrain.z_min, terrain.z_max);
             obstacles.project_outside_solids(raw_x, raw_z, rig.foot_radius_m, rig.max_step_height_m)
         };
 
