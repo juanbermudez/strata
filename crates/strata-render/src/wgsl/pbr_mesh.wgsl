@@ -230,7 +230,9 @@ fn natural_inputs(
     world: vec3f,
 ) {
     if mat.natural.y > 0.001 {
-        let seed = fract(sin(dot(vec2f(p.r0.w, p.r2.w), vec2f(12.9898, 78.233))) * 43758.55) * 2.-1.;
+        // Things that move carry their own seed; the rest take one from where they stand.
+        let placed = fract(sin(dot(vec2f(p.r0.w, p.r2.w), vec2f(12.9898, 78.233))) * 43758.55) * 2.-1.;
+        let seed = select(placed, p.m1.y, p.m1.y != 0.);
         *base *= 1. + seed * mat.natural.y * vec3f(0.14, 0.12, 0.09);
     }
     if mat.natural.x > 0.001 && g.height > -5000. {

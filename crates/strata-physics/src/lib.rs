@@ -24,3 +24,6 @@ pub mod grid;
 pub use grid::*;
 pub mod thermal;
 pub use thermal::*;
+
+pub mod solids;
+pub use solids::*;
