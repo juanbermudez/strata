@@ -1,6 +1,5 @@
 # STRATA Dependency License Report
 
-- **Base commit**: `1debfbed6dd0270690b618b5901f0640aa695f81` (tree `134858806106e1f7c6f4a6db42510ec3d4778855`)
 - **Workspace license**: `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`)
 - **Workspace crates**: 17 (all `MIT OR Apache-2.0`)
 - **External dependencies (`cargo metadata --format-version 1 --locked --offline --filter-platform aarch64-apple-darwin`)**: 227

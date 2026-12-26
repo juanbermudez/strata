@@ -11,9 +11,9 @@ import { parseArgs } from "node:util";
 import { defaultDist, sha256 } from "./serve_bundle.mjs";
 import { routeAssets } from "./route_assets.mjs";
 
-const workspace = "..";
-const spike = workspace + "/probes/g1/web-spike";
 const root = resolve(import.meta.dirname, "../..");
+const workspace = resolve(root, "..");
+const spike = workspace + "/probes/g1/web-spike";
 const app = join(root, "crates/strata-app");
 
 async function outsideRepo(path) {

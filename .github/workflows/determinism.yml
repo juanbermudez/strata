@@ -42,8 +42,6 @@ jobs:
             wasm_check: false
           # Note (G1): webgpu-wasm compile-checks wasm32-unknown-unknown and smoke-checks
           # Node V8 WebAssembly while running native x86_64 parity (not wasm32 runtime parity).
-          # Full 1,000-seed Native aarch64 vs Node V8 Bare WASM parity runs in the downstream
-          # host game repository's determinism CLI (kept outside this engine-only repo).
           - backend: webgpu-wasm
             os: ubuntu-latest
             wasm_check: true
@@ -70,7 +68,7 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Verify wasm32 build and Node V8 smoke check (G1 - native x86_64 parity only; full wasm parity runs in downstream host game CLI)
+      - name: Verify wasm32 build and Node V8 smoke check (G1 - native x86_64 parity only)
         if: matrix.wasm_check
         shell: bash
         run: |
@@ -84,7 +82,6 @@ jobs:
           '
 
       # Note (G1): for backend=webgpu-wasm this step runs the native x86_64 binary, not wasm32.
-      # Full 1,000-seed Native aarch64 vs Node V8 Bare WASM parity runs in the downstream host game CLI.
       - name: Run 1000-seed determinism suite (${{ matrix.backend }})
         shell: bash
         run: |

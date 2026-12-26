@@ -1,51 +1,101 @@
 # STRATA
 
-STRATA is an open-source (`MIT OR Apache-2.0`) Rust workspace for agent-first deterministic simulation, rollback input-relay multiplayer, edge transport, and native `wgpu 24` rendering. Eleven of its seventeen active crates (`strata-core`, `strata-physics`, `strata-ik`, `strata-spec`, `strata-net`, `strata-world`, `strata-observe`, `strata-anim`, `strata-guest`, `strata-mind`, and `strata-ui`) run on native targets and bare WebAssembly (`#![no_std] + alloc`, `wasm32-unknown-unknown`). The remaining six `std` crates own graphics, desktop hosting, networking, QUIC/WebTransport edge endpoints, server shell orchestration, and CLI tooling.
+A Rust game engine for simulations that must play out the same way every time.
 
-| Crate | Target | Public contracts |
-| --- | --- | --- |
-| strata-core | `no_std` / `wasm32` | Scalar math, dimension markers, PCG, occupancy, damage slots, input and bounded pose/event buffers |
-| strata-physics | `no_std` / `wasm32` | Terrain samples, swept contacts, 3D rigid bodies and triggers, diagnostic character motor with millimeter gap witnesses, cable forces and debris |
-| strata-ik | `no_std` / `wasm32` | Persistent world-space foot contacts, multi-leg layouts and analytical two-link solutions |
-| strata-spec | `no_std` / `wasm32` | Typed JSON, versioned records, validation and content digests |
-| strata-net | `no_std` / `wasm32` | Explicit little-endian wire v1/v2, 3x redundant input datagrams, room bundles, session keys/tickets, compact input/state codecs, digest votes and deterministic rollback sessions |
-| strata-world | `no_std` / `wasm32` | 64-row copy-on-write paged deterministic ECS, delta snapshots, 7-op atomic scene patching and revision history, forward-jump behavior VM, 12-byte terminal input fate ledger, millimeter jump traces, hierarchical tags/smart objects and keyframed replay tapes (`ReplayTape::seek`, `ReplayTape::seek_with_stats`, `ReplayTape::seek_from`) |
-| strata-observe | `no_std` / `wasm32` | Diagnostic code catalog (`explain_code`), static scene and UI critics, headless goal playtester with causal blame, stamped history and delta queries, deterministic tick profiler and multi-thread swarm runner |
-| strata-anim | `no_std` / `wasm32` | Skeletons and bone sockets, skinning palettes, keyframe clips with tick-exact events, 1D blend spaces, masked layers and inertialized state machines |
-| strata-guest | `no_std` / `wasm32` | Fuel-metered WebAssembly v1 decoder and interpreter with strict memory bounds, host imports, snapshot/restore, signed module allowlists and an in-process module builder |
-| strata-mind | `no_std` / `wasm32` | Token-budgeted perception, validated model proposals, integer utility fallback, replay-safe external decision events and content-addressed `sha256` parameter-table lookup adapters (`strata-mind::adapter`: `CalibrationAdapterTable`, `AdapterLookupPolicy`) |
-| strata-ui | `no_std` / `wasm32` | Headless deterministic UI behavior primitives, semantic design tokens, hit testing, focus navigation, contrast linter and radial callout layout |
-| strata-render | `std` | Borrowed triangle frames, affine instances, embedded GLB geometry, 3,456-froxel clustered lighting for up to 4,096 point/spot lights and 4,096 projected decals, meshlet LOD DAG with two-phase Hi-Z culling, radiance-cascade GI, volumetric clouds, GPU particles, a closed-loop dynamic resolution governor and sRGB readback |
-| strata-app | `std` | Window and headless hosts, endpoint guards, SVG rasterization and audio mixing |
-| strata-server | `std` | Server configuration, preallocated 5,120-seat pure input relay with quorum hash checking, edge AOI/simulcast fanout, WebSocket and WebTransport browser gateway, UDP v2, migrations and an atomic double-entry journal |
-| strata-edge-quic | `std` | HTTP/3 and WebTransport QUIC edge transport endpoints, varint/datagram capsule framing, ALPN `h3` settings and session ticket admission over `quinn` and `rustls` |
-| strata-server-shell | `std` | Composable server shell binary supporting `rollback` and `server` authority modes, `direct` and `edge` transports, keyframe snapshots (`SSK1`), signed guest bay loading and edge simulcast fanout |
-| strata-cli | `std` | Bundle initialization and linting, deterministic fixture verification, `strata determinism run|compare`, native preview, `ui-lab`, `vfx-lab`, `lookdev`, the agent MCP server (`strata mcp`, `strata tool`: 12 core tools plus lazy `profile`, `ui`, `render`, `net`, `anim`, `guest` and `mind` toolsets) and `strata relay-bench` |
+STRATA gives you a deterministic 3D simulation core, rollback multiplayer, a `wgpu` renderer and command-line tools that people and AI agents can both drive. It has no game in it: you bring the rules, art and levels.
 
-## Verification & Determinism Harness
+It is early software at version 0.1. The API changes without notice, and the crates are not on crates.io.
 
-Run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`. On macOS the offscreen test requires a Metal adapter. Build products go into the sibling `.strata-build` directory. Use `cargo run -p strata-cli -- init <directory>` to create a bundle and `cargo run -p strata-cli -- pack --lint <directory>` to validate it.
+## What is in it
 
-Cross-backend simulation determinism is checked by `strata determinism`:
+- **Deterministic simulation.** A copy-on-write world with snapshots, state hashes and replay tapes. The simulation crates are `no_std` and also build for WebAssembly.
+- **Rollback networking.** Compact inputs, prediction and replay, late join, and a relay server over UDP, WebSocket and WebTransport.
+- **Rendering.** Physically based materials, clustered lights and decals, meshlet culling, global illumination, volumetric clouds, water and GPU particles on Metal, Vulkan and DirectX 12, with a WebGPU build for browsers.
+- **Animation.** World-space foot placement for walking machines and creatures, analytic inverse kinematics, blend trees and inertialized transitions.
+- **Sandboxed scripts.** A WebAssembly interpreter with a fuel limit, whose state can be rolled back.
+- **Agent tools.** An MCP server that lets an AI agent inspect a world, change a scene, run a test and render a frame.
 
-```bash
-strata determinism run --seeds 1000 --start-seed 1 --ticks 120 --backend metal --out determinism-metal.json
-strata determinism compare --left determinism-metal.json --right determinism-vulkan.json --json
+Rigid bodies move and collide but do not rotate yet.
+
+## Try it
+
+You need a current stable Rust toolchain. On Linux, also install the ALSA headers (`libasound2-dev`).
+
+```sh
+git clone https://github.com/juanbermudez/strata.git
+cd strata
+
+# Create a project bundle and check it
+cargo run -p strata-cli --bin strata -- init ../my-project
+cargo run -p strata-cli --bin strata -- pack --lint ../my-project
+
+# Render a scene to an image. This needs a GPU.
+cargo run --release -p strata-cli --bin strata -- lookdev --out lookdev.png
+
+# List every command
+cargo run -p strata-cli --bin strata -- --help
 ```
 
-The command records per-tick column hashes (`world_hash`, `rng_hash`, `motion_hash`, `entity_hash`, `event_hash`) and reports `first_divergent_seed`, `first_divergent_tick`, and `first_divergent_column` on any mismatch. The GitHub Actions workflow `.github/workflows/determinism.yml` runs the 1,000-seed matrix across `metal`, `dx12`, `vulkan`, and `webgpu-wasm` and compares every backend report against `metal`.
+Build output goes to `.strata-build`, next to the repository, so projects beside it can share compiled code.
 
-## Replay Seeking & Calibration Adapters
+To use the engine from your own project, add the crates you need:
 
-- `strata_world::ReplayTape::seek_with_stats(tick)` restores the nearest preceding keyframe via binary search, verifies every recorded hash up to `tick`, and returns `(World, SeekStats)` (`target_tick`, `keyframe_tick`, `keyframe_index`, `replayed_ticks`). `ReplayTape::seek_from(current, tick)` steps forward in place without cloning a keyframe snapshot when `current` is already in `[nearest_keyframe_tick(tick), tick]` with a matching recorded hash.
-- `strata_mind::adapter` provides deterministic, `#![no_std]` content-addressed parameter tables (`CalibrationAdapterTable`) verified with constant-time `sha256` digest checks and evaluated through `AdapterLookupPolicy` over `UtilityFallbackPolicy` without calling external models during simulation or replay.
+```toml
+[dependencies]
+strata-core = { git = "https://github.com/juanbermudez/strata.git" }
+strata-physics = { git = "https://github.com/juanbermudez/strata.git" }
+```
 
-## Frame Pipeline
+On macOS, also copy the `[patch.crates-io]` entry for `block` from [Cargo.toml](Cargo.toml) and point it at this repository. Cargo applies patches only from the top-level project.
 
-The frame pipeline uses WGSL entry points `vs` and `fs`. Group 0 binding 0 holds a column-major camera matrix, group 1 is reserved for materials and group 2 binding 0 holds the contiguous array of 80-byte affine instances. Each transform stores three rows followed by two metadata vectors. Group 3 is reserved for pass-local resources.
+## Crates
 
-## Licensing & Vendored Source
+**Simulation, `no_std`**
 
-STRATA is dual-licensed under `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`). See `docs/release/LICENSE-REPORT.md` and `docs/release/RELEASE-AUDIT.md` for the dependency license inventory and open-source release audit.
+| Crate | What it does |
+| --- | --- |
+| `strata-core` | Math, random numbers, hashing, inputs and the pose and event buffers |
+| `strata-physics` | Terrain, sweeps, rigid bodies, character movement, cables, debris and heat |
+| `strata-ik` | Foot placement, gaits and leg inverse kinematics |
+| `strata-anim` | Skeletons, clips, blend spaces and state machines |
+| `strata-world` | The world, snapshots, scene edits, behaviors and replays |
+| `strata-net` | Wire formats and rollback sessions |
+| `strata-guest` | The sandboxed WebAssembly interpreter |
+| `strata-mind` | AI decisions with byte budgets and a fallback, recorded for replay |
+| `strata-observe` | Diagnostics, scene checks, profiling and automated playtests |
+| `strata-ui` | Interface layout, focus, hit testing and accessibility |
+| `strata-spec` | Validated, versioned data files |
+| `strata-asset` | The mesh container, compression and rig checks |
 
-The Metal backend pins the published `block` 0.1.6 source in `vendor/block` with a local FFI compatibility fix for Rust 1.99.1. The external stack-block class symbol is addressed through an opaque byte, and foreign functions explicitly use the C ABI. The upstream crate declares the MIT license.
+**Hosts and tools, `std`**
+
+| Crate | What it does |
+| --- | --- |
+| `strata-render` | The `wgpu 24` renderer |
+| `strata-app` | Windows, input, audio and the browser host |
+| `strata-server` | The input relay, browser gateway and ledger |
+| `strata-edge-quic` | HTTP/3 and WebTransport endpoints |
+| `strata-server-shell` | A server binary built from those parts |
+| `strata-cli` | The `strata` command, asset cooking, look development and the MCP server |
+
+## Check a change
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+The rendering tests need a working GPU. `frame_gpu_benchmark_produces_positive_samples` can fail on some Macs because the GPU returns timestamps out of order.
+
+To compare the simulation between two machines, run the same seeds on each and compare the reports:
+
+```sh
+strata determinism run --seeds 1000 --start-seed 1 --ticks 120 --backend metal --out a.json
+strata determinism compare --left a.json --right b.json
+```
+
+A mismatch names the first seed, tick and column that differ.
+
+## License
+
+STRATA is available under either the [MIT](LICENSE-MIT) or the [Apache 2.0](LICENSE-APACHE) license, at your choice. The bundled fonts use the [SIL Open Font License](crates/strata-app/assets/fonts/LICENSE-OFL.txt), and `vendor/block` is a patched copy of an MIT crate. The [license report](docs/release/LICENSE-REPORT.md) lists the dependencies.

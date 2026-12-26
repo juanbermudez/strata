@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import { createServer } from "node:http";
-import { extname, join, sep } from "node:path";
+import { extname, join, resolve, sep } from "node:path";
 import { brotliDecompressSync } from "node:zlib";
 
-export const defaultDist = "../.tmp/web-bundle-dist";
+export const defaultDist = resolve(import.meta.dirname, "../../../.tmp/web-bundle-dist");
 export const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 
 const types = {
