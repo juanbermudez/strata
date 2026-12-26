@@ -731,7 +731,7 @@ fn evaluate_scenario_checks(
             threshold: "p99 <= 12 ms".into(),
             observed: tick_obs,
             passed: tick_ok,
-            fallback_action: "Add 1 encoder worker; re-run; else CONDITIONAL WP-M4.5".into(),
+            fallback_action: "Add 1 encoder worker; re-run; else CONDITIONAL: split the simulation step across threads".into(),
         });
 
         let max_dg = runs_b.iter().map(|r| r.max_datagram_bytes()).max().unwrap_or(0);
@@ -791,7 +791,7 @@ fn evaluate_scenario_checks(
             threshold: "p99 <= 12 ms".into(),
             observed: sim_obs,
             passed: sim_ok,
-            fallback_action: "Schedule WP-M4.5 intra-tick fork-join or cap official sieges at 128p"
+            fallback_action: "Split the simulation step across threads or cap rooms at 128 players"
                 .into(),
         });
 
@@ -864,7 +864,7 @@ fn evaluate_scenario_checks(
             threshold: "busy <= 5% of 1 core".into(),
             observed: cpu_obs,
             passed: cpu_ok,
-            fallback_action: "CONDITIONAL: profile-driven fix in WP-M4.3".into(),
+            fallback_action: "CONDITIONAL: profile the edge and fix the hot path".into(),
         });
 
         let sealing_hard_fail = runs_b.iter().any(|r| {
@@ -1044,7 +1044,7 @@ fn evaluate_scenario_checks(
             threshold: "p99 <= 33.3 ms".into(),
             observed: rt_obs,
             passed: rt_ok,
-            fallback_action: "CONDITIONAL: WP-M4.1 splits rooms across 2 socket threads".into(),
+            fallback_action: "CONDITIONAL: split rooms across 2 socket threads".into(),
         });
 
         let loss_med_opt = get_med("measured_loss_pct");

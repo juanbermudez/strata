@@ -1,4 +1,4 @@
-//! Fail-closed offline DCC sandbox runner (`WP-O5.5`).
+//! Fail-closed offline DCC sandbox runner.
 
 #[cfg(target_os = "macos")]
 mod macos;

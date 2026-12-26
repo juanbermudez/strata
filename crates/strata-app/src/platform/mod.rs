@@ -1,4 +1,4 @@
-//! Host service ports for native and browser runtimes (`[SPEC-ORG-37]`).
+//! Host service ports for native and browser runtimes.
 
 use sha2::{Digest, Sha256};
 

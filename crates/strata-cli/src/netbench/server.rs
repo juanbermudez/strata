@@ -630,8 +630,8 @@ fn ingest_direct_packets(ctx: &mut DirectIngestCtx<'_>, in_measure: bool) {
                     }
                 }
             }
-            V2PacketKind::Control => {
-                if dgram.payload.len() >= 4 && dgram.payload[0..4] == FORGED_BATCH_REQ_MAGIC {
+            V2PacketKind::Control
+                if dgram.payload.len() >= 4 && dgram.payload[0..4] == FORGED_BATCH_REQ_MAGIC => {
                     let accepted = match SealedInputBatch::decode(&dgram.payload[4..]) {
                         Ok(batch) => match batch.verify_and_open(ctx.edge_key) {
                             Ok(_) => true,
@@ -651,7 +651,6 @@ fn ingest_direct_packets(ctx: &mut DirectIngestCtx<'_>, in_measure: bool) {
                         ctx.transport
                             .send_to_peer(dgram.conn_id, V2PacketKind::Control, &ack_msg);
                 }
-            }
             _ => {}
         }
     }

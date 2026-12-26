@@ -1,4 +1,4 @@
-//! Typography cache using `ab_glyph = "=0.2.32"` + minimal `tnum` shaper (`G1.6`, `[SPEC-ORG-42]`).
+//! Typography cache using `ab_glyph = "=0.2.32"` + minimal `tnum` shaper.
 
 pub mod atlas;
 pub mod glyph_cache;

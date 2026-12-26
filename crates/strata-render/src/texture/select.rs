@@ -1,4 +1,4 @@
-//! Device-feature texture variant selection (`[SPEC-ORG-38]` §2).
+//! Device-feature texture variant selection.
 
 use wgpu::Features;
 

@@ -1,4 +1,4 @@
-//! Private `taffy = "=0.17.0"` layout adapter (`[SPEC-ORG-41]`).
+//! Private `taffy = "=0.17.0"` layout adapter.
 
 use alloc::{string::String, vec::Vec};
 use core::{iter::Copied, slice::Iter};

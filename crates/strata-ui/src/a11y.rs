@@ -1,4 +1,4 @@
-//! Accessibility tree and JSON diff wire contract (`[SPEC-ORG-44]`).
+//! Accessibility tree and JSON diff wire contract.
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use serde::{Deserialize, Serialize};

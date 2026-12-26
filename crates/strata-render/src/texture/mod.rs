@@ -1,4 +1,4 @@
-//! Runtime KTX2 decoding and device-feature texture variant selection (`[SPEC-ORG-38]`).
+//! Runtime KTX2 decoding and device-feature texture variant selection.
 
 pub mod ktx2;
 pub mod select;

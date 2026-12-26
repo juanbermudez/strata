@@ -1,4 +1,4 @@
-//! Headless `UiScene` and resolved snapshot types (`[SPEC-ORG-40]`, Coldwave #8a).
+//! Headless `UiScene` and resolved snapshot types.
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::cmp::Reverse;

@@ -703,8 +703,8 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                                 }
                             }
                         }
-                        V2PacketKind::Control => {
-                            if plain_buf.len() >= 4 && plain_buf[0..4] == FORGED_BATCH_REQ_MAGIC {
+                        V2PacketKind::Control
+                            if plain_buf.len() >= 4 && plain_buf[0..4] == FORGED_BATCH_REQ_MAGIC => {
                                 if let Some(h_addr) = host_addr {
                                     let mut fwd = Vec::with_capacity(4 + plain_buf.len());
                                     fwd.extend_from_slice(&FORGED_BATCH_REQ_MAGIC);
@@ -753,7 +753,6 @@ fn run_simulcast(cfg: &EdgeArgs, psk: &[u8; 32]) -> Result<NetbenchReport, Strin
                                     }
                                 }
                             }
-                        }
                         _ => {}
                     }
                 }
@@ -1679,8 +1678,8 @@ fn run_relay_rx_thread(
                                         }
                                     }
                                 }
-                                V2PacketKind::RepairReq => {
-                                    if !cfg.no_repair {
+                                V2PacketKind::RepairReq
+                                    if !cfg.no_repair => {
                                         if let Ok(req) = RepairReqPayload::decode(&plain_buf) {
                                             batch.push(RelayIngressMsg {
                                                 slot,
@@ -1689,7 +1688,6 @@ fn run_relay_rx_thread(
                                             });
                                         }
                                     }
-                                }
                                 _ => {}
                             },
                             Err(WireV2Error::AuthFailed) => {

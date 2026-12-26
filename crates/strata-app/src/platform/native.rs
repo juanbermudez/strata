@@ -1,4 +1,4 @@
-//! Native desktop implementations of [`crate::platform`] ports (`[SPEC-ORG-37]`).
+//! Native desktop implementations of [`crate::platform`] ports.
 
 use std::time::Instant;
 

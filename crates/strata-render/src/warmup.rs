@@ -1,4 +1,4 @@
-//! Boot-critical and incremental pipeline warm-up registry (`[SPEC-ORG-36]` §4).
+//! Boot-critical and incremental pipeline warm-up registry.
 
 pub const BOOT_CRITICAL_PIPELINES: [&str; 8] = [
     "deform",

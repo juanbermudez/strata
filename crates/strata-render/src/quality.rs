@@ -1,4 +1,4 @@
-//! Quality presets and renderer feature-negotiation options (`[SPEC-ORG-34]`).
+//! Quality presets and renderer feature-negotiation options.
 
 use crate::RenderScaleConfig;
 use wgpu::{Features, TextureFormat, TextureFormatFeatureFlags as Flags};

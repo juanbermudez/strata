@@ -779,9 +779,8 @@ fn udp_v2_repair_req_deduplicates_and_caps_peer_pending_queue() {
         server.record_publication(tick, parts.clone());
     }
 
-    let mut next_client_pn = 2u64;
     let mut total_drops = 0u64;
-    for chunk_start in [20u32, 36u32, 52u32] {
+    for (next_client_pn, chunk_start) in (2u64..).zip([20u32, 36u32, 52u32]) {
         let entries: Vec<RepairReqEntry> = (chunk_start..chunk_start + 16)
             .filter(|&t| t < 60)
             .map(|tick| RepairReqEntry {
@@ -801,7 +800,6 @@ fn udp_v2_repair_req_deduplicates_and_caps_peer_pending_queue() {
             &mut dgram,
         )
         .expect("seal cap req");
-        next_client_pn += 1;
         client.send_to(&dgram, server_addr).expect("send cap req");
         let stats = wait_poll_for(&mut server, &mut received, 1);
         total_drops += stats.repair_queue_drops;

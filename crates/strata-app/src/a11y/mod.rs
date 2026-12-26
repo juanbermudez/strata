@@ -1,4 +1,4 @@
-//! Native desktop accessibility adapter (`[SPEC-ORG-44]`).
+//! Native desktop accessibility adapter.
 
 #[cfg(feature = "a11y-native")]
 mod native;

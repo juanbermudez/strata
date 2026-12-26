@@ -1,4 +1,4 @@
-//! KTX2 runtime header reader and payload validation (`[SPEC-ORG-38]`).
+//! KTX2 runtime header reader and payload validation.
 
 use ktx2::{Header, LevelIndex, Reader, SupercompressionScheme};
 use strata_asset::AssetCode;

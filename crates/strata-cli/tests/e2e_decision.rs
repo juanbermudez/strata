@@ -1,4 +1,4 @@
-//! SPEC-ORG-55. Run the ignored release test under the GPU lock.
+//! Run the ignored release test under the GPU lock.
 //! The CLI imports JSON streams and cooks frozen STR2 inputs. Bridge them
 //! here, keeping both the candidate and its independent analytic references
 //! in a fresh project. The nested Metal executable uses the same Cargo build.

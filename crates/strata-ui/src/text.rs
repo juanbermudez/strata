@@ -1,4 +1,4 @@
-//! Deterministic LTR text measurement over `FontMetricsTableV1` (`[SPEC-ORG-42]`).
+//! Deterministic LTR text measurement over `FontMetricsTableV1`.
 
 use alloc::{string::String, vec::Vec};
 use serde::{Deserialize, Serialize};

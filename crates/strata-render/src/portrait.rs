@@ -1,4 +1,4 @@
-//! Private 1× portrait RTT and the sampled Pass 7 tile atlas ([SPEC-ORG-33], R5, E9).
+//! Private 1× portrait RTT and the sampled Pass 7 tile atlas.
 
 use crate::{
     graph::{ledger::layout_desc, FORMAT},

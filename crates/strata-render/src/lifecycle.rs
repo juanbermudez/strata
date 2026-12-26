@@ -1,4 +1,4 @@
-//! Surface-first async renderer lifecycle state machine (`[SPEC-ORG-35]`).
+//! Surface-first async renderer lifecycle state machine.
 
 use crate::{device, quality::RendererOptions, WgpuRenderer};
 use std::sync::Mutex;

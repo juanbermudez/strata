@@ -1,4 +1,4 @@
-//! Scientific telemetry `SeriesView` and reduction contract (`[SPEC-ORG-43]`).
+//! Scientific telemetry `SeriesView` and reduction contract.
 
 use alloc::vec::Vec;
 use core::ops::Range;

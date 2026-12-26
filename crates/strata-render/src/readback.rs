@@ -1,4 +1,4 @@
-//! Async RGBA buffer readback helpers (`[SPEC-ORG-36]` §1).
+//! Async RGBA buffer readback helpers.
 
 use std::future::Future;
 use std::pin::Pin;

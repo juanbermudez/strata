@@ -1,4 +1,4 @@
-//! Deterministic offline asset cooker (`WP-O5.2`–`WP-O5.3`, `[SPEC-ORG-45]`).
+//! Deterministic offline asset cooker.
 
 pub mod bake_surface;
 pub mod bc5;

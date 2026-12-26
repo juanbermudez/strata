@@ -1,4 +1,4 @@
-//! Static environment `RenderBundle` cache (`[SPEC-ORG-36]` §4).
+//! Static environment `RenderBundle` cache.
 
 use wgpu as gpu;
 
