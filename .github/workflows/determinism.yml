@@ -32,7 +32,7 @@ jobs:
       matrix:
         include:
           - backend: metal
-            os: macos-14
+            os: macos-latest
             wasm_check: false
           - backend: dx12
             os: windows-latest
