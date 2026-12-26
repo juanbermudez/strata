@@ -18,6 +18,8 @@ const RIG: LegRigSpec = LegRigSpec {
     toe_back_len_m: 0.85,
     max_step_height_m: 1.45,
     max_stride_reach_m: 2.65,
+    foot_out_m: 0.0,
+    min_reach_m: 0.0,
 };
 const UP: Vec3 = Vec3::new(0.0, 1.0, 0.0);
 const FORWARD: Vec3 = Vec3::new(1.0, 0.0, 0.0);
@@ -266,4 +268,122 @@ fn support_plane_couples_chassis_axes_and_piston_matches_the_socket_span() {
     assert_eq!(foot.world_pos, a);
     assert!(anchor.update((1, 2), &mut foot, b, Quat::IDENTITY));
     assert_eq!(foot.world_pos, a + b);
+}
+
+/// Hips close together, feet well outside them.
+const SPLAYED: LegRigSpec = LegRigSpec {
+    hip_lat_m: 0.75,
+    foot_out_m: 0.80,
+    ..RIG
+};
+
+#[test]
+fn splayed_feet_walk_outside_their_hips_and_keep_their_gap_in_a_sidestep() {
+    let terrain = TerrainField::new_flat(0., 400., -60., 60.);
+    let obstacles = ObstacleRegistry::new();
+    for (vx, vz) in [(11.6f32, 0.0f32), (0.0, 4.6), (0.0, -4.6)] {
+        let mut gait = BipedalGaitState::default();
+        gait.reset_standing(34., 0., 0., &SPLAYED, &terrain, &obstacles);
+        let stance = gait.legs[0].world_pos.z - gait.legs[1].world_pos.z;
+        assert!((stance - 3.10).abs() < 1e-4, "{stance}");
+        for frame in 1..=360 {
+            let t = frame as f32 / 60.;
+            gait.step(
+                34. + vx * t,
+                vz * t,
+                vx,
+                vz,
+                0.,
+                0.,
+                0.8,
+                40.,
+                0.,
+                0.,
+                false,
+                1. / 60.,
+                &SPLAYED,
+                &terrain,
+                &obstacles,
+            );
+            let apart = gait.legs[0].world_pos.z - gait.legs[1].world_pos.z;
+            if vx > 0.0 {
+                assert!((apart - 3.10).abs() < 0.05, "tick {frame}: {apart}");
+            } else {
+                assert!(apart > 1.5, "tick {frame}: {apart}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_swinging_leg_never_folds_shorter_than_it_can() {
+    let terrain = TerrainField::new_flat(0., 400., -12., 12.);
+    let obstacles = ObstacleRegistry::new();
+    let shortest = |rig: &LegRigSpec| {
+        let mut gait = BipedalGaitState::default();
+        gait.reset_standing(34., 0., 0., rig, &terrain, &obstacles);
+        let waist = rig.stand_waist_y_m - rig.crouch_drop_m;
+        let (speed, mut least, mut lowest) = (5.0f32, f32::MAX, f32::MAX);
+        for frame in 1..=360 {
+            let x = 34. + frame as f32 * speed / 60.;
+            gait.step_with_support(
+                x,
+                waist,
+                0.,
+                0.,
+                speed,
+                0.,
+                0.,
+                0.,
+                0.8,
+                40.,
+                0.,
+                0.,
+                false,
+                0.,
+                waist + rig.hip_up_m - rig.sole_offset_m,
+                1. / 60.,
+                rig,
+                &terrain,
+                &obstacles,
+            );
+            for (i, foot) in gait.legs.iter().enumerate() {
+                let side = if i == 0 {
+                    rig.hip_lat_m
+                } else {
+                    -rig.hip_lat_m
+                };
+                let hip = Vec3::new(x + rig.hip_fwd_m, waist + rig.hip_up_m, side);
+                least = least.min(hip.dist(foot.ankle(FORWARD, rig)));
+                lowest = lowest.min(foot.world_pos.y);
+            }
+        }
+        (least, lowest)
+    };
+    assert!(shortest(&RIG).0 < 2.6);
+    let (least, lowest) = shortest(&LegRigSpec {
+        min_reach_m: 2.9,
+        ..RIG
+    });
+    assert!(least > 2.9 - 1e-3, "{least}");
+    assert!(lowest >= 0.0, "a foot went through the ground: {lowest}");
+}
+
+#[test]
+fn a_nested_strut_spans_its_pins_without_stretching() {
+    let (upper, lower) = (Vec3::new(1., 6., 0.7), Vec3::new(2.4, 1.1, 1.6));
+    let strut = NestedStrut::between(upper, lower, Vec3::new(0., 0., 1.));
+    assert!((strut.length - upper.dist(lower)).abs() < 1e-5);
+    for (frame, at) in [
+        (strut.outer, upper),
+        (strut.middle, upper.lerp(lower, 0.5)),
+        (strut.inner, lower),
+    ] {
+        assert!(frame.transform_point(Vec3::ZERO).dist(at) < 1e-5);
+        for axis in [FORWARD, UP, Vec3::new(0., 0., 1.)] {
+            assert!((frame.transform_dir(axis).len() - 1.0).abs() < 1e-5);
+        }
+        let up = frame.transform_dir(UP);
+        assert!(up.dist((upper - lower).normalize_or_zero()) < 1e-5);
+    }
 }

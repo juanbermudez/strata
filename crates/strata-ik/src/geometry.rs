@@ -91,6 +91,43 @@ impl PistonSocket {
     }
 }
 
+/// A strut of nested tubes between two pins. The tubes slide and none of them stretches.
+/// Every frame has +Y along the strut toward its upper pin and +Z along the hinge.
+#[derive(Clone, Copy, Debug)]
+pub struct NestedStrut {
+    /// Fixed to the upper pin.
+    pub outer: Mat3x4,
+    /// Stays halfway between the pins.
+    pub middle: Mat3x4,
+    /// Fixed to the lower pin.
+    pub inner: Mat3x4,
+    pub length: f32,
+}
+
+impl NestedStrut {
+    pub fn between(upper: Vec3, lower: Vec3, hinge: Vec3) -> Self {
+        let delta = upper - lower;
+        let length = delta.len();
+        let y = if length > 1e-5 {
+            delta.scale(length.recip())
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let mut x = y.cross(hinge).normalize_or_zero();
+        if x == Vec3::ZERO {
+            x = y.least_aligned_axis().cross(y).normalize_or_zero();
+        }
+        let z = x.cross(y).normalize_or_zero();
+        let at = |origin| Mat3x4::from_basis_pos_scale(x, y, z, origin, Vec3::new(1.0, 1.0, 1.0));
+        Self {
+            outer: at(upper),
+            middle: at(upper.lerp(lower, 0.5)),
+            inner: at(lower),
+            length,
+        }
+    }
+}
+
 /// A foot anchor on a moving support. Identity includes the support generation,
 /// so a recycled support can never move an older foot anchor.
 #[derive(Clone, Copy, Debug)]

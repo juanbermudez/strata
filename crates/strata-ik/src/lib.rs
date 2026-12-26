@@ -42,6 +42,8 @@ pub struct LegRigSpec {
     pub stand_waist_y_m: f32,
     pub crouch_drop_m: f32,
 
+    /// Where the knee goes. 0 folds it back, halfway between the way the body and the foot face.
+    /// 1 folds it up. 2 folds it straight back from the body, for a hip that only swings and rolls.
     pub pole_mode: u8,
     pub stance_bias_fwd_m: f32,
     pub foot_radius_m: f32,
@@ -49,12 +51,64 @@ pub struct LegRigSpec {
     pub toe_back_len_m: f32,
     pub max_step_height_m: f32,
     pub max_stride_reach_m: f32,
+
+    /// How far outside its hip each foot stands. Zero puts it straight below.
+    pub foot_out_m: f32,
+    /// Shortest hip to ankle this leg can fold to. Zero leaves that to the two links.
+    pub min_reach_m: f32,
+}
+
+impl LegRigSpec {
+    /// From the middle of the chassis out to the line one foot walks on.
+    pub fn track_m(&self) -> f32 {
+        self.hip_lat_m + self.foot_out_m
+    }
+}
+
+/// Which way a foot faces, flat on its ground and tipped by its pitch. Render space.
+struct FootAxes {
+    right: Vec3,
+    flat_fwd: Vec3,
+    flat_up: Vec3,
+    fwd: Vec3,
+    up: Vec3,
+}
+
+impl FootAxes {
+    fn new(normal: Vec3, body_fwd: Vec3, yaw: f32, pitch: f32) -> Self {
+        let n = if normal.len_sq() > 0.1 {
+            normal.normalize_or_zero()
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let f0 = Vec3::new(cos_f32(yaw), 0.0, sin_f32(yaw));
+        let mut flat_fwd = f0.project_onto_plane(n).normalize_or_zero();
+        if flat_fwd == Vec3::ZERO {
+            flat_fwd = body_fwd.project_onto_plane(n).normalize_or_zero();
+            if flat_fwd == Vec3::ZERO {
+                flat_fwd = n
+                    .least_aligned_axis()
+                    .project_onto_plane(n)
+                    .normalize_or_zero();
+            }
+        }
+        let right = flat_fwd.cross(n).normalize_or_zero();
+        let flat_up = right.cross(flat_fwd).normalize_or_zero();
+        let tip = Quat::from_axis_angle(right, -pitch);
+        Self {
+            right,
+            flat_fwd,
+            flat_up,
+            fwd: tip.rotate_vec3(flat_fwd).normalize_or_zero(),
+            up: tip.rotate_vec3(flat_up).normalize_or_zero(),
+        }
+    }
 }
 
 /// Closest two feet may stand, centre to centre across the body: two soles and
 /// over half a metre of clear ground, and never so wide that a narrow rig has to splay.
 pub fn min_foot_gap_m(rig: &LegRigSpec) -> f32 {
-    min_f32(2.0 * rig.foot_radius_m + 0.60, 1.5 * rig.hip_lat_m)
+    min_f32(2.0 * rig.foot_radius_m + 0.60, 1.5 * rig.track_m())
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -121,6 +175,38 @@ impl Default for FootState {
     }
 }
 
+impl FootState {
+    /// Where the ankle sits over this foot, in the same space as `world_pos`.
+    pub fn ankle(&self, body_fwd: Vec3, rig: &LegRigSpec) -> Vec3 {
+        let up = FootAxes::new(
+            self.world_normal.sim_to_gl(),
+            body_fwd.sim_to_gl(),
+            self.foot_yaw,
+            self.foot_pitch,
+        )
+        .up;
+        self.world_pos
+            + up.sim_to_gl().scale(rig.sole_offset_m)
+            + Vec3::new(0.0, self.heel_lift_m, 0.0)
+    }
+
+    /// Lowers a lifted foot until its leg is as long as the shortest it can fold to. The ground
+    /// comes first, so a foot never goes through it.
+    fn keep_min_reach(&mut self, hip: Vec3, ground_y: f32, body_fwd: Vec3, rig: &LegRigSpec) {
+        if rig.min_reach_m <= 0.0 {
+            return;
+        }
+        let ankle = self.ankle(body_fwd, rig);
+        let (dx, dz) = (ankle.x - hip.x, ankle.z - hip.z);
+        let drop = rig.min_reach_m * rig.min_reach_m - dx * dx - dz * dz;
+        let over = ankle.y - (hip.y - sqrt_f32(max_f32(0.0, drop)));
+        if over > 0.0 {
+            self.world_pos.y = max_f32(self.world_pos.y - over, ground_y);
+            self.foot_vel.y = min_f32(self.foot_vel.y, 0.0);
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, Default)]
 pub struct GaitTransferState {
     pub active: bool,
@@ -179,7 +265,8 @@ impl BipedalGaitState {
             } else {
                 rig.hip_lat_m
             };
-            let hip = origin + fwd.scale(forward) + right.scale(lateral);
+            let side = if i == 0 { -1.0 } else { 1.0 };
+            let hip = origin + fwd.scale(forward) + right.scale(lateral + side * rig.foot_out_m);
             let foot = self.legs[i].world_pos - Vec3::new(0.0, origin.y, 0.0);
             let rest_length = rig.stand_waist_y_m + rig.hip_up_m - rig.sole_offset_m;
             SuspensionContact::from_leg(
@@ -210,8 +297,8 @@ impl BipedalGaitState {
             } else {
                 rig.stance_bias_fwd_m
             };
-            let fx = x + right.x * (side * rig.hip_lat_m) + fwd.x * (rig.hip_fwd_m + bias_fwd);
-            let fz = z + right.z * (side * rig.hip_lat_m) + fwd.z * (rig.hip_fwd_m + bias_fwd);
+            let fx = x + right.x * (side * rig.track_m()) + fwd.x * (rig.hip_fwd_m + bias_fwd);
+            let fz = z + right.z * (side * rig.track_m()) + fwd.z * (rig.hip_fwd_m + bias_fwd);
             let (fx, fz) =
                 obstacles.project_outside_solids(fx, fz, rig.foot_radius_m, rig.max_step_height_m);
             let surf =
@@ -404,9 +491,9 @@ impl BipedalGaitState {
                 rig.stance_bias_fwd_m
             };
             let hip_x =
-                chassis_x + right.x * (side * rig.hip_lat_m) + fwd.x * (rig.hip_fwd_m + idle_bias);
+                chassis_x + right.x * (side * rig.track_m()) + fwd.x * (rig.hip_fwd_m + idle_bias);
             let hip_z =
-                chassis_z + right.z * (side * rig.hip_lat_m) + fwd.z * (rig.hip_fwd_m + idle_bias);
+                chassis_z + right.z * (side * rig.track_m()) + fwd.z * (rig.hip_fwd_m + idle_bias);
 
             let rel_x = hip_x - chassis_x;
             let rel_z = hip_z - chassis_z;
@@ -446,8 +533,8 @@ impl BipedalGaitState {
         let mut stance_lag = [0.0f32; 2];
         for (i, lag) in stance_lag.iter_mut().enumerate() {
             let side = if i == 0 { -1.0 } else { 1.0 };
-            let hx = chassis_x + right.x * (side * rig.hip_lat_m) + fwd.x * rig.hip_fwd_m;
-            let hz = chassis_z + right.z * (side * rig.hip_lat_m) + fwd.z * rig.hip_fwd_m;
+            let hx = chassis_x + right.x * (side * rig.track_m()) + fwd.x * rig.hip_fwd_m;
+            let hz = chassis_z + right.z * (side * rig.track_m()) + fwd.z * rig.hip_fwd_m;
             let dx = self.legs[i].world_pos.x - hx;
             let dz = self.legs[i].world_pos.z - hz;
             *lag = sqrt_f32(dx * dx + dz * dz);
@@ -457,8 +544,13 @@ impl BipedalGaitState {
             let other_lag = stance_lag[1 - i];
             let leg = &mut self.legs[i];
             let side = if i == 0 { -1.0 } else { 1.0 };
-            let hip_x = chassis_x + right.x * (side * rig.hip_lat_m) + fwd.x * rig.hip_fwd_m;
-            let hip_z = chassis_z + right.z * (side * rig.hip_lat_m) + fwd.z * rig.hip_fwd_m;
+            let hip_x = chassis_x + right.x * (side * rig.track_m()) + fwd.x * rig.hip_fwd_m;
+            let hip_z = chassis_z + right.z * (side * rig.track_m()) + fwd.z * rig.hip_fwd_m;
+            let hip_pin = Vec3::new(
+                hip_x - right.x * (side * rig.foot_out_m),
+                waist_world_y + rig.hip_up_m,
+                hip_z - right.z * (side * rig.foot_out_m),
+            );
 
             if immobile {
                 step_dragged_leg(leg, hip_x, hip_z, heading_yaw, rig, terrain, obstacles);
@@ -481,6 +573,15 @@ impl BipedalGaitState {
                     terrain,
                     obstacles,
                 );
+                let foot = leg.world_pos;
+                let ground = obstacles.sample_surface(
+                    terrain,
+                    foot.x,
+                    foot.z,
+                    rig.foot_radius_m,
+                    rig.max_step_height_m,
+                );
+                leg.keep_min_reach(hip_pin, min_f32(ground.height_m, foot.y), fwd, rig);
                 continue;
             }
 
@@ -590,6 +691,7 @@ impl BipedalGaitState {
                     leg.foot_pitch_vel += a_acc * dt;
                     leg.foot_pitch =
                         clamp_f32(leg.foot_pitch + leg.foot_pitch_vel * dt, -0.58, 0.58);
+                    leg.keep_min_reach(hip_pin, base_y, fwd, rig);
 
                     let hang = sin_f32(PI * clamp_f32(t * 1.05, 0.0, 1.0));
                     let front_tgt = leg.foot_pitch * 0.35 + 0.42 * hang;
@@ -612,8 +714,8 @@ impl BipedalGaitState {
                 leg.planted_time += dt;
                 let (f_foot, r_foot) = sim_heading_basis(leg.foot_yaw);
                 let side = if i == 0 { -1.0 } else { 1.0 };
-                let hip_x = chassis_x + right.x * (side * rig.hip_lat_m) + fwd.x * rig.hip_fwd_m;
-                let hip_z = chassis_z + right.z * (side * rig.hip_lat_m) + fwd.z * rig.hip_fwd_m;
+                let hip_x = chassis_x + right.x * (side * rig.track_m()) + fwd.x * rig.hip_fwd_m;
+                let hip_z = chassis_z + right.z * (side * rig.track_m()) + fwd.z * rig.hip_fwd_m;
 
                 let v_hat_x = if speed > 0.25 { vx / speed } else { f_foot.x };
                 let v_hat_z = if speed > 0.25 { vz / speed } else { f_foot.z };
@@ -893,6 +995,12 @@ impl SolvedLeg3D {
     pub fn ankle_piston(self, radius: f32) -> PistonSocket {
         PistonSocket::between(self.ankle_piston_a, self.ankle_piston_b, radius)
     }
+
+    /// A strut straight from hip to ankle, in the plane the two links fold in.
+    pub fn strut(self) -> NestedStrut {
+        let hinge = self.thigh_mat.transform_dir(Vec3::new(0.0, 0.0, 1.0));
+        NestedStrut::between(self.hip_gl, self.ankle_gl, hinge)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -910,45 +1018,39 @@ pub fn solve_analytical_leg_3d(
     radial_hint_gl: Vec3,
     rig: &LegRigSpec,
 ) -> SolvedLeg3D {
-    let n = if foot_normal_gl.len_sq() > 0.1 {
-        foot_normal_gl.normalize_or_zero()
-    } else {
-        Vec3::new(0.0, 1.0, 0.0)
-    };
+    let FootAxes {
+        right: r_foot,
+        flat_fwd: f_slope,
+        flat_up: u_foot,
+        fwd: f_tilted,
+        up: u_tilted,
+    } = FootAxes::new(foot_normal_gl, pelvis_fwd_gl, foot_yaw, foot_pitch);
 
-    let f0 = Vec3::new(cos_f32(foot_yaw), 0.0, sin_f32(foot_yaw));
-    let mut f_slope = f0.project_onto_plane(n).normalize_or_zero();
-    if f_slope == Vec3::ZERO {
-        f_slope = pelvis_fwd_gl.project_onto_plane(n).normalize_or_zero();
-        if f_slope == Vec3::ZERO {
-            f_slope = n
-                .least_aligned_axis()
-                .project_onto_plane(n)
-                .normalize_or_zero();
+    let mut ankle_raw =
+        foot_gl + u_tilted.scale(rig.sole_offset_m) + Vec3::new(0.0, heel_lift_m, 0.0);
+    let span = ankle_raw - hip_gl;
+    if span.len() < rig.min_reach_m {
+        let mut away = span.normalize_or_zero();
+        if away == Vec3::ZERO {
+            away = Vec3::new(0.0, -1.0, 0.0);
         }
+        ankle_raw = hip_gl + away.scale(rig.min_reach_m);
     }
-    let r_foot = f_slope.cross(n).normalize_or_zero();
-    let u_foot = r_foot.cross(f_slope).normalize_or_zero();
-
-    let q_pitch = Quat::from_axis_angle(r_foot, -foot_pitch);
-    let f_tilted = q_pitch.rotate_vec3(f_slope).normalize_or_zero();
-    let u_tilted = q_pitch.rotate_vec3(u_foot).normalize_or_zero();
-
-    let ankle_raw = foot_gl + u_tilted.scale(rig.sole_offset_m) + Vec3::new(0.0, heel_lift_m, 0.0);
     let mut f_leg = (pelvis_fwd_gl + f_slope).normalize_or_zero();
-    if f_leg.len_sq() < 0.01 {
+    if f_leg.len_sq() < 0.01 || rig.pole_mode == 2 {
         f_leg = pelvis_fwd_gl;
     }
-    let pole = if rig.pole_mode == 0 {
-        -f_leg
-    } else {
+    let up_knee = rig.pole_mode == 1;
+    let pole = if up_knee {
         Vec3::new(0.0, 1.0, 0.0) + radial_hint_gl.scale(0.35)
+    } else {
+        -f_leg
     };
     let (l1, l2) = (rig.l1_thigh_m, rig.l2_shin_m);
     let chain = solve_two_link(hip_gl, ankle_raw, pole, pelvis_right_gl, l1, l2);
     let (knee_gl, ankle_gl) = (chain.knee, chain.end);
     let mut n_hinge = chain.bend.cross(chain.direction).normalize_or_zero();
-    if rig.pole_mode != 0 || n_hinge.dot(pelvis_right_gl) < 0.0 {
+    if up_knee || n_hinge.dot(pelvis_right_gl) < 0.0 {
         n_hinge = -n_hinge;
     }
 
