@@ -1614,15 +1614,19 @@ mod uniform_tests {
     fn material_response_lanes_extend_the_legacy_176_bytes() {
         let module = wgsl::parse_str(WORLD).unwrap();
         let (fields, span) = wgsl_members(&module, "Mat");
-        assert_eq!(span, 224);
-        let tail = &offsets(&fields)[fields.len() - 4..];
+        assert_eq!(span, 288);
+        let tail = &offsets(&fields)[fields.len() - 8..];
         assert_eq!(
             tail,
             [
                 ("water_bed", 160),
                 ("substrate", 176),
                 ("response", 192),
-                ("response_emission", 208)
+                ("response_emission", 208),
+                ("coat_primer", 224),
+                ("coat_metal", 240),
+                ("coat_dust", 256),
+                ("coat_mix", 272)
             ]
         );
         let desc = MaterialDesc {
@@ -1642,10 +1646,11 @@ mod uniform_tests {
         let legacy = Graph::material_uniform(&desc, None);
         let enabled = Graph::material_uniform(&desc, Some(&response));
         let (lb, eb) = (bytemuck::bytes_of(&legacy), bytemuck::bytes_of(&enabled));
-        assert_eq!(lb.len(), 224);
+        assert_eq!(lb.len(), 288);
         assert_eq!(lb[..176], eb[..176]);
         assert!(lb[176..].iter().all(|&b| b == 0));
-        let tail: Vec<f32> = eb[176..]
+        assert!(eb[224..].iter().all(|&b| b == 0), "no coat unless a material asks for one");
+        let tail: Vec<f32> = eb[176..224]
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect();

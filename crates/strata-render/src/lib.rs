@@ -279,6 +279,42 @@ pub struct MaterialDesc {
     pub alpha_cutoff: f32,
     /// Opt out of directional and spotlight shadow-map passes (e.g. distant backdrop silhouettes, flat decals, or emissive panes).
     pub no_shadow: bool,
+    /// Paint over primer over metal, worn at the edges `MeshBuilder::mark_edges` found.
+    pub coat: Option<CoatDesc>,
+}
+/// Layers of a painted metal surface. Every size is in metres on the part itself, so a small part
+/// and a large one show the same grain. Colors are linear.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoatDesc {
+    pub primer: [f32; 3],
+    pub metal: [f32; 3],
+    pub metal_roughness: f32,
+    /// How far the paint is worn back from an edge where it is worn the most.
+    pub edge_m: f32,
+    /// Size of one tile of the micro-detail map.
+    pub detail_m: f32,
+    /// Chips on open panels, from none to many (`0..=1`).
+    pub chips: f32,
+    /// Runoff streaks and dirt behind the edges (`0..=1`).
+    pub grime: f32,
+    pub dust: [f32; 3],
+    /// Dust on what faces up (`0..=1`).
+    pub dust_amount: f32,
+}
+impl CoatDesc {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let unit = |v: f32| (0. ..=1.).contains(&v);
+        let colors = [self.primer, self.metal, self.dust];
+        if !colors.as_flattened().iter().all(|&v| unit(v))
+            || ![self.chips, self.grime, self.dust_amount, self.metal_roughness].into_iter().all(unit)
+        {
+            return Err("coat colors and amounts must be in [0, 1]".into());
+        }
+        if !(self.edge_m.is_finite() && self.edge_m >= 0. && self.detail_m.is_finite() && self.detail_m > 0.) {
+            return Err("coat sizes must be positive metres".into());
+        }
+        Ok(())
+    }
 }
 impl Default for MaterialDesc {
     fn default() -> Self {
@@ -312,6 +348,7 @@ impl Default for MaterialDesc {
             subsurface: 0.,
             alpha_cutoff: 0.,
             no_shadow: false,
+            coat: None,
         }
     }
 }

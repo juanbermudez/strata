@@ -15,6 +15,11 @@ struct Mat {
     substrate: vec4f,         // linear substrate RGB, roughness
     response: vec4f,          // metallic, damage_scale, wear_scale, thermal_gain
     response_emission: vec4f, // linear HDR flash RGB, mode (0 or 1)
+    // Painted metal (coat_mix.x is zero without a coat).
+    coat_primer: vec4f,       // linear RGB, edge wear in metres
+    coat_metal: vec4f,        // linear RGB, roughness
+    coat_dust: vec4f,         // linear RGB, amount
+    coat_mix: vec4f,          // detail tiles per metre, chips, grime
 }
 
 @group(1) @binding(0) var<uniform> mat: Mat;

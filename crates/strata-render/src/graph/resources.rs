@@ -115,6 +115,14 @@ pub(super) struct Mat {
     response: [f32; 4],
     /// Linear HDR flash RGB and mode (0 legacy, 1 surface response).
     response_emission: [f32; 4],
+    /// Primer RGB and edge wear in metres.
+    coat_primer: [f32; 4],
+    /// Bare metal RGB and roughness.
+    coat_metal: [f32; 4],
+    /// Dust RGB and amount.
+    coat_dust: [f32; 4],
+    /// Detail tiles per metre (0 without a coat), chips, grime.
+    coat_mix: [f32; 4],
 }
 
 impl Mat {
@@ -1661,6 +1669,14 @@ impl Graph {
                 Vec3::from(r.flash_rgb).extend(1.).into(),
             ),
         };
+        let coat = desc.coat.map_or([[0.; 4]; 4], |c| {
+            [
+                Vec3::from(c.primer).extend(c.edge_m).into(),
+                Vec3::from(c.metal).extend(c.metal_roughness).into(),
+                Vec3::from(c.dust).extend(c.dust_amount).into(),
+                [1. / c.detail_m, c.chips, c.grime, 0.],
+            ]
+        });
         Mat {
             color: desc.color,
             factors: [
@@ -1696,6 +1712,10 @@ impl Graph {
             substrate,
             response: response_lanes,
             response_emission,
+            coat_primer: coat[0],
+            coat_metal: coat[1],
+            coat_dust: coat[2],
+            coat_mix: coat[3],
         }
     }
 
@@ -1705,6 +1725,9 @@ impl Graph {
         desc: MaterialDesc,
         response: Option<SurfaceResponseDesc>,
     ) -> Result<Material, String> {
+        if let Some(coat) = &desc.coat {
+            coat.validate()?;
+        }
         let data = Self::material_uniform(&desc, response.as_ref());
         let u = upload(d, "surface constants", &[data], g::BufferUsages::UNIFORM);
         let mut items = vec![u.as_entire_binding()];

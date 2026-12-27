@@ -247,6 +247,94 @@ fn natural_inputs(
     }
 }
 
+// Metres from this point to an edge marked in the mesh. `near` is 1 along the edge and falls to 0 at
+// the corner across from it, so its slope over the surface gives the scale.
+fn edge_distance(near: f32, dx: vec3f, dy: vec3f) -> f32 {
+    let e = vec2f(dpdx(near), dpdy(near));
+    let a = dot(dx, dx);
+    let b = dot(dx, dy);
+    let c = dot(dy, dy);
+    let slope2 = (c * e.x * e.x - 2. * b * e.x * e.y + a * e.y * e.y) / max(a * c - b * b, 1e-20);
+    return select((1. - near) * inverseSqrt(max(slope2, 1e-8)), 1e3, near <= 0.);
+}
+
+struct Coated { base: vec3f, n: vec3f, rough: f32, metal: f32 }
+
+// Paint over primer over metal. Everything is laid out in the part's own metres, so it neither
+// swims when the part moves nor stretches with its texture.
+fn coat_layers(i: Vary, p: Pose, under: Coated) -> Coated {
+    var s = under;
+    let col = transpose(mat3x3f(p.r0.xyz, p.r1.xyz, p.r2.xyz));
+    let size = vec3f(length(col[0]), length(col[1]), length(col[2]));
+    let q = i.local * size;
+    let ln = normalize(i.local_n / max(size, vec3f(1e-5)));
+    let dx = dpdx(i.world);
+    let dy = dpdy(i.world);
+    let pixel = max(length(dx), length(dy));
+    let near = 1. - smoothstep(20., 60., length(f.eye.xyz - i.world));
+
+    // Micro-detail on the side the surface faces most, in two sizes.
+    let w = abs(ln);
+    var uv = q.xy;
+    var tu = col[0] / max(size.x, 1e-5);
+    var tv = col[1] / max(size.y, 1e-5);
+    if w.x > max(w.y, w.z) {
+        uv = q.zy;
+        tu = col[2] / max(size.z, 1e-5);
+    } else if w.y > w.z {
+        uv = q.xz;
+        tv = col[2] / max(size.z, 1e-5);
+    }
+    let coarse = sample_micro_detail(uv * mat.coat_mix.x, mat.detail.w);
+    let grain = sample_micro_detail(uv.yx * mat.coat_mix.x * 4.3, mat.detail.w);
+    let bump = (coarse.xy + grain.yx * 0.6) * mat.detail.y * near;
+    s.n = normalize(s.n + tu * bump.x + tv * bump.y);
+    s.rough = clamp(s.rough + (coarse.w + grain.w - 1.) * 0.55 * mat.detail.y * near, 0.045, 1.);
+
+    s.base *= 1. + (coarse.w + grain.w - 1.) * 1.6 * mat.detail.y * near;
+
+    let broad = lattice_fbm(q * 1.7 + 3.1);
+    let fine = lattice_fbm(q * 13. + 7.7);
+    let grit = lattice_noise(q * 61.);
+    let edge = min(edge_distance(i.weights.y, dx, dy), edge_distance(i.weights.z, dx, dy));
+
+    // Sun and handling fade the coat in patches, and rub some of them smoother.
+    let faded = lattice_fbm(q * 0.83 + 19.);
+    let rubbed = smoothstep(0.44, 0.66, broad * 0.5 + fine * 0.5) * mat.coat_mix.z;
+    s.base = mix(s.base, vec3f(dot(s.base, vec3f(0.2126, 0.7152, 0.0722))) * 1.25, 0.22 * rubbed);
+    s.base *= mix(1., mix(0.72, 1.34, smoothstep(0.30, 0.70, faded)), min(mat.coat_mix.z * 1.6, 1.));
+    s.rough = max(s.rough - 0.20 * rubbed * (1. - s.metal), 0.045);
+
+    // Dirt first, so fresh wear cuts through it.
+    let wall = 1. - abs(ln.y);
+    let run = lattice_noise(q * vec3f(17., 0.9, 17.) + 2.3) * lattice_noise(q * vec3f(5.1, 0.5, 5.1));
+    let streak = wall * smoothstep(0.20, 0.42, run);
+    let behind = smoothstep(0.16, 0.02, edge) * smoothstep(0.35, 0.65, broad);
+    let grime = mat.coat_mix.z * clamp(streak * 1.05 + behind * 0.6, 0., 1.);
+    s.base *= 1. - 0.62 * grime;
+    s.rough = mix(s.rough, 0.93, grime * 0.6);
+    let settled = mat.coat_dust.w * smoothstep(0.35, 0.95, ln.y) * smoothstep(0.25, 0.70, broad * 0.6 + fine * 0.4);
+    s.base = mix(s.base, mat.coat_dust.rgb, settled);
+    s.rough = mix(s.rough, 0.96, settled);
+
+    // The paint goes back from an edge in uneven bites: hardly at all here, most of the way there.
+    let bite = smoothstep(0.40, 0.68, broad) * 0.80 + 0.20;
+    let reach = mat.coat_primer.w * bite * smoothstep(0.34, 0.76, fine * 0.75 + grit * 0.25) * (1. + sat(p.m1.x));
+    let soft = max(pixel * 0.7, 0.0006);
+    let chip = mat.coat_mix.y * 0.05 * (smoothstep(0.66, 0.74, fine) * smoothstep(0.50, 0.64, broad) - 0.02);
+    let worn = max(reach - edge, (chip - 0.01) * mat.coat_mix.y);
+    let painted = 1. - smoothstep(0.35, 0.65, s.metal);
+    let to_primer = smoothstep(-soft, soft, worn) * painted;
+    let to_metal = smoothstep(-soft, soft, worn - mat.coat_primer.w * 0.30);
+    s.base = mix(s.base, mat.coat_primer.rgb * (0.75 + 0.5 * grit), to_primer);
+    s.rough = mix(s.rough, 0.80, to_primer);
+    s.metal = mix(s.metal, 0., to_primer);
+    s.base = mix(s.base, mat.coat_metal.rgb * (0.70 + 0.6 * fine), to_metal);
+    s.rough = mix(s.rough, clamp(mat.coat_metal.a + (grit - 0.5) * 0.25, 0.08, 1.), to_metal);
+    s.metal = mix(s.metal, 1., to_metal);
+    return s;
+}
+
 fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
     let p = poses[i.index];
     let g = ground_at(i.world);
@@ -296,7 +384,13 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
 
     // Micro-Detail Normal & Roughness Layering (Reoriented Normal Mapping — RNM).
     // Guarded strictly by uniform `mat.detail.y > 0.0` so dpdx/dpdy stay in uniform control flow.
-    if mat.detail.y > 0.0 {
+    if mat.coat_mix.x > 0.0 {
+        let coated = coat_layers(i, p, Coated(base, n, rough, metal));
+        base = coated.base;
+        n = coated.n;
+        rough = coated.rough;
+        metal = coated.metal;
+    } else if mat.detail.y > 0.0 {
         let det_scale = select(8.0, mat.detail.x, mat.detail.x > 0.0);
         let base_det_uv = select(uv, space.xz + vec2f(space.y * 0.5, space.y * 0.37), triplanar);
         let det = sample_micro_detail(base_det_uv * det_scale, mat.detail.w);
