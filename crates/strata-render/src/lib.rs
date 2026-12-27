@@ -16,8 +16,10 @@ pub mod media;
 pub use media::{AtmosphereMedia, CloudShadowParams, GradeParams, WindParams};
 pub mod clouds;
 pub mod gi;
+pub(crate) mod fog_volumes;
 pub mod gpu_particles;
 pub mod ibl;
+pub mod imprint;
 pub mod meshlet;
 pub mod organic;
 pub mod pipeline;
@@ -357,14 +359,18 @@ pub struct PointLight3D {
     /// Direction and outer cosine. A zero direction selects an omnidirectional light.
     pub direction_cos: [f32; 4],
 }
+pub const MAX_BONE_SCARS: usize = 48;
+
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct BoneScar3D {
     pub owner: u32,
     pub part: u32,
     pub heat: f32,
     pub age: f32,
     pub local_position_radius: [f32; 4],
+    /// Unit outward normal. W is 0 for a surface mark, 1 for a dent,
+    /// 2 for a puncture or -(1 + angle in radians) for a directional gouge.
     pub local_normal: [f32; 4],
 }
 /// A row-major rectangle of rebuilt vertices, including normals at its rim.
@@ -448,17 +454,6 @@ pub struct TerrainRenderData<'a> {
     pub wetness: f32,
 }
 
-/// Oriented world-space projected decal box sampling a 4×2 decal atlas (`slot` in `0..8`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DecalDesc {
-    pub position: [f32; 3],
-    pub half_extents: [f32; 3],
-    pub yaw: f32,
-    pub slot: u32,
-    pub opacity: f32,
-    pub emissive_gain: f32,
-}
-
 /// 6-point directional lightmap (`RLT` + `BBF`) and blackbody emission (`Fire`) flipbook textures
 /// for explosions and rolling smoke plumes.
 #[derive(Clone, Copy, Debug)]
@@ -499,12 +494,17 @@ pub struct FramePacket<'a> {
     pub lights: &'a [PointLight3D],
     pub scars: &'a [BoneScar3D],
     pub terrain: Option<&'a TerrainRenderData<'a>>,
+    pub ground_marks: &'a [imprint::GroundMark],
     pub lighting: LightingParams,
     pub sky: SkyAtmosphereParams,
     pub shields: &'a [ShieldDomeDesc],
     pub spotlights: &'a [SpotlightDesc],
     pub fx_beams: &'a [BeamFx3D],
     pub fx_billboards: &'a [BillboardFx3D],
+    /// Live particle layers. The renderer owns the particles and moves them by `sky.time`.
+    pub particles: &'a [vfx::ParticleEmitter3D],
+    /// Soft clouds with depth. The nearest 64 are drawn.
+    pub fog_volumes: &'a [vfx::FogVolume3D],
     pub optics: OpticsParams,
     pub cockpit: Option<CockpitPassDesc<'a>>,
     pub ui_lines: &'a [UiLine2D],
@@ -516,7 +516,7 @@ pub struct FramePacket<'a> {
     /// Diagnostic PBR albedo luminance calibration view (flags out-of-range dark/bright surfaces).
     pub debug_albedo: bool,
     /// Oriented world-space projected decals rendered onto opaque geometry after depth freeze.
-    pub decals: &'a [DecalDesc],
+    pub decals: &'a [ClusterDecal64B],
     /// Packet-owned ordered UI stream, resolved by every submission entry point.
     pub ui: Option<&'a UiDisplayList>,
     /// Linear RGB substituted for the post-optics exterior in a transmission diagnostic frame.
@@ -540,12 +540,15 @@ impl<'a> FramePacket<'a> {
             lights: &[],
             scars: &[],
             terrain: None,
+            ground_marks: &[],
             lighting: Default::default(),
             sky: Default::default(),
             shields: &[],
             spotlights: &[],
             fx_beams: &[],
             fx_billboards: &[],
+            particles: &[],
+            fog_volumes: &[],
             optics: Default::default(),
             cockpit: None,
             ui_lines: &[],

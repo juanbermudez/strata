@@ -16,6 +16,7 @@ mod profile_ab;
 mod resources;
 pub mod session;
 mod table;
+mod vfx;
 
 use std::{
     io::{BufRead, Write},
@@ -210,9 +211,18 @@ pub const TOOLS: &[ToolSpec] = &[
     tool!("render_cloud_sample", Render, read, engine::render_cloud_sample,
         "March one view ray through the volumetric cloud shell: transmittance and in-scatter.",
         r#"{"type":"object","properties":{"eye":{"type":"array"},"dir":{"type":"array"},"sun":{"type":"array"},"coverage":{"type":"number"},"time":{"type":"number"}}}"#),
-    tool!("render_particles_step", Render, read, engine::render_particles_step,
-        "Emit and step a particle pool on the CPU reference path; alive counts, draw args, digest.",
-        r#"{"type":"object","properties":{"max":{"type":"integer"},"burst":{"type":"integer"},"rate":{"type":"integer"},"steps":{"type":"integer"},"dt":{"type":"number"},"seed":{"type":"integer"}}}"#),
+    tool!("vfx_schema", Render, read, vfx::schema,
+        "Start here to write an effect: layer types, tips and limits. With layer: every field, range and an example.",
+        r#"{"type":"object","properties":{"layer":{"type":"string"}}}"#),
+    tool!("vfx_list", Render, read, vfx::list,
+        "Effects in a project folder (default assets/vfx) with their length and layers.",
+        r#"{"type":"object","properties":{"dir":{"type":"string"}}}"#),
+    tool!("vfx_check", Render, read, vfx::check,
+        "Check a recipe (inline or file). Each problem says which field and how to fix it.",
+        r#"{"type":"object","properties":{"recipe":{"type":"object"},"file":{"type":"string"}}}"#),
+    tool!("vfx_render", Render, write, vfx::render,
+        "Play an effect on a test range. Writes a PNG sheet over time and an MP4; cost adds GPU milliseconds.",
+        r#"{"type":"object","properties":{"recipe":{"type":"object"},"file":{"type":"string"},"sheet":{"type":"string"},"clip":{"type":"string"},"cost":{"type":"boolean"},"camera":{"type":"string","description":"auto, near, wide, low, top or X,Y,Z:TX,TY,TZ"},"light":{"enum":["day","overcast","dusk","night"]},"surface":{"enum":["soil","mud","sand","rock","concrete","metal","wood","foliage","snow","water"]},"wetness":{"type":"number"},"strength":{"type":"number"},"seconds":{"type":"number"},"times":{"type":"array"},"at":{"type":"array"},"direction":{"type":"array"},"velocity":{"type":"array"},"seed":{"type":"integer"},"sheets":{"type":"string"}}}"#),
     tool!("render_decal_drs_check", Render, read, engine::render_decal_drs_check,
         "Froxel decal culling stats plus a dynamic-resolution governor run against a synthetic GPU load.",
         r#"{"type":"object","properties":{"decals":{"type":"integer"},"cap":{"type":"integer"},"load_ms":{"type":"number"},"frames":{"type":"integer"},"capture_frames":{"type":"integer"}}}"#),

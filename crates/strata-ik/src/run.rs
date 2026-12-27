@@ -270,7 +270,12 @@ impl RunState {
             if leg.mode == FootMode::Planted {
                 leg.planted_time += dt;
                 let longest = rig.travel.longest_m;
-                let late = longest > 0.0 && leg.ankle(fwd, rig).dist(pin) > longest;
+                // The body is about to pass over it, as when it speeds up out of a slow turn, and the
+                // other foot is down to take the weight.
+                let side = if i == 0 { -1.0 } else { 1.0 };
+                let own_side = side * (leg.world_pos - at).dot(right);
+                let crossed = moving && other.mode == FootMode::Planted && own_side < 0.6 * spec.keep_m;
+                let late = crossed || (longest > 0.0 && leg.ankle(fwd, rig).dist(pin) > longest);
                 let phase = self.foot_phase(i);
                 if late || (self.stepping && phase >= duty && phase < 0.995) {
                     if late && (phase < duty || !self.stepping) {

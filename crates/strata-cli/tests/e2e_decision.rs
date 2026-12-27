@@ -1502,6 +1502,13 @@ mod metal {
             let albedo = ktx("subject_family_a.albedo.raw256.ktx2");
             let cards = ktx("cards.ktx2");
             let neutral = sampled(D2, [1; 2], F::Rgba8Unorm, &[128, 128, 128, 255]);
+            let detail = sampled(
+                g::TextureViewDimension::D2Array,
+                [1; 2],
+                F::Rgba8Unorm,
+                &[128, 128, 128, 255],
+            );
+            let empty_marks = buffer(d, U::STORAGE, &[0u32; 16]);
             let black = sampled(D2, [1; 2], F::Rgba8Unorm, &[0; 4]);
             let env = sampled(Cube, [1; 2], F::Rgba8Unorm, &[210; 24]);
             let lattice = sampled(D3, [1; 2], F::Rgba8Unorm, &[128; 4]);
@@ -1573,10 +1580,12 @@ mod metal {
                         Sampler(&sampler),
                         Tex(&neutral),
                         Tex(&lattice),
-                        Tex(&neutral),
+                        Tex(&detail),
                         Tex(&neutral),
                         Tex(&neutral),
                         Tex(&spot),
+                        empty_marks.as_entire_binding(),
+                        empty_marks.as_entire_binding(),
                     ],
                 )
             };

@@ -111,6 +111,15 @@ pub struct WindParams {
     pub speed: f32,
     pub gust: f32,
 }
+impl WindParams {
+    /// Metres per second across the ground, without gusts.
+    pub fn velocity(&self) -> glam::Vec3 {
+        let [x, z] = glam::Vec2::from(self.direction)
+            .normalize_or(glam::Vec2::X)
+            .into();
+        glam::Vec3::new(x, 0., z) * self.speed
+    }
+}
 impl Default for WindParams {
     fn default() -> Self {
         Self {

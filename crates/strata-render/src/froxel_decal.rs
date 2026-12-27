@@ -98,17 +98,85 @@ fn unpack_unorm16x2(v: u32) -> [f32; 2] {
     [(v & 0xffff) as f32 / 65535.0, (v >> 16) as f32 / 65535.0]
 }
 
+/// A projected surface_mark. The effect direction points out of the receiver.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SurfaceMarkLayer {
+    /// Local half width, height and projection depth, 0.005..=64 metres each.
+    pub half_extents: [f32; 3],
+    /// Row-major slot of a 4 by 2 atlas, 0..=7.
+    pub slot: u32,
+    /// Rotation around the emission axis in radians, -TAU..=TAU.
+    pub roll: f32,
+    /// Coverage multiplied by the layer intensity, 0..=1.
+    pub opacity: f32,
+    /// Tangent-space normal influence, 0..=1.
+    pub normal_strength: f32,
+    /// Linear multiplier for the emission map, 0..=32.
+    pub emissive_gain: f32,
+    /// Override atlas roughness in 0..=1, or use -1 to keep the map.
+    pub roughness_override: f32,
+}
+
+impl Default for SurfaceMarkLayer {
+    fn default() -> Self {
+        Self {
+            half_extents: [0.5, 0.5, 0.1],
+            slot: 0,
+            roll: 0.,
+            opacity: 1.,
+            normal_strength: 1.,
+            emissive_gain: 0.,
+            roughness_override: -1.,
+        }
+    }
+}
+
+impl SurfaceMarkLayer {
+    pub(crate) fn valid(&self) -> bool {
+        self.half_extents.iter().all(|x| (0.005..=64.).contains(x))
+            && self.slot < 8
+            && self.roll.abs() <= std::f32::consts::TAU
+            && (0.0..=1.).contains(&self.opacity)
+            && (0.0..=1.).contains(&self.normal_strength)
+            && (0.0..=32.).contains(&self.emissive_gain)
+            && (self.roughness_override == -1. || (0.0..=1.).contains(&self.roughness_override))
+    }
+
+    pub fn project(&self, position: Vec3, normal: Vec3, gain: f32) -> ClusterDecal64B {
+        let rotation = Quat::from_rotation_arc(Vec3::Z, normal.normalize_or(Vec3::Y))
+            * Quat::from_rotation_z(self.roll);
+        ClusterDecal64B::from_obb(
+            position,
+            rotation,
+            self.half_extents.into(),
+            DecalParams {
+                uv_rect: [
+                    (self.slot % 4) as f32 * 0.25,
+                    (self.slot / 4) as f32 * 0.5,
+                    0.25,
+                    0.5,
+                ],
+                opacity: (self.opacity * gain).clamp(0., 1.),
+                normal_strength: self.normal_strength,
+                emissive_gain: self.emissive_gain,
+                roughness_override: self.roughness_override,
+            },
+        )
+    }
+}
+
 /// Authoring parameters of one decal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DecalParams {
     /// Atlas sub-rect `[u0, v0, du, dv]` in `0..1`.
     pub uv_rect: [f32; 4],
     pub opacity: f32,
-    /// How far the shading normal bends toward the projection axis, `0..1`.
+    /// Strength of the projected normal map, `0..1`.
     pub normal_strength: f32,
-    /// Linear gain applied to the atlas color and added as emission.
+    /// Linear gain applied to the emissive map.
     pub emissive_gain: f32,
-    /// Roughness written under the decal; negative keeps the surface's own.
+    /// Roughness written under the decal; negative uses the atlas.
     pub roughness_override: f32,
 }
 
@@ -343,12 +411,16 @@ impl ClusteredLightGrid {
         let [dx, dy, dz] = self.config().dims;
         let (near, far) = (self.config().near, self.config().far);
         let mut pairs: Vec<(u32, u32)> = Vec::new();
+        // Retain one excess pair for the overflow flag. Count further overlaps
+        // without allocating a grid times the number of projected boxes.
+        let cap = self.config().max_lights_per_cluster;
+        let mut counts = vec![0u32; self.decal_records.len()];
         for (index, obb) in boxes.iter().enumerate() {
             let half = obb.half_size();
             let (lo, hi) = (obb.center - half, obb.center + half);
             // View space looks down -Z.
             let (d_min, d_max) = (-hi.z, -lo.z);
-            let before = pairs.len();
+            let mut visible = false;
             if d_max >= near && d_min <= far {
                 let k0 = self.slice_for_depth(d_min.max(near));
                 let k1 = self.slice_for_depth(d_max.min(far));
@@ -359,13 +431,19 @@ impl ClusteredLightGrid {
                             let (f_lo, f_hi) = self.froxel_bounds()[cluster];
                             let disjoint = f_lo.cmpgt(hi).any() || f_hi.cmplt(lo).any();
                             if !disjoint && obb.overlaps_aabb(f_lo, f_hi) {
-                                pairs.push((cluster as u32, index as u32));
+                                visible = true;
+                                if counts[cluster] <= cap {
+                                    pairs.push((cluster as u32, index as u32));
+                                    counts[cluster] += 1;
+                                } else {
+                                    stats.dropped_assignments += 1;
+                                }
                             }
                         }
                     }
                 }
             }
-            if pairs.len() > before {
+            if visible {
                 stats.visible_decals += 1;
             } else {
                 stats.culled_decals += 1;
@@ -381,7 +459,7 @@ impl ClusteredLightGrid {
         stats.assignments = packed.assignments;
         stats.max_decals_in_cluster = packed.max_in_cluster;
         stats.overflowed_clusters = packed.overflowed_clusters;
-        stats.dropped_assignments = packed.dropped_assignments;
+        stats.dropped_assignments += packed.dropped_assignments;
         stats
     }
 
@@ -417,99 +495,21 @@ impl ClusteredLightGrid {
     }
 }
 
-/// WGSL decal evaluation for the group 3 layout of
-/// [`crate::WGSL_CLUSTER_LOOKUP_SNIPPET`], which must precede it. Bindings 14
-/// to 18 hold the decal records, decal indices, decals, atlas and sampler.
-///
-/// `dpdx`/`dpdy` of the world position are taken before the loop, in uniform
-/// control flow; inside the loop the atlas is read with `textureSampleGrad`
-/// and analytic UV gradients, which is legal under divergent loop bounds.
-pub const WGSL_CLUSTER_DECAL_SNIPPET: &str = r#"
-struct ClusterDecal {
-    world_to_obb_row0: vec4<f32>,
-    world_to_obb_row1: vec4<f32>,
-    world_to_obb_row2: vec4<f32>,
-    uv_rect_packed: vec2<u32>,
-    opacity_normal_f16: u32,
-    emissive_roughness_f16: u32,
-};
-
-struct DecalSurface {
-    albedo: vec3<f32>,
-    normal: vec3<f32>,
-    roughness: f32,
-    emissive: vec3<f32>,
-};
-
-@group(3) @binding(14) var<storage, read> cluster_decal_records: array<ClusterRecord>;
-@group(3) @binding(15) var<storage, read> cluster_decal_indices: array<u32>;
-@group(3) @binding(16) var<storage, read> cluster_decals: array<ClusterDecal>;
-@group(3) @binding(17) var cluster_decal_atlas: texture_2d<f32>;
-@group(3) @binding(18) var cluster_decal_sampler: sampler;
-
-fn apply_clustered_decals(
-    cluster: u32,
-    world_pos: vec3<f32>,
-    geom_normal: vec3<f32>,
-    surface_in: DecalSurface,
-) -> DecalSurface {
-    var s = surface_in;
-    // Uniform control flow: derivatives must be taken before the divergent loop.
-    let dpdx_world = dpdx(world_pos);
-    let dpdy_world = dpdy(world_pos);
-    let record = cluster_decal_records[cluster];
-    let start = record.offset;
-    let end = start + (record.count_flags & 0xffffu);
-    let p4 = vec4<f32>(world_pos, 1.0);
-    for (var i = start; i < end; i = i + 1u) {
-        let d = cluster_decals[cluster_decal_indices[i]];
-        let local = vec3<f32>(
-            dot(d.world_to_obb_row0, p4),
-            dot(d.world_to_obb_row1, p4),
-            dot(d.world_to_obb_row2, p4),
-        );
-        if (any(abs(local) > vec3<f32>(1.0))) {
-            continue;
-        }
-        let axis = normalize(d.world_to_obb_row2.xyz);
-        let angle_fade = clamp(dot(geom_normal, axis) * 2.0, 0.0, 1.0);
-        let box_fade = clamp((1.0 - abs(local.z)) * 4.0, 0.0, 1.0);
-        let origin = unpack2x16unorm(d.uv_rect_packed.x);
-        let extent = unpack2x16unorm(d.uv_rect_packed.y);
-        let uv = origin + (local.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * extent;
-        let duv_dx = vec2<f32>(
-            dot(d.world_to_obb_row0.xyz, dpdx_world),
-            -dot(d.world_to_obb_row1.xyz, dpdx_world),
-        ) * 0.5 * extent;
-        let duv_dy = vec2<f32>(
-            dot(d.world_to_obb_row0.xyz, dpdy_world),
-            -dot(d.world_to_obb_row1.xyz, dpdy_world),
-        ) * 0.5 * extent;
-        let texel = textureSampleGrad(cluster_decal_atlas, cluster_decal_sampler, uv, duv_dx, duv_dy);
-        let on = unpack2x16float(d.opacity_normal_f16);
-        let er = unpack2x16float(d.emissive_roughness_f16);
-        let w = texel.a * on.x * angle_fade * box_fade;
-        s.albedo = mix(s.albedo, texel.rgb, w);
-        s.normal = normalize(mix(s.normal, axis, w * on.y));
-        if (er.y >= 0.0) {
-            s.roughness = mix(s.roughness, er.y, w);
-        }
-        s.emissive = s.emissive + texel.rgb * er.x * w;
-    }
-    return s;
-}
-"#;
+/// Live fragment code shared by layered terrain and ordinary materials.
+pub const WGSL_CLUSTER_DECAL_SNIPPET: &str = include_str!("wgsl/decal.wgsl");
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ClusterGridConfig, CLUSTER_DIMS, WGSL_CLUSTER_LOOKUP_SNIPPET};
+    use crate::{ClusterGridConfig, CLUSTER_DIMS};
     use wgpu::naga::{
         front::wgsl,
         valid::{Capabilities, ValidationFlags, Validator},
     };
 
     const FRAGMENT: &str = r#"
+@group(3) @binding(3) var clamp_sampler: sampler;
+@group(3) @binding(6) var detail_atlas: texture_2d_array<f32>;
 @fragment
 fn fs_decals(
     @builtin(position) frag: vec4<f32>,
@@ -518,8 +518,7 @@ fn fs_decals(
     @location(2) view_depth: f32,
 ) -> @location(0) vec4<f32> {
     let n = normalize(normal);
-    let cluster = cluster_index(frag.xy, view_depth);
-    let s = apply_clustered_decals(cluster, world_pos, n, DecalSurface(vec3<f32>(0.5), n, 0.5, vec3<f32>(0.0)));
+    let s = apply_clustered_decals(frag.xy, view_depth, world_pos, n, 1., DecalSurface(vec3f(0.5), n, 0.5, 0., 1., vec3f(0.0)));
     return vec4<f32>(s.albedo + s.emissive, s.roughness);
 }
 "#;
@@ -565,7 +564,7 @@ fn fs_decals(
     #[test]
     fn decal_record_is_64_bytes_and_matches_wgsl_layout() {
         assert_eq!(std::mem::size_of::<ClusterDecal64B>(), 64);
-        let src = format!("{WGSL_CLUSTER_LOOKUP_SNIPPET}{WGSL_CLUSTER_DECAL_SNIPPET}{FRAGMENT}");
+        let src = format!("{WGSL_CLUSTER_DECAL_SNIPPET}{FRAGMENT}");
         let module = validate(&src).unwrap_or_else(|e| panic!("{e}"));
         let span = module
             .types

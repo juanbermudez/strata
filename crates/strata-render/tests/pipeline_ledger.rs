@@ -74,7 +74,7 @@ fn binding_ledger_within_webgpu_limits() {
             name,
             [FrameMesh, Material, Scene, World],
             stage(0, 0, 4, 3),
-            stage(15, 3, 4, 3),
+            stage(15, 3, 6, 3),
             empty,
         );
     }
@@ -82,7 +82,7 @@ fn binding_ledger_within_webgpu_limits() {
         "terrain_layered",
         [FrameMesh, TerrainLayers, Scene, World],
         stage(0, 0, 4, 3),
-        stage(15, 3, 4, 3),
+        stage(15, 3, 6, 3),
         empty,
     );
     for name in [
@@ -105,7 +105,7 @@ fn binding_ledger_within_webgpu_limits() {
             name,
             [FrameMesh, MaterialOrganic, SceneOrganic, World],
             stage(0, 0, 5, 3),
-            stage(15, 3, 5, 3),
+            stage(15, 3, 7, 3),
             empty,
         );
     }
@@ -113,14 +113,7 @@ fn binding_ledger_within_webgpu_limits() {
         "organic_shell",
         [FrameMesh, MaterialOrganicShell, SceneOrganic, World],
         stage(1, 1, 5, 3),
-        stage(15, 3, 5, 3),
-        empty,
-    );
-    check(
-        "decal",
-        [FrameMesh, DecalAtlas, Scene, World],
-        stage(0, 0, 5, 3),
-        stage(14, 3, 5, 3),
+        stage(15, 3, 7, 3),
         empty,
     );
     check(
@@ -158,7 +151,7 @@ fn binding_ledger_within_webgpu_limits() {
         layout(FrameMesh)[0].visibility,
         g::ShaderStages::VERTEX_FRAGMENT
     );
-    assert_eq!(layout(World).len(), 10);
+    assert_eq!(layout(World).len(), 12);
     for entry in layout(World) {
         assert_eq!(entry.visibility, g::ShaderStages::FRAGMENT);
     }

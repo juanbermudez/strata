@@ -1,9 +1,14 @@
+mod damage;
+mod decals;
+mod imprint;
 pub(crate) mod ledger;
 mod passes;
 mod resources;
 pub(crate) mod ui_sdf;
 use crate::{
     geometry::{MeshBuilder, Vertex44B},
+    fog_volumes::FogVolumes,
+    gpu_particles::{particle_slab, ParticleDrawGroups, ParticleSystem, PyroViews, PARTICLE_SLABS},
     shading::*,
     *,
 };
@@ -130,14 +135,6 @@ fn solid_float_view(d: &g::Device, q: &g::Queue, label: &str, pixel: [f32; 4]) -
     tex.create_view(&Default::default())
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default, bytemuck::Zeroable, bytemuck::Pod)]
-struct DecalGpu {
-    pos_yaw: [f32; 4],
-    extents_slot: [f32; 4],
-    params: [f32; 4],
-}
-
 #[derive(Default)]
 struct ExposureState {
     parity: usize,
@@ -160,7 +157,6 @@ struct WorldPipes {
     mesh_cutout: g::RenderPipeline,
     terrain: g::RenderPipeline,
     terrain_layered: g::RenderPipeline,
-    decal: g::RenderPipeline,
     volumetric_upsample: g::RenderPipeline,
     fx: g::RenderPipeline,
     cone: g::RenderPipeline,
@@ -252,7 +248,6 @@ struct Modules {
     world: g::ShaderModule,
     fx: g::ShaderModule,
     terrain_layered: g::ShaderModule,
-    decal: g::ShaderModule,
     volumetric: g::ShaderModule,
     depth_downsample_1x: g::ShaderModule,
     depth_downsample_msaa: g::ShaderModule,
@@ -269,7 +264,6 @@ impl Modules {
             world: module(d, WORLD),
             fx: module(d, FX),
             terrain_layered: module(d, TERRAIN_LAYERED),
-            decal: module(d, DECAL),
             volumetric: module(d, VOLUMETRIC),
             depth_downsample_1x: module(d, DEPTH_DOWNSAMPLE_1X),
             depth_downsample_msaa: module(d, DEPTH_DOWNSAMPLE_MSAA),
@@ -312,7 +306,6 @@ impl Pipes {
         let wl = l.pipeline(d, "pbr_opaque");
         let sky_layout = l.pipeline(d, "sky");
         let tl = l.pipeline(d, "terrain_layered");
-        let dl = l.pipeline(d, "decal");
         let fl = l.pipeline(d, "fx");
         let vl = l.pipeline(d, "volumetric_raymarch");
         let pl = l.pipeline(d, "post");
@@ -419,7 +412,7 @@ impl Pipes {
                     None,
                 ),
                 terrain: build(
-                    "mesh",
+                    "terrain_vs",
                     Some("terrain"),
                     &pair,
                     s,
@@ -428,7 +421,7 @@ impl Pipes {
                     None,
                 ),
                 terrain_layered: Pipeline {
-                    vertex: "mesh",
+                    vertex: "terrain_vs",
                     fragment: Some("terrain_layered"),
                     targets: &pair,
                     samples: s,
@@ -437,16 +430,6 @@ impl Pipes {
                     blend: None,
                 }
                 .build(d, &tl, &m.terrain_layered),
-                decal: Pipeline {
-                    vertex: "decal_vs",
-                    fragment: Some("decal_fs"),
-                    targets: &pair,
-                    samples: s,
-                    depth: Some(false),
-                    cull: Some(f),
-                    blend: Some(g::BlendState::ALPHA_BLENDING),
-                }
-                .build(d, &dl, &m.decal),
                 volumetric_upsample: Pipeline {
                     vertex: "screen",
                     fragment: Some("volumetric_upsample"),
@@ -681,6 +664,7 @@ impl Counts {
 
 #[derive(Clone)]
 struct FrameGroups {
+    uniform: g::Buffer,
     mesh_group: g::BindGroup,
     sky_group: g::BindGroup,
 }
@@ -697,8 +681,8 @@ pub(crate) struct Graph {
     bindings: Mutex<Vec<Option<FrameBinding>>>,
     effects: Mutex<Vec<EffectRaw>>,
     uploads: [Mutex<SceneBuffers>; 3],
-    decal_buf: Mutex<Option<g::Buffer>>,
-    decal_meta: g::Buffer,
+    decals: decals::DecalGrid,
+    damage: Mutex<damage::DamageCache>,
     layouts: Layouts,
     modules: Modules,
     p: Pipes,
@@ -719,11 +703,15 @@ pub(crate) struct Graph {
     decal_atlas: Option<[TextureHandle; 4]>,
     pyro_flipbooks: Option<PyroFlipbookSet>,
     pyro_binding: g::BindGroup,
+    pyro_views: PyroViews,
+    particles: Mutex<Option<ParticleSystem>>,
+    fog_volumes: Mutex<Option<FogVolumes>>,
+    /// What the fog grid holds when no cloud is alive.
+    clear_fog: g::TextureView,
     packed_detail: g::TextureView,
     default_ground: g::TextureView,
     default_ratios: g::TextureView,
     black_tex: g::TextureView,
-    neutral_arm: g::TextureView,
     white_ao: g::TextureView,
     exposure_views: [g::TextureView; 2],
     exposure_state: Mutex<ExposureState>,
@@ -734,7 +722,6 @@ pub(crate) struct Graph {
     dummy_depth: g::TextureView,
     dummy_spot_depth: g::TextureView,
     quad: Mesh,
-    cube: Mesh,
     sphere: Mesh,
     cone: Mesh,
     pub samples: u32,
@@ -765,6 +752,7 @@ impl Graph {
         let equirect = sampler(g::AddressMode::Repeat, g::AddressMode::ClampToEdge);
         let empty = bind(d, &layouts.empty, &[]);
         let lattice = noise_volume(d, q);
+        let clear_fog = clear_fog_view(d, q);
         let sky_cloud = d.create_bind_group(&g::BindGroupDescriptor {
             label: Some("sky cloud"),
             layout: &layouts.sky_cloud,
@@ -792,24 +780,6 @@ impl Graph {
         }
         let mut cone = MeshBuilder::default();
         cone.add_cone(1., 1., 32);
-        let cube = MeshBuilder {
-            vertices: [
-                [-1., -1., -1.],
-                [1., -1., -1.],
-                [1., 1., -1.],
-                [-1., 1., -1.],
-                [-1., -1., 1.],
-                [1., -1., 1.],
-                [1., 1., 1.],
-                [-1., 1., 1.],
-            ]
-            .map(|p| Vertex44B::new(Vec3::from(p), Vec3::from(p).normalize(), Vec2::ZERO))
-            .to_vec(),
-            indices: vec![
-                4, 5, 6, 4, 6, 7, 1, 0, 3, 1, 3, 2, 5, 1, 2, 5, 2, 6, 0, 4, 7, 0, 7, 3, 7, 6, 2, 7,
-                2, 3, 0, 1, 5, 0, 5, 4,
-            ],
-        };
         let quad = MeshBuilder {
             vertices: [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]]
                 .map(|xy| {
@@ -821,9 +791,9 @@ impl Graph {
         };
         let m = |mesh| mesh_buffer(d, mesh, MaterialHandle(0)).unwrap();
 
-        let packed_detail = solid_rgba8_view(d, q, "neutral micro-detail", [128, 128, 255, 128]);
+        let packed_detail =
+            resources::detail_array(d, q, None, None).expect("default surface maps");
         let black_tex = solid_rgba8_view(d, q, "black fallback", [0, 0, 0, 255]);
-        let neutral_arm = solid_rgba8_view(d, q, "neutral arm", [255, 200, 0, 255]);
         let white_ao = solid_rgba8_view(d, q, "white ao contact", [255, 255, 255, 255]);
 
         let fallback_pyro = crate::pyro::generate_fallback_pixels();
@@ -862,12 +832,6 @@ impl Graph {
             ],
         );
 
-        let decal_meta = upload(
-            d,
-            "decal atlas grid",
-            &[[4.0f32, 2.0, 0.0, 0.0]],
-            g::BufferUsages::UNIFORM,
-        );
         let exposure_views = [
             solid_float_view(d, q, "exposure state 0", [1., -2.47, 0., 1.]),
             solid_float_view(d, q, "exposure state 1", [1., -2.47, 0., 1.]),
@@ -883,8 +847,8 @@ impl Graph {
             uploads: Default::default(),
             bindings: Default::default(),
             effects: Default::default(),
-            decal_buf: Mutex::new(None),
-            decal_meta,
+            decals: decals::DecalGrid::new(d),
+            damage: Mutex::default(),
             layouts,
             modules,
             p,
@@ -910,11 +874,23 @@ impl Graph {
             decal_atlas: None,
             pyro_flipbooks: None,
             pyro_binding,
+            pyro_views: PyroViews {
+                params: pyro_u,
+                sheets: [
+                    pyro_explo_rlt,
+                    pyro_explo_bbf,
+                    pyro_explo_fire,
+                    pyro_smoke_rlt,
+                    pyro_smoke_bbf,
+                ],
+            },
+            particles: Mutex::new(None),
+            fog_volumes: Mutex::new(None),
+            clear_fog,
             packed_detail,
             default_ground: solid_float_view(d, q, "default ground", [-10000., 1., 0., 1.]),
             default_ratios: solid_rgba8_view(d, q, "unit visibility", [255, 255, 0, 255]),
             black_tex,
-            neutral_arm,
             white_ao,
             exposure_views,
             exposure_state: Mutex::new(ExposureState::default()),
@@ -926,7 +902,6 @@ impl Graph {
             dummy_spot_depth: subview(&dummy_depth_tex, 0, 0),
             sphere: m(geo),
             quad: m(quad),
-            cube: m(cube),
             cone: m(cone),
             samples,
         };
@@ -950,6 +925,8 @@ impl Graph {
         self.samples = samples;
         self.p = Pipes::new(d, &self.layouts, &self.modules, samples);
         *self.targets.get_mut().unwrap() = None;
+        *self.particles.get_mut().unwrap() = None;
+        *self.fog_volumes.get_mut().unwrap() = None;
     }
 
     fn output_pipes(&self, d: &g::Device, format: g::TextureFormat) -> OutputPipes {
@@ -1020,7 +997,7 @@ impl Graph {
             g.set_micro_detail_atlas(d, q, norm, rough)?;
         }
         if let Some([albedo, normal, arm, emissive]) = self.decal_atlas {
-            g.set_decal_atlas(albedo, normal, arm, emissive)?;
+            g.set_decal_atlas(d, q, [albedo, normal, arm, emissive])?;
         }
         if let Some(pyro) = self.pyro_flipbooks {
             g.set_pyro_flipbooks(d, pyro)?;
@@ -1499,10 +1476,16 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
             [0.; 4],
         ]);
     }
-    a.sort_by(|a, b| {
-        let z = |e: &EffectRaw| c.view.transform_point3(Vec3::from_slice(&e[0])).z;
-        z(a).total_cmp(&z(b))
-    });
+    a.sort_by(|a, b| effect_depth(b, c).total_cmp(&effect_depth(a, c)));
+}
+
+/// View depth to sort by. Heat haze bends a copy of the opaque scene, so it goes first or
+/// it would paint over every other effect.
+fn effect_depth(e: &EffectRaw, c: CameraDesc) -> f32 {
+    if e[3][0] == 16. {
+        return f32::INFINITY;
+    }
+    -c.view.transform_point3(Vec3::from_slice(&e[0])).z
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1523,7 +1506,6 @@ mod uniform_tests {
             WORLD,
             FX,
             TERRAIN_LAYERED,
-            DECAL,
             VOLUMETRIC,
             DEPTH_DOWNSAMPLE_1X,
             DEPTH_DOWNSAMPLE_MSAA,
@@ -1534,6 +1516,9 @@ mod uniform_tests {
             UI,
             UI_SDF,
             FLAT,
+            crate::gpu_particles::PARTICLE_SIM,
+            crate::gpu_particles::PARTICLE_DRAW,
+            crate::fog_volumes::FOG_VOLUMES,
         ] {
             let module = wgsl::parse_str(source).unwrap();
             let info = Validator::new(ValidationFlags::all(), Capabilities::all())

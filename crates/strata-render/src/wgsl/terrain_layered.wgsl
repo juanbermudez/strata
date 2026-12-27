@@ -161,7 +161,7 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
     let arm1 = textureSampleGrad(layer_arm, surf_sampler, uv1, 1, ddx1, ddy1).rgb;
     let arm2 = textureSampleGrad(layer_arm, surf_sampler, uv2, 2, ddx2, ddy2).rgb;
     let arm = arm0 * bw.x + arm1 * bw.y + arm2 * bw.z;
-    let ao = clamp(i.ao * arm.r, 0.05, 1.0);
+    var ao = clamp(i.ao * arm.r * (1. - i.soil.w * 0.36), 0.05, 1.0);
     var rough = clamp(arm.g, 0.045, 1.0);
     var metal = clamp(arm.b, 0.0, 1.0);
 
@@ -175,12 +175,22 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
     let puddle_thresh = puddle_level * effective_wet * (0.50 + 0.85 * puddle_noise) + (1.0 - i.ao) * 0.22 * effective_wet;
     let dampness = clamp((1.-smoothstep(puddle_thresh - 0.05, puddle_thresh + 0.20, blended_h)) * effective_wet, 0.0, 1.0);
     let flat_slope = smoothstep(0.78, 0.95, ns.y);
-    let puddle_mask = (1.-smoothstep(puddle_thresh - 0.065, puddle_thresh + 0.075, blended_h))
+    let puddle_mask = max(i.soil.y * smoothstep(0.13, 0.45, i.soil.w) * flat_slope, (1.-smoothstep(puddle_thresh - 0.065, puddle_thresh + 0.075, blended_h))
         * smoothstep(0.08, 0.30, effective_wet)
-        * flat_slope;
+        * flat_slope);
+
+    let intact = 1. - smoothstep(0.08, 0.68, max(i.soil.x, i.soil.z));
+    let paint = apply_clustered_decals(i.pos.xy, distance_z(i.world), i.world, ns, intact,
+        DecalSurface(base, n, rough, metal, ao, vec3f(0.)));
+    base = paint.albedo;
+    n = paint.normal;
+    rough = paint.roughness;
+    metal = paint.metal;
+    ao = paint.ao;
 
     // Porous darkening on damp mud/asphalt rims + flat ripple-perturbed water meniscus in puddles.
-    base *= mix(1.0, 0.48, dampness);
+    base = churn(base, i.soil) * mix(1.0, 0.48, max(dampness, i.soil.y));
+    rough = mix(rough, 0.95, i.soil.x * 0.75);
     let rain_amp = (0.005 + 0.018 * f.sun_dir.w) * puddle_mask;
     let r1 = sin(i.world.x * 27.0 + i.world.z * 19.0 + f.eye.w * 4.5);
     let r2 = cos(i.world.x * 39.0 - i.world.z * 31.0 - f.eye.w * 3.8);
@@ -205,6 +215,7 @@ fn sample_composite_height(xz: vec2f, w: vec3f, depth: f32) -> f32 {
     }
     let sun_vis = csm_vis * ss_ao_contact.y;
     var color = direct(n, v, l, base, metal, rough) * f.sun.rgb * sun_vis;
+    color += paint.emissive;
     color += local_lighting(i.world, n, v, base, metal, rough, i.pos.xy);
 
     let spec = textureSampleLevel(env, clamp_sampler, reflect(-v, n), rough * 5.0).rgb;

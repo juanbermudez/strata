@@ -1,3 +1,4 @@
+@group(2) @binding(3) var<storage, read> effects: array<Effect>;
 struct FxVary {
     @builtin(position) pos: vec4f,
     @location(0) w: vec3f,

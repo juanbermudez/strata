@@ -671,136 +671,10 @@ fn clouds_scroll_with_wind_deterministically() {
 }
 
 // ---------------------------------------------------------------------------------------
-// GPU particles
-// ---------------------------------------------------------------------------------------
-
-fn emitter(count: u32, lifetime: f32) -> ParticleEmitterGpu {
-    ParticleEmitterGpu {
-        position: [0.0, 1.0, 0.0],
-        spawn_count: count,
-        base_velocity: [0.0, 4.0, 0.0],
-        velocity_jitter: 1.0,
-        color_rgba: [1.0, 0.6, 0.2, 1.0],
-        lifetime_min: lifetime,
-        lifetime_max: lifetime,
-        size_start: 0.2,
-        size_end: 0.05,
-        seed: 7,
-        dt: 0.1,
-        ..Default::default()
-    }
-}
-
-#[test]
-fn particle_layouts() {
-    assert_eq!(size_of::<GpuParticle64B>(), 64);
-    assert_eq!(size_of::<ParticleEmitterGpu>(), 96);
-    assert_eq!(size_of::<DrawIndirectArgs16B>(), 16);
-    assert_eq!(size_of::<GpuParticleCounters16B>(), 16);
-    let args = DrawIndirectArgs16B {
-        vertex_count: 6,
-        instance_count: 9,
-        first_vertex: 0,
-        first_instance: 0,
-    };
-    let reference = wgpu::util::DrawIndirectArgs {
-        vertex_count: 6,
-        instance_count: 9,
-        first_vertex: 0,
-        first_instance: 0,
-    };
-    assert_eq!(bytemuck::bytes_of(&args), reference.as_bytes());
-}
-
-#[test]
-fn particle_pool_emits_ages_recycles_and_counts_draws() {
-    let mut pool = GpuParticlePool::new(64, 42);
-    assert_eq!(pool.draw_args().instance_count, 0);
-    assert_eq!(pool.emit_burst(&emitter(40, 0.35)), 40);
-    pool.check_invariants().unwrap();
-    assert_eq!(
-        pool.draw_args(),
-        DrawIndirectArgs16B {
-            vertex_count: 6,
-            instance_count: 40,
-            first_vertex: 0,
-            first_instance: 0
-        }
-    );
-    assert_eq!(pool.free_stack().len(), 24);
-
-    // Ages 0.1, 0.2, 0.3: everyone survives and moves.
-    for _ in 0..3 {
-        pool.step_cpu(0.1);
-    }
-    assert_eq!(pool.alive_count(), 40);
-    let p = pool.particles()[pool.alive_list()[0] as usize];
-    assert!((p.age - 0.3).abs() < 1e-5 && p.position[1] > 1.0);
-
-    // A second burst overflows the pool: 24 fit, 16 drop.
-    assert_eq!(pool.emit_burst(&emitter(40, 1.0)), 24);
-    assert_eq!(pool.dropped_spawns(), 16);
-    assert_eq!(pool.draw_args().instance_count, 64);
-    assert!(pool.free_stack().is_empty());
-    pool.check_invariants().unwrap();
-
-    // Age 0.4 retires the first burst; its 40 slots go back on the free stack.
-    pool.step_cpu(0.1);
-    assert_eq!(pool.alive_count(), 24);
-    assert_eq!(pool.free_stack().len(), 40);
-    assert_eq!(pool.draw_args().instance_count, 24);
-    pool.check_invariants().unwrap();
-
-    // Recycled slots are reused without leaking.
-    assert_eq!(pool.emit_burst(&emitter(40, 0.2)), 40);
-    pool.check_invariants().unwrap();
-    for _ in 0..20 {
-        pool.step_cpu(0.1);
-    }
-    assert_eq!(pool.alive_count(), 0);
-    assert_eq!(pool.free_stack().len(), 64);
-    pool.check_invariants().unwrap();
-    assert_eq!(
-        pool.counters(),
-        GpuParticleCounters16B {
-            alive_in_count: 0,
-            alive_out_count: 0,
-            free_count: 64,
-            dropped: 16
-        }
-    );
-}
-
-#[test]
-fn particle_pool_is_deterministic_for_a_seed() {
-    let run = |seed: u64| {
-        let mut pool = GpuParticlePool::new(128, seed);
-        let mut counts = Vec::new();
-        for frame in 0..30u32 {
-            pool.step_cpu(0.05);
-            let mut e = emitter(9, 0.0);
-            e.lifetime_min = 0.2;
-            e.lifetime_max = 1.2;
-            e.frame = frame;
-            pool.emit_burst(&e);
-            counts.push(pool.draw_args().instance_count);
-        }
-        pool.check_invariants().unwrap();
-        (counts, pool.particles().to_vec())
-    };
-    let (a_counts, a_state) = run(5);
-    let (b_counts, b_state) = run(5);
-    assert_eq!(a_counts, b_counts);
-    assert_eq!(a_state, b_state);
-    let (_, c_state) = run(6);
-    assert_ne!(a_state, c_state);
-}
-
-// ---------------------------------------------------------------------------------------
 // WGSL
 // ---------------------------------------------------------------------------------------
 
-const SHADERS: [(&str, &str, &[&str]); 4] = [
+const SHADERS: [(&str, &str, &[&str]); 3] = [
     (
         "meshlet_hiz_cull",
         WGSL_MESHLET_HIZ_CULL_SHADER,
@@ -815,11 +689,6 @@ const SHADERS: [(&str, &str, &[&str]); 4] = [
         "volumetric_clouds",
         WGSL_VOLUMETRIC_CLOUDS_SHADER,
         &["march_clouds"],
-    ),
-    (
-        "gpu_particles",
-        WGSL_GPU_PARTICLES_COMPUTE_SHADER,
-        &["update", "spawn", "finalize"],
     ),
 ];
 
@@ -885,17 +754,6 @@ fn nextgen_wgsl_validates_with_naga_and_matches_rust_layouts() {
     assert_eq!(
         struct_span(c, "CloudCamera"),
         size_of::<CloudCameraUniform96B>()
-    );
-    let p = &modules["gpu_particles"];
-    assert_eq!(struct_span(p, "Particle"), size_of::<GpuParticle64B>());
-    assert_eq!(struct_span(p, "Emitter"), size_of::<ParticleEmitterGpu>());
-    assert_eq!(
-        struct_span(p, "Counters"),
-        size_of::<GpuParticleCounters16B>()
-    );
-    assert_eq!(
-        struct_span(p, "DrawIndirect"),
-        size_of::<DrawIndirectArgs16B>()
     );
 }
 

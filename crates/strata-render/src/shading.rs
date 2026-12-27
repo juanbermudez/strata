@@ -10,7 +10,10 @@ pub const FRAME: &str = include_str!("wgsl/frame.wgsl");
 pub const WORLD: &str = concat!(
     include_str!("wgsl/frame.wgsl"),
     include_str!("wgsl/world_base.wgsl"),
+    include_str!("wgsl/imprint.wgsl"),
+    include_str!("wgsl/decal.wgsl"),
     include_str!("wgsl/world.wgsl"),
+    include_str!("wgsl/damage.wgsl"),
     include_str!("wgsl/pbr_mesh.wgsl"),
     include_str!("wgsl/terrain.wgsl"),
     include_str!("wgsl/sky.wgsl"),
@@ -27,12 +30,9 @@ pub const FX: &str = concat!(
 pub const TERRAIN_LAYERED: &str = concat!(
     include_str!("wgsl/frame.wgsl"),
     include_str!("wgsl/world_base.wgsl"),
+    include_str!("wgsl/imprint.wgsl"),
+    include_str!("wgsl/decal.wgsl"),
     include_str!("wgsl/terrain_layered.wgsl")
-);
-pub const DECAL: &str = concat!(
-    include_str!("wgsl/frame.wgsl"),
-    include_str!("wgsl/world_base.wgsl"),
-    include_str!("wgsl/decal.wgsl")
 );
 pub const VOLUMETRIC: &str = concat!(
     include_str!("wgsl/frame.wgsl"),
@@ -214,13 +214,12 @@ fn infer_legacy_state(
     let color_masks: &[_] = match (color_count, fragment) {
         (0, _) => &[],
         (1, _) => &[ALL],
-        (_, Some("decal_fs" | "volumetric_upsample")) => &[ALL, OFF],
+        (_, Some("volumetric_upsample")) => &[ALL, OFF],
         (_, Some("fx" | "cone_volume")) => &[ALL, RED],
         _ => &[ALL, ALL],
     };
     let depth_compare = depth.map(|write| match fragment {
         Some("volumetric_upsample" | "cone_volume") => g::CompareFunction::Always,
-        Some("decal_fs") => g::CompareFunction::GreaterEqual,
         Some("pbr_opaque" | "terrain" | "terrain_layered") if !write => g::CompareFunction::Equal,
         _ => g::CompareFunction::LessEqual,
     });
@@ -308,7 +307,7 @@ impl Pipeline<'_> {
 /// Expected state of each legacy entry-point pair and depth variant. Pipelines
 /// that differ only in formats, MSAA, culling or blending share a row.
 pub fn legacy_pipeline_state_table() -> &'static [LegacyPipelineStateRow] {
-    use g::CompareFunction::{Always, Equal, GreaterEqual, LessEqual};
+    use g::CompareFunction::{Always, Equal, LessEqual};
 
     const SCREEN: LegacyPipelineState = LegacyPipelineState {
         buffers: VertexLayout::None,
@@ -353,11 +352,6 @@ pub fn legacy_pipeline_state_table() -> &'static [LegacyPipelineStateRow] {
         buffers: VertexLayout::None,
         ..CANOPY
     };
-    const DECAL: LegacyPipelineState = LegacyPipelineState {
-        color_masks: &[ALL, OFF],
-        depth_compare: Some(GreaterEqual),
-        ..CANOPY
-    };
     const VOLUME: LegacyPipelineState = LegacyPipelineState {
         color_masks: &[ALL, OFF],
         depth_compare: Some(Always),
@@ -396,11 +390,10 @@ pub fn legacy_pipeline_state_table() -> &'static [LegacyPipelineStateRow] {
         row("mesh_wind", Some("pbr_opaque"), PREPASSED),
         row("mesh", Some("pbr_mirror"), MRT),
         row("mesh_wind", Some("pbr_mirror"), MRT),
-        row("mesh", Some("terrain"), PREPASSED),
-        row("mesh", Some("terrain"), MRT),
-        row("mesh", Some("terrain_layered"), PREPASSED),
-        row("mesh", Some("terrain_layered"), MRT),
-        row("decal_vs", Some("decal_fs"), DECAL),
+        row("terrain_vs", Some("terrain"), PREPASSED),
+        row("terrain_vs", Some("terrain"), MRT),
+        row("terrain_vs", Some("terrain_layered"), PREPASSED),
+        row("terrain_vs", Some("terrain_layered"), MRT),
         row("screen", Some("volumetric_upsample"), VOLUME),
         row("fx_vertex", Some("fx"), FX),
         row("fx_vertex", Some("cone_volume"), CONE),

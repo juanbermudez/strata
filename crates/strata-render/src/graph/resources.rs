@@ -14,6 +14,7 @@ pub(super) struct Mesh {
     pub count: u32,
     pub material: MaterialHandle,
     pub source: Mutex<MeshBuilder>,
+    pub(super) imprint: Mutex<Option<std::sync::Arc<imprint::ImprintMesh>>>,
     pub(super) revision: Mutex<Option<u64>>,
     pub terrain_layers_desc: Option<(TerrainLayersDesc, TerrainMacroParams)>,
     pub terrain_layers_gpu: Option<TerrainLayersGpu>,
@@ -137,7 +138,6 @@ pub(super) struct Layouts {
     pub frame_sky: g::BindGroupLayout,
     pub material: g::BindGroupLayout,
     pub terrain_layers: g::BindGroupLayout,
-    pub decal_atlas: g::BindGroupLayout,
     pub pyro: g::BindGroupLayout,
     pub scene: g::BindGroupLayout,
     pub world: g::BindGroupLayout,
@@ -168,7 +168,6 @@ impl Layouts {
             frame_sky: take(FrameSky),
             material: take(Material),
             terrain_layers: take(TerrainLayers),
-            decal_atlas: take(DecalAtlas),
             pyro: take(Pyro),
             scene: take(Scene),
             world: take(World),
@@ -187,7 +186,6 @@ impl Layouts {
             LayoutId::FrameSky => &self.frame_sky,
             LayoutId::Material => &self.material,
             LayoutId::TerrainLayers => &self.terrain_layers,
-            LayoutId::DecalAtlas => &self.decal_atlas,
             LayoutId::Pyro => &self.pyro,
             LayoutId::Scene => &self.scene,
             LayoutId::World => &self.world,
@@ -259,6 +257,27 @@ pub(super) fn noise_volume(d: &g::Device, q: &g::Queue) -> g::TextureView {
             rows_per_image: Some(EDGE),
         },
         size,
+    );
+    tex.create_view(&Default::default())
+}
+
+/// One cell of a fog grid with no fog in it.
+pub(super) fn clear_fog_view(d: &g::Device, q: &g::Queue) -> g::TextureView {
+    let tex = d.create_texture(&g::TextureDescriptor {
+        label: Some("clear fog"),
+        size: Default::default(),
+        dimension: g::TextureDimension::D3,
+        format: g::TextureFormat::Rgba8Unorm,
+        mip_level_count: 1,
+        sample_count: 1,
+        usage: g::TextureUsages::TEXTURE_BINDING | g::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    q.write_texture(
+        tex.as_image_copy(),
+        &[0, 0, 0, 255],
+        Default::default(),
+        Default::default(),
     );
     tex.create_view(&Default::default())
 }
@@ -557,6 +576,7 @@ pub(super) fn mesh_buffer(
         count: mesh.indices.len() as u32,
         material,
         source: Mutex::new(mesh),
+        imprint: Mutex::new(None),
         revision: Mutex::new(None),
         terrain_layers_desc: None,
         terrain_layers_gpu: None,
@@ -726,11 +746,51 @@ fn box_downsample(src: &Pixels, srgb: bool) -> Pixels {
     })
 }
 
-fn build_layer_array(
+// Share one sampled array with micro-detail to stay within the material texture budget.
+// The procedural receiver is used in scenes without a bound atlas.
+pub(super) fn detail_array(
+    d: &g::Device,
+    q: &g::Queue,
+    detail: Option<&Pixels>,
+    decals: Option<[&Pixels; 4]>,
+) -> Result<g::TextureView, String> {
+    let neutral = Pixels::from_pixel(1, 1, [128, 128, 255, 128]);
+    let arm = Pixels::from_pixel(1, 1, [220, 196, 0, 255]);
+    let ember = Pixels::from_pixel(1, 1, [255, 94, 20, 255]);
+    let mut stain;
+    let [a, n, r, e] = if let Some(maps) = decals {
+        maps
+    } else {
+        stain = Pixels::from_pixel(128, 64, [36, 23, 17, 0]);
+        for (i, pixel) in stain.as_bytes_mut().chunks_exact_mut(4).enumerate() {
+            let x = (i % 32) as f32 - 15.5;
+            let y = (i / 128 % 32) as f32 - 15.5;
+            pixel[3] = (255. * ((216. - x * x - y * y) / 96.).clamp(0., 1.)) as u8;
+        }
+        [&stain, &neutral, &arm, &ember]
+    };
+    build_layer_array(
+        d,
+        q,
+        "micro-detail and projected surface maps",
+        [
+            Some(detail.unwrap_or(&neutral)),
+            Some(a),
+            Some(n),
+            Some(r),
+            Some(e),
+        ],
+        [0; 4],
+        g::TextureFormat::Rgba8Unorm,
+        MipMode::Linear,
+    )
+}
+
+fn build_layer_array<const N: usize>(
     d: &g::Device,
     q: &g::Queue,
     label: &str,
-    sources: [Option<&Pixels>; 3],
+    sources: [Option<&Pixels>; N],
     fallback: [u8; 4],
     format: g::TextureFormat,
     mode: MipMode,
@@ -751,7 +811,7 @@ fn build_layer_array(
         size: g::Extent3d {
             width: w,
             height: h,
-            depth_or_array_layers: 3,
+            depth_or_array_layers: N as u32,
         },
         mip_level_count: mip_levels,
         sample_count: 1,
@@ -1027,47 +1087,59 @@ impl Graph {
         normal_atlas: TextureHandle,
         rough_atlas: TextureHandle,
     ) -> Result<(), String> {
-        let source = |h: TextureHandle| {
-            self.textures
-                .get(h.0)
-                .and_then(Texture::base_rgba8)
-                .ok_or("micro-detail requires RGBA8 source maps")
-        };
-        let normal = source(normal_atlas)?;
-        let rough = source(rough_atlas)?;
-        let w = normal.width().max(rough.width());
-        let h = normal.height().max(rough.height());
-        let mut packed = normal.resize_triangle(w, h);
-        let rough = rough.resize_triangle(w, h);
-        for (n, r) in packed
-            .as_bytes_mut()
-            .chunks_exact_mut(4)
-            .zip(rough.as_bytes().chunks_exact(4))
-        {
-            n[3] = r[0];
-        }
-        let mut levels = vec![packed];
-        while levels.last().unwrap().dimensions() != (1, 1) {
-            levels.push(downsample_rgba(levels.last().unwrap(), MipMode::Linear));
-        }
-        self.packed_detail = Self::make_texture(d, q, levels, false)?.view;
-        self.detail_atlas = Some((normal_atlas, rough_atlas));
+        let detail = Some((normal_atlas, rough_atlas));
+        self.rebuild_detail(d, q, detail, self.decal_atlas)?;
+        self.detail_atlas = detail;
         Ok(())
     }
 
     pub(crate) fn set_decal_atlas(
         &mut self,
-        albedo: TextureHandle,
-        normal: TextureHandle,
-        arm: TextureHandle,
-        emissive: TextureHandle,
+        d: &g::Device,
+        q: &g::Queue,
+        maps: [TextureHandle; 4],
     ) -> Result<(), String> {
-        for h in [albedo, normal, arm, emissive] {
-            if h.0 >= self.textures.len() {
-                return Err("unknown decal atlas texture".into());
+        self.rebuild_detail(d, q, self.detail_atlas, Some(maps))?;
+        self.decal_atlas = Some(maps);
+        Ok(())
+    }
+
+    fn rebuild_detail(
+        &mut self,
+        d: &g::Device,
+        q: &g::Queue,
+        detail: Option<(TextureHandle, TextureHandle)>,
+        decals: Option<[TextureHandle; 4]>,
+    ) -> Result<(), String> {
+        let source = |h: TextureHandle| {
+            self.textures
+                .get(h.0)
+                .and_then(Texture::base_rgba8)
+                .ok_or("surface detail requires RGBA8 source maps")
+        };
+        let maps = match decals {
+            Some([a, n, r, e]) => Some([source(a)?, source(n)?, source(r)?, source(e)?]),
+            None => None,
+        };
+        let packed = if let Some((normal_atlas, rough_atlas)) = detail {
+            let normal = source(normal_atlas)?;
+            let rough = source(rough_atlas)?;
+            let w = normal.width().max(rough.width());
+            let h = normal.height().max(rough.height());
+            let mut packed = normal.resize_triangle(w, h);
+            let rough = rough.resize_triangle(w, h);
+            for (n, r) in packed
+                .as_bytes_mut()
+                .chunks_exact_mut(4)
+                .zip(rough.as_bytes().chunks_exact(4))
+            {
+                n[3] = r[0];
             }
-        }
-        self.decal_atlas = Some([albedo, normal, arm, emissive]);
+            Some(packed)
+        } else {
+            None
+        };
+        self.packed_detail = detail_array(d, q, packed.as_ref(), maps)?;
         Ok(())
     }
 
@@ -1109,6 +1181,17 @@ impl Graph {
                 g::BindingResource::Sampler(&self.clamp),
             ],
         );
+        self.pyro_views = PyroViews {
+            params: u,
+            sheets: [
+                set.explo_rlt,
+                set.explo_bbf,
+                set.explo_fire,
+                set.smoke_rlt,
+                set.smoke_bbf,
+            ]
+            .map(|h| self.textures[h.0].view.clone()),
+        };
         self.pyro_flipbooks = Some(set);
         Ok(())
     }
@@ -1478,10 +1561,12 @@ impl Graph {
         q: &g::Queue,
         changed: TextureHandle,
     ) -> Result<(), String> {
-        if let Some((n, r)) = self.detail_atlas {
-            if changed == n || changed == r {
-                self.set_micro_detail_atlas(d, q, n, r)?;
-            }
+        if self
+            .detail_atlas
+            .is_some_and(|(n, r)| changed == n || changed == r)
+            || self.decal_atlas.is_some_and(|maps| maps.contains(&changed))
+        {
+            self.rebuild_detail(d, q, self.detail_atlas, self.decal_atlas)?;
         }
         Ok(())
     }
@@ -1685,6 +1770,8 @@ impl Graph {
             .ok_or("vertex patch outside mesh")?;
         q.write_buffer(&mesh.vb, (first * 44) as u64, bytemuck::cast_slice(verts));
         dst.copy_from_slice(verts);
+        *mesh.imprint.get_mut().unwrap() = None;
+        self.damage.get_mut().unwrap().invalidate(id);
         Ok(())
     }
 }
@@ -1718,6 +1805,8 @@ impl Mesh {
                 bytemuck::cast_slice(vertices),
             );
         }
+        drop(mesh);
+        *self.imprint.lock().unwrap() = None;
         *revision = Some(patch.revision);
         Ok(())
     }

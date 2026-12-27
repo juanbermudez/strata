@@ -10,6 +10,12 @@ pub mod mcp;
 pub mod qa_gate;
 #[path = "../src/relay_bench.rs"]
 pub mod relay_bench;
+#[path = "../src/stage.rs"]
+pub mod stage;
+#[path = "../src/vfx.rs"]
+pub mod vfx;
+#[path = "../src/vfx_stage.rs"]
+pub mod vfx_stage;
 
 pub use strata_observe::critic;
 #[path = "../../strata-observe/src/swarm.rs"]
@@ -186,6 +192,7 @@ fn u16_toolsets_load_independently() {
             "scene_revert",
             "behavior_write",
             "play_step",
+            "vfx_render",
             "mind_step",
             "asset_import",
             "asset_cook",

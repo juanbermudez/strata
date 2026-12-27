@@ -8,6 +8,12 @@ pub mod mcp;
 pub mod qa_gate;
 #[path = "../src/relay_bench.rs"]
 pub mod relay_bench;
+#[path = "../src/stage.rs"]
+pub mod stage;
+#[path = "../src/vfx.rs"]
+pub mod vfx;
+#[path = "../src/vfx_stage.rs"]
+pub mod vfx_stage;
 
 use std::{
     collections::BTreeMap,

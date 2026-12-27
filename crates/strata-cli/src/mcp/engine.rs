@@ -10,9 +10,9 @@ use serde_json::{json, Value};
 use strata_render::{
     build_meshlets, cull_meshlets_two_phase, fnv1a64, march_cloud_transmittance_cpu,
     ClusterDecal64B, ClusterGridConfig, ClusteredLightGrid, DecalBuildStats, DecalParams,
-    DrsGovernor, DrsGovernorConfig, GpuParticlePool, HiZPyramid, MeshletCullStats, MeshletCullView,
-    ParticleEmitterGpu, RadianceCascadeConfig, RadianceCascadesVolume, SdfOccluderBox48B,
-    VolumetricCloudConfig, CLUSTER_DIMS,
+    DrsGovernor, DrsGovernorConfig, HiZPyramid, MeshletCullStats, MeshletCullView,
+    RadianceCascadeConfig, RadianceCascadesVolume, SdfOccluderBox48B, VolumetricCloudConfig,
+    CLUSTER_DIMS,
 };
 use strata_world::{SceneDoc, SnapshotBaselineRing, TickInputs, World, WorldSnapshotDelta};
 
@@ -223,62 +223,6 @@ pub fn render_cloud_sample(_: &mut Session, a: &Value) -> ToolResult {
         "steps": s.steps,
         "shell_m": [cfg.base_altitude_m, cfg.top_altitude_m],
         "coverage": cfg.coverage,
-    }))
-}
-
-pub fn render_particles_step(_: &mut Session, a: &Value) -> ToolResult {
-    let max = opt::<u32>(a, "max")?.unwrap_or(1024);
-    let burst = opt::<u32>(a, "burst")?.unwrap_or(256);
-    let rate = opt::<u32>(a, "rate")?.unwrap_or(0);
-    let steps = opt::<u32>(a, "steps")?.unwrap_or(60);
-    let dt = opt::<f32>(a, "dt")?.unwrap_or(1.0 / 60.0);
-    let seed = opt::<u64>(a, "seed")?.unwrap_or(7);
-    if !(1..=65_536).contains(&max)
-        || burst > 65_536
-        || rate > 4096
-        || steps > 3600
-        || !(dt > 0.0 && dt <= 0.25)
-    {
-        return Err(bad(
-            "max 1..=65536, burst <= 65536, rate <= 4096, steps <= 3600, dt 0..=0.25.",
-        ));
-    }
-    let mut pool = GpuParticlePool::new(max, seed);
-    let mut emitter = ParticleEmitterGpu {
-        spawn_count: burst,
-        base_velocity: [0.0, 5.0, 0.0],
-        velocity_jitter: 1.5,
-        color_rgba: [1.0; 4],
-        lifetime_min: 0.4,
-        lifetime_max: 1.6,
-        size_start: 0.2,
-        size_end: 0.0,
-        seed: seed as u32,
-        dt,
-        ..Default::default()
-    };
-    let mut spawned = pool.emit_burst(&emitter);
-    let mut peak = pool.alive_count();
-    emitter.spawn_count = rate;
-    for frame in 0..steps {
-        pool.step_cpu(dt);
-        if rate > 0 {
-            emitter.frame = frame + 1;
-            spawned += pool.emit_burst(&emitter);
-        }
-        peak = peak.max(pool.alive_count());
-    }
-    let d = pool.draw_args();
-    let c = pool.counters();
-    Ok(json!({
-        "spawned": spawned,
-        "alive": pool.alive_count(),
-        "peak_alive": peak,
-        "dropped_spawns": pool.dropped_spawns(),
-        "draw_args": [d.vertex_count, d.instance_count, d.first_vertex, d.first_instance],
-        "counters": [c.alive_in_count, c.alive_out_count, c.free_count, c.dropped],
-        "invariants_ok": pool.check_invariants().is_ok(),
-        "digest": hex64(fnv1a64(bytemuck::cast_slice(pool.particles()))),
     }))
 }
 

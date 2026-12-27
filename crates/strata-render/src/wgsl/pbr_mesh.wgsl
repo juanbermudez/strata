@@ -371,44 +371,17 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
         metal = mix(metal, mat.response.x, exposure);
     }
 
-    var scar_glow = 0.0;
-    var scar_heat = 0.0;
-    for (var j = 0u; j < arrayLength(&scars); j++) {
-        let s = scars[j];
-        if s.pr.w <= 0.0 || s.owner != u32(p.m1.z) || s.part != u32(p.m0.x) {
-            continue;
-        }
-        let delta = (i.local - s.pr.xyz) / s.pr.w;
-        let d = length(delta);
-        if d >= 1.5 || dot(s.n.xyz, s.n.xyz) < 1e-8 {
-            continue;
-        }
-        let face = smoothstep(0.18, 0.55, dot(normalize(i.local_n), normalize(s.n.xyz)));
-        if face <= 0.0 {
-            continue;
-        }
-        let grain = lattice_noise(delta * 2.5 + s.pr.xyz);
-        let r = max(d + 0.22 * (2.0 * grain - 1.0), 0.0);
-        let mask = face * (1.0 - smoothstep(1.35, 1.5, d));
-        let pit = mask * (1.0 - smoothstep(0.42, 0.76, r));
-        let rim = mask * smoothstep(0.52, 0.74, r) * (1.0 - smoothstep(0.84, 1.04, r));
-        let soot = mask * (1.0 - smoothstep(0.88, 1.48, r));
-        base *= 1.0 - 0.52 * soot;
-        base = mix(base, vec3f(0.012, 0.010, 0.010), pit * 0.96);
-        base = mix(base, vec3f(0.76, 0.74, 0.70), rim);
-        ao *= 1.0 - 0.72 * pit;
-        rough = mix(mix(rough, 0.88, pit), 0.20, rim);
-        metal = mix(mix(metal, 0.04, pit), 0.94, rim);
-
-        let radial = vec3f(dot(p.r0.xyz, delta), dot(p.r1.xyz, delta), dot(p.r2.xyz, delta));
-        let tangent = radial - ns * dot(ns, radial);
-        let wall = mask * smoothstep(0.14, 0.44, r) * (1.0 - smoothstep(0.54, 0.78, r));
-        n = normalize(n + tangent / max(length(tangent), 0.0001) * (0.28 * rim - 0.44 * wall));
-        let core = pit * (1.0 - smoothstep(0.24, 0.72, r)) * max(s.heat, 0.0);
-        let age = max(s.age, 0.0);
-        scar_glow = max(scar_glow, core * (0.42 + 0.58 * grain) * exp(-age * 0.28));
-        scar_heat = max(scar_heat, min(core * 1.15 * exp(-age * 0.06), 1.0));
-    }
+    let intact = 1. - smoothstep(0.08, 0.68, max(i.soil.x, i.soil.z));
+    let paint = apply_clustered_decals(i.pos.xy, distance_z(i.world), i.world, ns, intact,
+        DecalSurface(base, n, rough, metal, ao, vec3f(0.)));
+    let damaged = scar_material(i, p, paint);
+    base = damaged.material.albedo;
+    n = damaged.material.normal;
+    rough = damaged.material.roughness;
+    metal = damaged.material.metal;
+    ao = damaged.material.ao;
+    if ground { base = churn(base, i.soil) * (1. - 0.48 * i.soil.y); }
+    let scar_heat = damaged.heat;
 
     let z = distance_z(i.world);
     // Diagnostic PBR Albedo Luminance Calibration mode (--debug-albedo).
@@ -471,8 +444,7 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
     let accent_tint = select(base, mat.emission.rgb, any(mat.emission.rgb>vec3f(0)));
     let inst_emit = accent_tint * emission_map * max(p.m1.w, 0.) * i.accent;
     color += inst_emit;
-    let slag_col = mix(vec3f(8.2, 1.05, 0.08), vec3f(14.5, 5.2, 0.85), clamp(scar_glow, 0.0, 1.0));
-    color += slag_col * scar_glow;
+    color += damaged.material.emissive;
     // Visible flash is radiance only; it never feeds heat.
     color += select(vec3f(0.0), mat.response_emission.rgb * mask.a * sat(p.m0.w), response_on);
     let ambient_base = select(mat.factors.z, max(mat.factors.z, 0.115), mat.factors.z > 0.04);

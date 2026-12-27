@@ -9,7 +9,8 @@ mod qa_gate;
 mod relay_bench;
 mod stage;
 mod ui_lab;
-mod vfx_lab;
+mod vfx;
+mod vfx_stage;
 use std::{
     env, fs,
     io::Write,
@@ -23,7 +24,7 @@ use strata_core::{
 pub(crate) const FIXTURE_TICKS: u32 = 120;
 const FIXTURE_HASH: u64 = 0xce55_a5f5_6b9e_bc2f;
 pub(crate) const USAGE: &str =
-    "usage: strata verify | sim [--ticks N] | pack [--lint] PATH | init DIR | dev [--port PORT] [--headless [--ticks N]] [--mcp IP:PORT [--mcp-token HEX64+] [--project DIR] [--allow-writes] [--mcp-requests N]] | ui-lab --out PNG [--width W] [--height H] | vfx-lab <FILE | --builtin energy-beam|detonation> --out PNG [--tonemap aces|agx|agx-punchy] | lookdev --out PNG [--glb FILE] [--hdr FILE] [--tonemap aces|agx|agx-punchy] [--interior] [--debug-albedo] [--ref IMAGE] [--gate-strict] | import ... | cook [--target TARGET] [--profile PROFILE] [--verify-lock] ... | qa-gate ... | dcc run ... | mcp [--project DIR] [--dump-tools] | tool NAME [--project DIR] [--args JSON] | relay-bench [--sessions N] [--rooms R] [--seats S] [--ticks T] [--json] | determinism run|compare [--suite organic] [--shard K/N] ...";
+    "usage: strata verify | sim [--ticks N] | pack [--lint] PATH | init DIR | dev [--port PORT] [--headless [--ticks N]] [--mcp IP:PORT [--mcp-token HEX64+] [--project DIR] [--allow-writes] [--mcp-requests N]] | ui-lab --out PNG [--width W] [--height H] | vfx list|schema|check|render ... | lookdev --out PNG [--glb FILE] [--hdr FILE] [--tonemap aces|agx|agx-punchy] [--interior] [--debug-albedo] [--ref IMAGE] [--gate-strict] | import ... | cook [--target TARGET] [--profile PROFILE] [--verify-lock] ... | qa-gate ... | dcc run ... | mcp [--project DIR] [--dump-tools] | tool NAME [--project DIR] [--args JSON] | relay-bench [--sessions N] [--rooms R] [--seats S] [--ticks T] [--json] | determinism run|compare [--suite organic] [--shard K/N] ...";
 fn fixture(ticks: u32) -> u64 {
     let mut rng = Pcg32::from_seed(1);
     let mut h = DetHasher::new();
@@ -139,7 +140,7 @@ fn main() -> Result<std::process::ExitCode, String> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["verify"] => verify(),
-        ["vfx-lab", rest @ ..] => vfx_lab::run(rest),
+        ["vfx", rest @ ..] => vfx::run(rest),
         ["lookdev", rest @ ..] if rest.contains(&"--gate-strict") => {
             use strata_spec::qa::QaStatusV1;
             return Ok(match lookdev::strict(rest)? {

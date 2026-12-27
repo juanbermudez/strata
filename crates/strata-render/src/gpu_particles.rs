@@ -1,402 +1,799 @@
-//! Bounded GPU particle pool with a deterministic CPU fallback.
+//! The live particle pool: simulated by compute, sorted and drawn indirectly.
 //!
-//! The pool owns `max_particles` slots. Live slot indices sit in `alive_list` and dead
-//! ones in `free_stack`, so every slot is in exactly one of them. One frame runs three
-//! passes, in this order on both paths:
+//! The CPU decides which slot every new particle takes, by walking a ring, so a frame is
+//! reproducible and needs no allocation on the GPU. When a ring wraps, the oldest
+//! particles give way first. Short and long lived particles use separate rings, so a
+//! shower of sparks cannot erase smoke that should linger.
 //!
-//! 1. `update`: age every live particle, integrate survivors into the next alive list
-//!    and push expired slots onto the free stack ([`GpuParticlePool::step_cpu`]).
-//! 2. `spawn`: claim free slots for new particles and drop requests once the stack is
-//!    empty ([`GpuParticlePool::emit_burst`]).
-//! 3. `finalize`: write `DrawIndirect` and update-dispatch arguments from the alive count
-//!    ([`GpuParticlePool::draw_args`]).
-//!
-//! The GPU path writes lists in atomic order, so slot order can differ from the CPU path,
-//! but survival, recycling and draw counts are identical for identical inputs. Initial
-//! attributes come from `Pcg32` on the CPU and a hash on the GPU, so they differ.
-
+//! Each frame runs `spawn`, `update`, `scan` and `scatter`. `update` integrates forces and
+//! collides against this frame's depth. `scan` and `scatter` counting-sort the visible
+//! particles by view depth and write one indirect draw per depth slab, so the renderer can
+//! draw other transparent effects between slabs.
+use crate::{
+    pipeline::{
+        create_pipeline, ColorTargetDesc, CoverageMode, DepthMode, PipelineDesc, VertexLayout,
+    },
+    shading::*,
+    vfx::{ParticleEmitter3D, ParticlesLayer},
+};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use strata_core::Pcg32;
+use std::{collections::HashMap, sync::Arc};
+use wgpu as g;
 
-/// The slot holds a live particle.
-pub const GPU_PARTICLE_FLAG_ALIVE: u32 = 1;
-/// Vertices per particle billboard (two triangles).
-pub const PARTICLE_QUAD_VERTICES: u32 = 6;
-/// Workgroup size of every particle compute entry point.
-pub const PARTICLE_WORKGROUP_SIZE: u32 = 64;
+/// Slots for particles that live under [`LONG_LIFE_SEC`].
+pub const SHORT_PARTICLES: u32 = 24_576;
+/// Slots for particles that linger.
+pub const LONG_PARTICLES: u32 = 8_192;
+pub const MAX_PARTICLES: u32 = SHORT_PARTICLES + LONG_PARTICLES;
+/// Particles born in one frame. The rest are dropped.
+pub const MAX_PARTICLE_SPAWNS: usize = 4_096;
+pub const MAX_PARTICLE_EMITTERS: usize = 256;
+const MAX_DEFS: usize = 256;
+pub const LONG_LIFE_SEC: f32 = 2.5;
+/// Depth-sorted groups that other transparent effects can be drawn between.
+pub const PARTICLE_SLABS: usize = 8;
+const SORT_BUCKETS: u32 = 4_096;
+const SORT_NEAR_M: f32 = 0.4;
+const SORT_FAR_M: f32 = 400.;
+/// An emitter unseen this long is forgotten.
+const FORGET_SEC: f32 = 10.;
+/// A larger jump in scene time, or any step back, starts the pool afresh.
+const MAX_GAP_SEC: f32 = 1.;
 
-/// One particle: four 16 B rows.
+pub const PARTICLE_SIM: &str = concat!(
+    include_str!("wgsl/frame.wgsl"),
+    include_str!("wgsl/world_base.wgsl"),
+    include_str!("wgsl/particles.wgsl"),
+    include_str!("wgsl/particles_sim.wgsl")
+);
+pub const PARTICLE_DRAW: &str = concat!(
+    include_str!("wgsl/frame.wgsl"),
+    include_str!("wgsl/world_base.wgsl"),
+    include_str!("wgsl/shield.wgsl"),
+    include_str!("wgsl/fire_smoke.wgsl"),
+    include_str!("wgsl/fog_grid.wgsl"),
+    include_str!("wgsl/particles.wgsl"),
+    include_str!("wgsl/particles_draw.wgsl")
+);
+
+/// One particle as the shaders store it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuParticle64B {
     pub position: [f32; 3],
+    /// Negative until the first update: the time still owed since birth.
     pub age: f32,
     pub velocity: [f32; 3],
-    pub lifetime: f32,
-    pub color_rgba: [f32; 4],
-    pub size_start_end: [f32; 2],
+    pub life: f32,
+    pub tint: [f32; 3],
+    pub size: f32,
+    pub angle: f32,
+    pub floor_y: f32,
     pub seed: u32,
-    pub flags: u32,
+    pub def: u32,
 }
 
-/// Spawn request and simulation parameters for one frame (uniform binding 0).
+/// A `particles` layer packed for the shaders.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct ParticleDefGpu {
+    /// Sprite, collide flag, spawn shape, launch direction.
+    pub kind: [u32; 4],
+    pub life_speed: [f32; 4],
+    /// Size min and max, spawn radius, cosine of the launch cone.
+    pub birth: [f32; 4],
+    /// Gravity, drag, wind share, buoyancy.
+    pub motion: [f32; 4],
+    /// Turbulence speed, swirls per metre, bounce, friction.
+    pub contact: [f32; 4],
+    pub color: [f32; 4],
+    pub color_end: [f32; 4],
+    /// Kelvin at birth and death, glow, opacity.
+    pub heat: [f32; 4],
+    /// Streak seconds, spin, inherited velocity.
+    pub misc: [f32; 4],
+    pub size_curve: [f32; 8],
+    pub opacity_curve: [f32; 8],
+}
+
+impl ParticleDefGpu {
+    fn new(l: &ParticlesLayer) -> Self {
+        let baked = |c: &crate::vfx::Curve| std::array::from_fn(|i| c.at(i as f32 / 7.));
+        Self {
+            kind: [
+                l.sprite as u32,
+                l.collide as u32,
+                l.shape as u32,
+                l.direction as u32,
+            ],
+            life_speed: [l.life[0], l.life[1], l.speed[0], l.speed[1]],
+            birth: [
+                l.size[0],
+                l.size[1],
+                l.spawn_radius,
+                l.cone.to_radians().cos(),
+            ],
+            motion: [l.gravity, l.drag, l.wind, l.buoyancy],
+            contact: [
+                l.turbulence,
+                1. / l.turbulence_scale.max(0.01),
+                l.bounce,
+                l.friction,
+            ],
+            color: l.color.extend(l.surface_tint).into(),
+            color_end: l.color_end.unwrap_or(l.color).extend(0.).into(),
+            heat: [l.temperature[0], l.temperature[1], l.emission, l.opacity],
+            misc: [l.stretch, l.spin, l.inherit_velocity, 0.],
+            size_curve: baked(&l.size_over_life),
+            opacity_curve: baked(&l.opacity_over_life),
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct ParticleEmitterGpu {
-    pub position: [f32; 3],
-    pub spawn_count: u32,
-    pub base_velocity: [f32; 3],
-    /// Each velocity component gets a uniform offset in `[-jitter, jitter]`.
-    pub velocity_jitter: f32,
-    pub gravity: [f32; 3],
-    /// Linear drag per second.
-    pub drag: f32,
-    pub color_rgba: [f32; 4],
-    pub lifetime_min: f32,
-    pub lifetime_max: f32,
-    pub size_start: f32,
-    pub size_end: f32,
-    pub seed: u32,
-    /// Timestep of the update pass, in seconds.
+    origin_floor: [f32; 4],
+    /// Where the emitter was last frame, and the seconds between the two.
+    previous_dt: [f32; 4],
+    direction_strength: [f32; 4],
+    velocity_wet: [f32; 4],
+    surface: [f32; 4],
+    /// Def index and the two halves of the emitter key.
+    ids: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct StepParams {
+    /// Spawn count, slots, buckets, slabs.
+    counts: [u32; 4],
+    /// Seconds, near depth, buckets per e-fold of depth.
+    step: [f32; 4],
+}
+
+/// Slot, emitter index, ordinal within the emitter, seconds since birth.
+type Spawn = [u32; 4];
+
+struct EmitterState {
+    emitted: u32,
+    origin: Vec3,
+    seen: f32,
+}
+
+/// The CPU half of the pool: who is born this frame and where they go.
+#[derive(Default)]
+pub struct ParticleSchedule {
+    time: Option<f32>,
+    cursors: [u32; 2],
+    emitters: HashMap<(u64, usize), EmitterState>,
+    defs: Vec<Arc<ParticlesLayer>>,
+    /// Scene time after which every particle is dead.
+    busy_until: f32,
+    spawns: Vec<Spawn>,
+    batch: Vec<ParticleEmitterGpu>,
+    dropped: u64,
+}
+
+/// What the GPU has to do for one frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ParticleStep {
     pub dt: f32,
-    pub frame: u32,
-    pub _pad: u32,
+    pub spawned: u32,
+    /// The pool must forget everything first.
+    pub reset: bool,
+    /// Something may still be alive.
+    pub live: bool,
+    new_defs: usize,
 }
 
-/// wgpu/WebGPU `DrawIndirect` arguments (16 B).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
-pub struct DrawIndirectArgs16B {
-    pub vertex_count: u32,
-    pub instance_count: u32,
-    pub first_vertex: u32,
-    pub first_instance: u32,
-}
+impl ParticleSchedule {
+    /// Particles that could not be born because a frame asked for too many.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
 
-/// Counter block of [`WGSL_GPU_PARTICLES_COMPUTE_SHADER`] (binding 5).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
-pub struct GpuParticleCounters16B {
-    pub alive_in_count: u32,
-    pub alive_out_count: u32,
-    pub free_count: u32,
-    pub dropped: u32,
-}
-
-/// Forces applied by the update pass.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ParticleForces {
-    pub gravity: [f32; 3],
-    pub drag: f32,
-}
-
-impl Default for ParticleForces {
-    fn default() -> Self {
-        Self {
-            gravity: [0.0, -9.81, 0.0],
-            drag: 0.0,
+    fn def_index(&mut self, layer: &Arc<ParticlesLayer>) -> Option<u32> {
+        let found = self.defs.iter().position(|d| Arc::ptr_eq(d, layer));
+        if found.is_none() && self.defs.len() < MAX_DEFS {
+            self.defs.push(layer.clone());
+            return Some(self.defs.len() as u32 - 1);
         }
+        found.map(|i| i as u32)
     }
-}
 
-/// Fixed-capacity particle pool.
-#[derive(Clone, Debug)]
-pub struct GpuParticlePool {
-    particles: Vec<GpuParticle64B>,
-    free_stack: Vec<u32>,
-    alive_list: Vec<u32>,
-    rng: Pcg32,
-    pub forces: ParticleForces,
-    dropped_spawns: u64,
-}
-
-impl GpuParticlePool {
-    /// An empty pool. The free stack pops slot 0 first.
-    pub fn new(max_particles: u32, seed: u64) -> Self {
-        Self {
-            particles: vec![GpuParticle64B::default(); max_particles as usize],
-            free_stack: (0..max_particles).rev().collect(),
-            alive_list: Vec::with_capacity(max_particles as usize),
-            rng: Pcg32::from_seed(seed),
-            forces: ParticleForces::default(),
-            dropped_spawns: 0,
+    /// Advance to `time` with these emitters alive. Rendering the same time twice is free.
+    pub fn plan(&mut self, time: f32, emitters: &[ParticleEmitter3D]) -> ParticleStep {
+        self.spawns.clear();
+        self.batch.clear();
+        let gap = self.time.map_or(0., |t| time - t);
+        // A full definition table only happens while recipes are being edited live.
+        let full = self.defs.len() == MAX_DEFS
+            && emitters
+                .iter()
+                .any(|e| !self.defs.iter().any(|d| Arc::ptr_eq(d, &e.layer)));
+        let reset = !(0. ..=MAX_GAP_SEC).contains(&gap) || full;
+        if reset {
+            *self = Self {
+                dropped: self.dropped,
+                ..Default::default()
+            };
         }
-    }
-
-    pub fn max_particles(&self) -> u32 {
-        self.particles.len() as u32
-    }
-
-    pub fn alive_count(&self) -> u32 {
-        self.alive_list.len() as u32
-    }
-
-    pub fn alive_list(&self) -> &[u32] {
-        &self.alive_list
-    }
-
-    pub fn free_stack(&self) -> &[u32] {
-        &self.free_stack
-    }
-
-    pub fn particles(&self) -> &[GpuParticle64B] {
-        &self.particles
-    }
-
-    /// Spawn requests rejected because the pool was full.
-    pub fn dropped_spawns(&self) -> u64 {
-        self.dropped_spawns
-    }
-
-    /// Spawn up to `emitter.spawn_count` particles. Returns how many were spawned.
-    pub fn emit_burst(&mut self, emitter: &ParticleEmitterGpu) -> u32 {
-        let mut spawned = 0;
-        for _ in 0..emitter.spawn_count {
-            let Some(slot) = self.free_stack.pop() else {
-                self.dropped_spawns += u64::from(emitter.spawn_count - spawned);
+        let dt = if reset { 0. } else { gap };
+        self.time = Some(time);
+        let known_defs = self.defs.len();
+        for e in emitters {
+            if self.batch.len() == MAX_PARTICLE_EMITTERS {
                 break;
-            };
-            let j = emitter.velocity_jitter;
-            let jitter = Vec3::new(
-                self.rng.range_f32(-j, j),
-                self.rng.range_f32(-j, j),
-                self.rng.range_f32(-j, j),
+            }
+            // Two recipes may play with one seed.
+            let key = (e.key, Arc::as_ptr(&e.layer) as usize);
+            let state = self.emitters.get(&key);
+            let (had, from) = state.map_or((0, e.origin), |s| (s.emitted, s.origin));
+            let first = state.is_none();
+            self.emitters.insert(
+                key,
+                EmitterState {
+                    emitted: e.emitted.max(had),
+                    origin: e.origin,
+                    seen: time,
+                },
             );
-            let lifetime = if emitter.lifetime_max > emitter.lifetime_min {
-                self.rng
-                    .range_f32(emitter.lifetime_min, emitter.lifetime_max)
-            } else {
-                emitter.lifetime_min
-            };
-            self.particles[slot as usize] = GpuParticle64B {
-                position: emitter.position,
-                age: 0.0,
-                velocity: (Vec3::from_array(emitter.base_velocity) + jitter).to_array(),
-                lifetime,
-                color_rgba: emitter.color_rgba,
-                size_start_end: [emitter.size_start, emitter.size_end],
-                seed: self.rng.next_u32(),
-                flags: GPU_PARTICLE_FLAG_ALIVE,
-            };
-            self.alive_list.push(slot);
-            spawned += 1;
-        }
-        spawned
-    }
-
-    /// Age and integrate every live particle; recycle the expired ones.
-    pub fn step_cpu(&mut self, dt: f32) {
-        let gravity = Vec3::from_array(self.forces.gravity);
-        let damping = (1.0 - self.forces.drag * dt).max(0.0);
-        let mut next = Vec::with_capacity(self.alive_list.len());
-        for &slot in &self.alive_list {
-            let p = &mut self.particles[slot as usize];
-            p.age += dt;
-            if p.age >= p.lifetime {
-                p.flags &= !GPU_PARTICLE_FLAG_ALIVE;
-                self.free_stack.push(slot);
+            let fresh = e.emitted.saturating_sub(had);
+            if fresh == 0 {
                 continue;
             }
-            let v = (Vec3::from_array(p.velocity) + gravity * dt) * damping;
-            p.velocity = v.to_array();
-            p.position = (Vec3::from_array(p.position) + v * dt).to_array();
-            next.push(slot);
-        }
-        self.alive_list = next;
-    }
-
-    /// Indirect draw for the live particles: one instanced billboard each.
-    pub fn draw_args(&self) -> DrawIndirectArgs16B {
-        DrawIndirectArgs16B {
-            vertex_count: PARTICLE_QUAD_VERTICES,
-            instance_count: self.alive_count(),
-            first_vertex: 0,
-            first_instance: 0,
-        }
-    }
-
-    /// Counters the GPU `finalize` pass leaves behind for the next frame.
-    pub fn counters(&self) -> GpuParticleCounters16B {
-        GpuParticleCounters16B {
-            alive_in_count: self.alive_count(),
-            alive_out_count: 0,
-            free_count: self.free_stack.len() as u32,
-            dropped: self.dropped_spawns.min(u64::from(u32::MAX)) as u32,
-        }
-    }
-
-    /// Check that every slot is in exactly one list and its alive flag matches.
-    pub fn check_invariants(&self) -> Result<(), String> {
-        let cap = self.particles.len();
-        if self.alive_list.len() + self.free_stack.len() != cap {
-            return Err(format!(
-                "{} alive + {} free != capacity {cap}",
-                self.alive_list.len(),
-                self.free_stack.len()
-            ));
-        }
-        let mut seen = vec![false; cap];
-        for (list, alive) in [(&self.alive_list, true), (&self.free_stack, false)] {
-            for &slot in list.iter() {
-                let s = slot as usize;
-                if s >= cap || seen[s] {
-                    return Err(format!("slot {slot} is out of range or listed twice"));
+            let Some(def) = self.def_index(&e.layer) else {
+                continue;
+            };
+            // Seconds over which these were born. A first sighting may be late.
+            let span = if first { e.age } else { dt }.max(0.);
+            let life = e.layer.life[1];
+            let ring = usize::from(life > LONG_LIFE_SEC);
+            let (base, len) = [(0, SHORT_PARTICLES), (SHORT_PARTICLES, LONG_PARTICLES)][ring];
+            let index = self.batch.len() as u32;
+            let mut any = false;
+            for k in 0..fresh {
+                let since = span * (1. - (k as f32 + 0.5) / fresh as f32);
+                if since >= life {
+                    continue;
                 }
-                seen[s] = true;
-                if (self.particles[s].flags & GPU_PARTICLE_FLAG_ALIVE != 0) != alive {
-                    return Err(format!("slot {slot} alive flag does not match its list"));
+                if self.spawns.len() == MAX_PARTICLE_SPAWNS {
+                    self.dropped += u64::from(fresh - k);
+                    break;
                 }
+                let slot = base + self.cursors[ring];
+                self.cursors[ring] = (self.cursors[ring] + 1) % len;
+                self.spawns.push([slot, index, had + k, since.to_bits()]);
+                any = true;
+            }
+            if any {
+                self.busy_until = self.busy_until.max(time + life);
+                self.batch.push(ParticleEmitterGpu {
+                    origin_floor: e.origin.extend(e.floor_y).into(),
+                    previous_dt: from.extend(span).into(),
+                    direction_strength: e.direction.extend(e.strength).into(),
+                    velocity_wet: e.velocity.extend(e.surface.wetness).into(),
+                    surface: e.surface.color.extend(0.).into(),
+                    ids: [def, e.key as u32, (e.key >> 32) as u32, 0],
+                });
             }
         }
-        Ok(())
-    }
-}
-
-/// Particle compute passes: `update`, `spawn` and `finalize`, dispatched in that order.
-/// `update` is dispatched indirectly from `indirect.update_dispatch`, `spawn` over
-/// `spawn_count` invocations and `finalize` with one invocation. After `finalize` the
-/// host swaps the `alive_in` and `alive_out` bindings.
-pub const WGSL_GPU_PARTICLES_COMPUTE_SHADER: &str = r#"
-struct Particle {
-    position: vec3<f32>,
-    age: f32,
-    velocity: vec3<f32>,
-    lifetime: f32,
-    color: vec4<f32>,
-    size_start_end: vec2<f32>,
-    seed: u32,
-    flags: u32,
-}
-
-struct Emitter {
-    position: vec3<f32>,
-    spawn_count: u32,
-    base_velocity: vec3<f32>,
-    velocity_jitter: f32,
-    gravity: vec3<f32>,
-    drag: f32,
-    color: vec4<f32>,
-    lifetime_min: f32,
-    lifetime_max: f32,
-    size_start: f32,
-    size_end: f32,
-    seed: u32,
-    dt: f32,
-    frame: u32,
-    pad: u32,
-}
-
-struct Counters {
-    alive_in_count: u32,
-    alive_out_count: atomic<u32>,
-    free_count: atomic<u32>,
-    dropped: atomic<u32>,
-}
-
-struct DrawIndirect {
-    vertex_count: u32,
-    instance_count: u32,
-    first_vertex: u32,
-    first_instance: u32,
-}
-
-struct IndirectArgs {
-    draw: DrawIndirect,
-    update_dispatch: vec4<u32>,
-}
-
-@group(0) @binding(0) var<uniform> emitter: Emitter;
-@group(0) @binding(1) var<storage, read_write> particles: array<Particle>;
-@group(0) @binding(2) var<storage, read> alive_in: array<u32>;
-@group(0) @binding(3) var<storage, read_write> alive_out: array<u32>;
-@group(0) @binding(4) var<storage, read_write> free_stack: array<u32>;
-@group(0) @binding(5) var<storage, read_write> counters: Counters;
-@group(0) @binding(6) var<storage, read_write> indirect: IndirectArgs;
-
-const FLAG_ALIVE: u32 = 1u;
-const QUAD_VERTICES: u32 = 6u;
-const WORKGROUP: u32 = 64u;
-
-fn pcg_hash(v: u32) -> u32 {
-    let state = v * 747796405u + 2891336453u;
-    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-fn rand01(state: ptr<function, u32>) -> f32 {
-    *state = pcg_hash(*state);
-    return f32(*state >> 8u) / 16777216.0;
-}
-
-@compute @workgroup_size(64)
-fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= counters.alive_in_count) {
-        return;
-    }
-    let slot = alive_in[gid.x];
-    var p = particles[slot];
-    p.age += emitter.dt;
-    if (p.age >= p.lifetime) {
-        p.flags &= ~FLAG_ALIVE;
-        particles[slot] = p;
-        let top = atomicAdd(&counters.free_count, 1u);
-        free_stack[top] = slot;
-        return;
-    }
-    p.velocity = (p.velocity + emitter.gravity * emitter.dt) * max(1.0 - emitter.drag * emitter.dt, 0.0);
-    p.position += p.velocity * emitter.dt;
-    particles[slot] = p;
-    let out = atomicAdd(&counters.alive_out_count, 1u);
-    alive_out[out] = slot;
-}
-
-@compute @workgroup_size(64)
-fn spawn(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= emitter.spawn_count) {
-        return;
-    }
-    var slot = 0u;
-    var claimed = false;
-    loop {
-        let top = atomicLoad(&counters.free_count);
-        if (top == 0u) {
-            break;
-        }
-        let r = atomicCompareExchangeWeak(&counters.free_count, top, top - 1u);
-        if (r.exchanged) {
-            slot = free_stack[top - 1u];
-            claimed = true;
-            break;
+        self.emitters.retain(|_, s| time - s.seen < FORGET_SEC);
+        ParticleStep {
+            dt,
+            spawned: self.spawns.len() as u32,
+            reset,
+            live: time <= self.busy_until,
+            new_defs: self.defs.len() - known_defs,
         }
     }
-    if (!claimed) {
-        atomicAdd(&counters.dropped, 1u);
-        return;
-    }
-    var rng = pcg_hash(emitter.seed ^ pcg_hash(gid.x + emitter.frame * 0x9e3779b9u));
-    let j = emitter.velocity_jitter;
-    let jitter = vec3<f32>(rand01(&rng), rand01(&rng), rand01(&rng)) * (2.0 * j) - vec3<f32>(j);
-    var p: Particle;
-    p.position = emitter.position;
-    p.age = 0.0;
-    p.velocity = emitter.base_velocity + jitter;
-    p.lifetime = mix(emitter.lifetime_min, max(emitter.lifetime_max, emitter.lifetime_min), rand01(&rng));
-    p.color = emitter.color;
-    p.size_start_end = vec2<f32>(emitter.size_start, emitter.size_end);
-    p.seed = rng;
-    p.flags = FLAG_ALIVE;
-    particles[slot] = p;
-    let out = atomicAdd(&counters.alive_out_count, 1u);
-    alive_out[out] = slot;
 }
 
-@compute @workgroup_size(1)
-fn finalize() {
-    let alive = atomicLoad(&counters.alive_out_count);
-    indirect.draw = DrawIndirect(QUAD_VERTICES, alive, 0u, 0u);
-    indirect.update_dispatch = vec4<u32>((alive + WORKGROUP - 1u) / WORKGROUP, 1u, 1u, 0u);
-    counters.alive_in_count = alive;
-    atomicStore(&counters.alive_out_count, 0u);
+fn buckets_per_e_fold() -> f32 {
+    SORT_BUCKETS as f32 / (SORT_FAR_M / SORT_NEAR_M).ln()
 }
-"#;
+
+/// Bucket for a view depth: 0 is nearest.
+fn depth_bucket(z: f32) -> u32 {
+    ((z / SORT_NEAR_M).max(1.).ln() * buckets_per_e_fold()).min(SORT_BUCKETS as f32 - 1.) as u32
+}
+
+/// Slab a view depth falls in. Slab 0 is the farthest and is drawn first.
+pub fn particle_slab(z: f32) -> usize {
+    PARTICLE_SLABS - 1 - (depth_bucket(z) as usize * PARTICLE_SLABS / SORT_BUCKETS as usize)
+}
+
+struct Buffers {
+    params: g::Buffer,
+    defs: g::Buffer,
+    emitters: g::Buffer,
+    spawns: g::Buffer,
+    particles: g::Buffer,
+    histogram: g::Buffer,
+    order: g::Buffer,
+    args: g::Buffer,
+    sim_group: g::BindGroup,
+}
+
+pub(crate) struct ParticleSystem {
+    schedule: ParticleSchedule,
+    buffers: Buffers,
+    frame_layout: g::BindGroupLayout,
+    draw_layout: g::BindGroupLayout,
+    pub world_layout: g::BindGroupLayout,
+    empty: g::BindGroup,
+    spawn: g::ComputePipeline,
+    update: g::ComputePipeline,
+    scan: g::ComputePipeline,
+    scatter: g::ComputePipeline,
+    draw: g::RenderPipeline,
+    step: ParticleStep,
+}
+
+pub(crate) const fn entry(
+    binding: u32,
+    visibility: g::ShaderStages,
+    ty: g::BindingType,
+) -> g::BindGroupLayoutEntry {
+    g::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty,
+        count: None,
+    }
+}
+
+const RW: g::BindingType = g::BindingType::Buffer {
+    ty: g::BufferBindingType::Storage { read_only: false },
+    has_dynamic_offset: false,
+    min_binding_size: None,
+};
+
+/// Same slots as the shared world group, but readable from every stage.
+pub(crate) fn every_stage_world_layout(d: &g::Device) -> g::BindGroupLayout {
+    use g::TextureViewDimension as D;
+    let all = g::ShaderStages::VERTEX_FRAGMENT | g::ShaderStages::COMPUTE;
+    let flat = sampled(D::D2, false);
+    let slots = [
+        sampled(D::D2Array, true),
+        g::BindingType::Sampler(g::SamplerBindingType::Comparison),
+        flat,
+        g::BindingType::Sampler(g::SamplerBindingType::Filtering),
+        flat,
+        sampled(D::D3, false),
+        sampled(D::D2Array, false),
+        flat,
+        flat,
+        sampled(D::D2, true),
+        buffer(true),
+        buffer(true),
+    ];
+    let entries: Vec<_> = (0..).zip(slots).map(|(i, ty)| entry(i, all, ty)).collect();
+    d.create_bind_group_layout(&g::BindGroupLayoutDescriptor {
+        label: Some("world for every stage"),
+        entries: &entries,
+    })
+}
+
+impl ParticleSystem {
+    pub fn new(d: &g::Device, scene_layout: &g::BindGroupLayout, samples: u32) -> Self {
+        use g::ShaderStages as S;
+        let all = S::VERTEX_FRAGMENT | S::COMPUTE;
+        let layout = |label, entries: &[g::BindGroupLayoutEntry]| {
+            d.create_bind_group_layout(&g::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries,
+            })
+        };
+        use g::TextureViewDimension as D;
+        let filter = g::BindingType::Sampler(g::SamplerBindingType::Filtering);
+        let frame_layout = layout("particle frame", &[entry(0, all, buffer(false))]);
+        let sim_layout = layout(
+            "particle pool",
+            &[
+                entry(10, S::COMPUTE, buffer(true)),
+                entry(11, S::COMPUTE, RW),
+                entry(12, S::COMPUTE, RW),
+                entry(13, S::COMPUTE, buffer(true)),
+                entry(14, S::COMPUTE, buffer(true)),
+                entry(15, S::COMPUTE, RW),
+                entry(16, S::COMPUTE, RW),
+                entry(17, S::COMPUTE, buffer(false)),
+            ],
+        );
+        let mut draw_entries = vec![entry(0, all, buffer(false))];
+        draw_entries.extend((1..6).map(|i| entry(i, S::FRAGMENT, sampled(D::D2, false))));
+        draw_entries.extend([
+            entry(6, S::FRAGMENT, filter),
+            entry(9, S::VERTEX_FRAGMENT, buffer(false)),
+            entry(10, S::VERTEX_FRAGMENT, buffer(true)),
+            entry(18, S::VERTEX, buffer(true)),
+            entry(19, S::VERTEX, buffer(true)),
+            entry(20, S::VERTEX, sampled(D::D3, false)),
+        ]);
+        let draw_layout = layout("particle draw", &draw_entries);
+        let world_layout = every_stage_world_layout(d);
+        let empty_layout = layout("particle empty", &[]);
+        let sim_module = module(d, PARTICLE_SIM);
+        let sim = pipeline_layout(
+            d,
+            &[&frame_layout, &sim_layout, &empty_layout, &world_layout],
+        );
+        let compute = |name: &str| {
+            d.create_compute_pipeline(&g::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&sim),
+                module: &sim_module,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let storage = |label, size: u64, extra| {
+            d.create_buffer(&g::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: g::BufferUsages::STORAGE | g::BufferUsages::COPY_DST | extra,
+                mapped_at_creation: false,
+            })
+        };
+        let none = g::BufferUsages::empty();
+        let bytes = |n: usize, stride: usize| (n * stride) as u64;
+        let params = d.create_buffer(&g::BufferDescriptor {
+            label: Some("particle step"),
+            size: size_of::<StepParams>() as u64,
+            usage: g::BufferUsages::UNIFORM | g::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let defs = storage(
+            "particle defs",
+            bytes(MAX_DEFS, size_of::<ParticleDefGpu>()),
+            none,
+        );
+        let emitters = storage(
+            "particle emitters",
+            bytes(MAX_PARTICLE_EMITTERS, size_of::<ParticleEmitterGpu>()),
+            none,
+        );
+        let spawns = storage(
+            "particle births",
+            bytes(MAX_PARTICLE_SPAWNS, size_of::<Spawn>()),
+            none,
+        );
+        let particles = storage(
+            "particles",
+            bytes(MAX_PARTICLES as usize, size_of::<GpuParticle64B>()),
+            none,
+        );
+        let histogram = storage("particle histogram", bytes(SORT_BUCKETS as usize, 4), none);
+        // Sort key per slot, then the sorted slot list.
+        let order = storage("particle order", bytes(MAX_PARTICLES as usize * 2, 4), none);
+        let args = storage(
+            "particle draws",
+            bytes(PARTICLE_SLABS, 16),
+            g::BufferUsages::INDIRECT,
+        );
+        let sim_group = d.create_bind_group(&g::BindGroupDescriptor {
+            label: Some("particle pool"),
+            layout: &sim_layout,
+            entries: &[
+                (10, &defs),
+                (11, &particles),
+                (12, &order),
+                (13, &emitters),
+                (14, &spawns),
+                (15, &histogram),
+                (16, &args),
+                (17, &params),
+            ]
+            .map(|(binding, b)| g::BindGroupEntry {
+                binding,
+                resource: b.as_entire_binding(),
+            }),
+        });
+        let draw = Self::draw_pipeline(
+            d,
+            &pipeline_layout(
+                d,
+                &[&frame_layout, &draw_layout, scene_layout, &world_layout],
+            ),
+            samples,
+        );
+        Self {
+            schedule: Default::default(),
+            empty: bind(d, &empty_layout, &[]),
+            spawn: compute("spawn"),
+            update: compute("update"),
+            scan: compute("scan"),
+            scatter: compute("scatter"),
+            draw,
+            step: Default::default(),
+            frame_layout,
+            draw_layout,
+            world_layout,
+            buffers: Buffers {
+                params,
+                defs,
+                emitters,
+                spawns,
+                particles,
+                histogram,
+                order,
+                args,
+                sim_group,
+            },
+        }
+    }
+
+    fn draw_pipeline(d: &g::Device, layout: &g::PipelineLayout, samples: u32) -> g::RenderPipeline {
+        let target = |format| ColorTargetDesc {
+            format,
+            blend: Some(g::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            write_mask: g::ColorWrites::ALL,
+        };
+        create_pipeline(
+            d,
+            &PipelineDesc {
+                label: "particles",
+                module: &module(d, PARTICLE_DRAW),
+                vertex_entry: "particle_vs",
+                fragment_entry: Some("particle_fs"),
+                layout,
+                vertex_layout: VertexLayout::None,
+                depth: DepthMode::Test {
+                    compare: g::CompareFunction::LessEqual,
+                    write: false,
+                },
+                depth_bias: Default::default(),
+                coverage: CoverageMode::Blend,
+                sample_count: samples,
+                cull_mode: None,
+                color_targets: &[target(scene_hdr(d)), target(AUX)],
+            },
+        )
+    }
+
+    pub fn schedule(&mut self, q: &g::Queue, time: f32, emitters: &[ParticleEmitter3D]) {
+        let step = self.schedule.plan(time, emitters);
+        self.step = step;
+        if !step.live {
+            return;
+        }
+        let s = &self.schedule;
+        let b = &self.buffers;
+        if step.new_defs > 0 {
+            let first = s.defs.len() - step.new_defs;
+            let packed: Vec<_> = s.defs[first..]
+                .iter()
+                .map(|l| ParticleDefGpu::new(l))
+                .collect();
+            let at = (first * size_of::<ParticleDefGpu>()) as u64;
+            q.write_buffer(&b.defs, at, bytemuck::cast_slice(&packed));
+        }
+        if step.spawned > 0 {
+            q.write_buffer(&b.emitters, 0, bytemuck::cast_slice(&s.batch));
+            q.write_buffer(&b.spawns, 0, bytemuck::cast_slice(&s.spawns));
+        }
+        let params = StepParams {
+            counts: [
+                step.spawned,
+                MAX_PARTICLES,
+                SORT_BUCKETS,
+                PARTICLE_SLABS as u32,
+            ],
+            step: [step.dt, SORT_NEAR_M, buckets_per_e_fold(), 0.],
+        };
+        q.write_buffer(&b.params, 0, bytemuck::bytes_of(&params));
+    }
+
+    /// Something may be on screen this frame.
+    pub fn live(&self) -> bool {
+        self.step.live
+    }
+
+    /// Move, collide and sort. `world.depths` holds half-resolution depth and normals.
+    pub fn simulate(
+        &self,
+        d: &g::Device,
+        e: &mut g::CommandEncoder,
+        frame: &g::Buffer,
+        world: &g::BindGroup,
+    ) {
+        let b = &self.buffers;
+        if self.step.reset {
+            e.clear_buffer(&b.particles, 0, None);
+        }
+        e.clear_buffer(&b.histogram, 0, None);
+        let frame = bind(d, &self.frame_layout, &[frame.as_entire_binding()]);
+        let mut p = e.begin_compute_pass(&g::ComputePassDescriptor {
+            label: Some("particles"),
+            timestamp_writes: None,
+        });
+        p.set_bind_group(0, &frame, &[]);
+        p.set_bind_group(1, &b.sim_group, &[]);
+        p.set_bind_group(2, &self.empty, &[]);
+        p.set_bind_group(3, world, &[]);
+        let slots = MAX_PARTICLES.div_ceil(64);
+        for (pipe, groups) in [
+            (&self.spawn, self.step.spawned.div_ceil(64)),
+            (&self.update, slots),
+            (&self.scan, 1),
+            (&self.scatter, slots),
+        ] {
+            if groups > 0 {
+                p.set_pipeline(pipe);
+                p.dispatch_workgroups(groups, 1, 1);
+            }
+        }
+    }
+
+    /// The groups every slab draw shares. `world.depths` holds full-resolution depth and
+    /// `world.planar` the share of sun and sky the haze receives. `fog` is the summed fog grid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_groups(
+        &self,
+        d: &g::Device,
+        frame: &g::Buffer,
+        pyro: &PyroViews,
+        clamp: &g::Sampler,
+        sh: &g::Buffer,
+        fog: &g::TextureView,
+        world: g::BindGroup,
+    ) -> ParticleDrawGroups {
+        let b = &self.buffers;
+        let mut entries = vec![(0, pyro.params.as_entire_binding())];
+        entries.extend(
+            pyro.sheets
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i as u32 + 1, g::BindingResource::TextureView(v))),
+        );
+        entries.extend([
+            (6, g::BindingResource::Sampler(clamp)),
+            (9, sh.as_entire_binding()),
+            (10, b.defs.as_entire_binding()),
+            (18, b.particles.as_entire_binding()),
+            (19, b.order.as_entire_binding()),
+            (20, g::BindingResource::TextureView(fog)),
+        ]);
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|(binding, resource)| g::BindGroupEntry { binding, resource })
+            .collect();
+        ParticleDrawGroups {
+            frame: bind(d, &self.frame_layout, &[frame.as_entire_binding()]),
+            pool: d.create_bind_group(&g::BindGroupDescriptor {
+                label: Some("particle draw"),
+                layout: &self.draw_layout,
+                entries: &entries,
+            }),
+            world,
+        }
+    }
+
+    /// Draw one depth slab. Slab 0 is the farthest.
+    pub fn draw(
+        &self,
+        p: &mut g::RenderPass,
+        groups: &ParticleDrawGroups,
+        scene: &g::BindGroup,
+        slab: usize,
+    ) {
+        p.set_pipeline(&self.draw);
+        p.set_bind_group(0, &groups.frame, &[]);
+        p.set_bind_group(1, &groups.pool, &[]);
+        p.set_bind_group(2, scene, &[]);
+        p.set_bind_group(3, &groups.world, &[]);
+        p.draw_indirect(&self.buffers.args, slab as u64 * 16);
+    }
+}
+
+pub(crate) struct ParticleDrawGroups {
+    frame: g::BindGroup,
+    pool: g::BindGroup,
+    world: g::BindGroup,
+}
+
+/// The lit smoke and explosion sheets: explosion RLT, BBF and fire, then smoke RLT and BBF.
+pub(crate) struct PyroViews {
+    pub params: g::Buffer,
+    pub sheets: [g::TextureView; 5],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfx::{Curve, VfxSurface};
+
+    fn layer(count: u32, life: f32) -> Arc<ParticlesLayer> {
+        Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "sprite": "spark", "count": count, "life": [life, life], "size": [0.1, 0.1]
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn emitter(key: u64, layer: &Arc<ParticlesLayer>, age: f32, window: f32) -> ParticleEmitter3D {
+        ParticleEmitter3D {
+            key,
+            layer: layer.clone(),
+            emitted: layer.emitted(age, window, &Curve::default(), 1.),
+            age,
+            origin: Vec3::ZERO,
+            direction: Vec3::Y,
+            velocity: Vec3::ZERO,
+            floor_y: 0.,
+            strength: 1.,
+            surface: VfxSurface::default(),
+        }
+    }
+
+    #[test]
+    fn a_steady_emitter_releases_its_count_once_however_frames_fall() {
+        let l = layer(100, 2.);
+        for fps in [24., 60., 144.] {
+            let mut s = ParticleSchedule::default();
+            let mut born = 0;
+            for i in 0..=(fps * 1.2) as u32 {
+                let t = i as f32 / fps;
+                born += s.plan(10. + t, &[emitter(1, &l, t, 1.)]).spawned;
+                assert_eq!(s.plan(10. + t, &[emitter(1, &l, t, 1.)]).spawned, 0);
+            }
+            assert_eq!(born, 100, "{fps} fps");
+        }
+    }
+
+    #[test]
+    fn a_late_first_sighting_skips_particles_that_already_died() {
+        let l = layer(100, 0.25);
+        let mut s = ParticleSchedule::default();
+        let step = s.plan(5., &[emitter(1, &l, 1., 1.)]);
+        assert_eq!(step.spawned, 25);
+        assert!(s.spawns.iter().all(|b| f32::from_bits(b[3]) < 0.25));
+    }
+
+    #[test]
+    fn slots_and_births_stay_inside_their_fixed_caps() {
+        let (short, long) = (layer(3_000, 1.), layer(3_000, 6.));
+        let mut s = ParticleSchedule::default();
+        for i in 0..40u64 {
+            let t = i as f32 * 0.1;
+            let step = s.plan(
+                t,
+                &[
+                    emitter(i * 2, &short, 0., 0.),
+                    emitter(i * 2 + 1, &long, 0., 0.),
+                ],
+            );
+            assert!(step.spawned as usize <= MAX_PARTICLE_SPAWNS);
+            for b in &s.spawns {
+                let lingers = s.batch[b[1] as usize].ids[0] == 1;
+                assert_eq!(b[0] >= SHORT_PARTICLES, lingers);
+                assert!(b[0] < MAX_PARTICLES);
+            }
+        }
+        assert!(s.dropped() > 0);
+    }
+
+    #[test]
+    fn a_jump_in_scene_time_clears_the_pool_and_a_still_frame_does_not() {
+        let l = layer(10, 1.);
+        let mut s = ParticleSchedule::default();
+        s.plan(3., &[emitter(1, &l, 0., 0.)]);
+        assert_eq!(s.plan(3., &[]).dt, 0.);
+        assert!(s.plan(3.5, &[]).live);
+        assert!(!s.plan(4.4, &[]).live);
+        assert!(s.plan(2., &[]).reset);
+        assert!(s.plan(9., &[]).reset);
+    }
+
+    #[test]
+    fn slabs_run_far_to_near() {
+        assert_eq!(particle_slab(0.1), PARTICLE_SLABS - 1);
+        assert_eq!(particle_slab(1e6), 0);
+        assert!(particle_slab(5.) > particle_slab(50.));
+    }
+}

@@ -173,6 +173,13 @@ impl Subject {
         }
         let albedo = sampled(D2, [64; 2], Format::Rgba8UnormSrgb, &pixels);
         let neutral = sampled(D2, [1; 2], Format::Rgba8Unorm, &[128, 128, 128, 255]);
+        let detail = sampled(
+            g::TextureViewDimension::D2Array,
+            [1; 2],
+            Format::Rgba8Unorm,
+            &[128, 128, 128, 255],
+        );
+        let empty_marks = buffer(d, Usage::STORAGE, &[0u32; 16]);
         let env = sampled(Cube, [1; 2], Format::Rgba8Unorm, &[210; 24]);
         let lattice = sampled(D3, [1; 2], Format::Rgba8Unorm, &[128; 4]);
         let material = OrganicMaterialBindings::new(
@@ -212,10 +219,12 @@ impl Subject {
                 S(&sampler),
                 T(&neutral),
                 T(&lattice),
-                T(&neutral),
+                T(&detail),
                 T(&neutral),
                 T(&neutral),
                 T(&shadow(1)),
+                empty_marks.as_entire_binding(),
+                empty_marks.as_entire_binding(),
             ],
         );
         let frames = [[4., 0.3, 0.1, 0.], [0.1, 0.3, 4., 0.]].map(|light| {

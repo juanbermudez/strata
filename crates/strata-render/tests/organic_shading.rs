@@ -296,6 +296,15 @@ impl Materials {
         let lattice = map(d, q, [1; 2], Format::Rgba8Unorm, D3, &[128; 4]);
         let white = linear(&[255; 4]);
         use Resource::{Sampler as S, TextureView as T};
+        let detail = map(
+            d,
+            q,
+            [1; 2],
+            Format::Rgba8Unorm,
+            D2Array,
+            &[142, 155, 170, 224],
+        );
+        let empty_marks = buffer(d, Usage::STORAGE, &[0u32; 16]);
         let world = bind(
             d,
             &l.world,
@@ -306,10 +315,12 @@ impl Materials {
                 S(&sampler),
                 T(&white),
                 T(&lattice),
-                T(&aux),
+                T(&detail),
                 T(&white),
                 T(&white),
                 T(&view(&spot)),
+                empty_marks.as_entire_binding(),
+                empty_marks.as_entire_binding(),
             ],
         );
         let shadow_world = bind(
@@ -322,10 +333,12 @@ impl Materials {
                 S(&sampler),
                 T(&white),
                 T(&lattice),
-                T(&aux),
+                T(&detail),
                 T(&white),
                 T(&white),
                 T(&view(&texture(d, [1; 2], 1, DEPTH, 1))),
+                empty_marks.as_entire_binding(),
+                empty_marks.as_entire_binding(),
             ],
         );
         Self {

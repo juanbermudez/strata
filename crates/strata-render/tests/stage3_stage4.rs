@@ -389,22 +389,24 @@ fn projected_world_space_decals_modify_surface_glow_and_survive_recovery() {
         .unwrap();
 
     let decals = [
-        DecalDesc {
-            position: [-1.4, 0.0, 0.0],
-            half_extents: [1.1, 0.6, 1.1],
-            yaw: 0.35,
+        SurfaceMarkLayer {
+            half_extents: [1.1, 1.1, 0.6],
+            roll: -0.35,
             slot: 0,
             opacity: 0.95,
             emissive_gain: 0.0,
-        },
-        DecalDesc {
-            position: [1.4, 0.0, 0.0],
-            half_extents: [1.1, 0.6, 1.1],
-            yaw: -0.4,
+            ..Default::default()
+        }
+        .project([-1.4, 0.0, 0.0].into(), glam::Vec3::Y, 1.),
+        SurfaceMarkLayer {
+            half_extents: [1.1, 1.1, 0.6],
+            roll: 0.4,
             slot: 5,
             opacity: 0.95,
             emissive_gain: 5.5,
-        },
+            ..Default::default()
+        }
+        .project([1.4, 0.0, 0.0].into(), glam::Vec3::Y, 1.),
     ];
     frame.decals = &decals;
     let with_decals = gpu
@@ -887,14 +889,15 @@ fn six_point_pyro_flipbooks_heat_haze_shockwaves_and_1080p_performance() {
         mesh: floor,
         wetness: 0.9,
     };
-    let decals = [DecalDesc {
-        position: [0.0, 0.0, -4.0],
-        half_extents: [2.2, 0.8, 2.2],
-        yaw: 0.2,
+    let decals = [SurfaceMarkLayer {
+        half_extents: [2.2, 2.2, 0.8],
+        roll: -0.2,
         slot: 0,
         opacity: 0.9,
         emissive_gain: 2.0,
-    }];
+        ..Default::default()
+    }
+    .project([0.0, 0.0, -4.0].into(), glam::Vec3::Y, 1.)];
     let mut bench_frame = FramePacket::scene(CameraDesc::perspective(
         Vec3::new(0.0, 2.4, 7.5),
         Vec3::new(0.0, 1.2, -4.0),
@@ -906,7 +909,7 @@ fn six_point_pyro_flipbooks_heat_haze_shockwaves_and_1080p_performance() {
     bench_frame.poses = &bg_poses;
     bench_frame.mesh_ranges = &bg_ranges;
     bench_frame.terrain = Some(&terrain);
-    bench_frame.decals = &decals;
+    fx_out.surface_marks.extend(decals);
     bench_frame.sky.weather = WeatherParams {
         mode: WeatherMode::Haze,
         density: 0.015,

@@ -4,6 +4,8 @@ mod bake;
 #[cfg(feature = "gltf-import")]
 mod glb;
 mod primitives;
+mod refine;
+pub(crate) use refine::refine;
 #[cfg(feature = "image-codecs")]
 pub use bake::*;
 use glam::{Vec2, Vec3};

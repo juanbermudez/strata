@@ -156,11 +156,14 @@ fn parity(mcp: &mut Mcp, dir: &Path, name: &str, args: Value) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-const NEW_TOOLS: [&str; 10] = [
+const NEW_TOOLS: [&str; 13] = [
     "render_meshlet_cull",
     "render_gi_probe",
     "render_cloud_sample",
-    "render_particles_step",
+    "vfx_schema",
+    "vfx_list",
+    "vfx_check",
+    "vfx_render",
     "render_decal_drs_check",
     "net_gateway_selftest",
     "net_snapshot_delta",
@@ -194,15 +197,15 @@ fn default_list_stays_twelve_core_tools_and_toolsets_load_lazily() {
     let all = mcp.call("tools.enable", json!({ "toolsets": ["all"] }));
     let names = mcp.tool_names();
     println!("all toolsets: {} tools", names.len());
-    assert_eq!(all["listed"], 34);
-    assert_eq!(names.len(), 34);
+    assert_eq!(all["listed"], 37);
+    assert_eq!(names.len(), 37);
     for t in NEW_TOOLS {
         assert!(names.iter().any(|n| n == t), "{t} not listed");
     }
 }
 
 #[test]
-fn render_probes_cover_meshlets_gi_clouds_particles_decals_and_drs() {
+fn render_probes_cover_meshlets_gi_clouds_decals_and_drs() {
     let dir = TempDir::new();
     let mut mcp = Mcp::start(&dir.0);
 
@@ -236,30 +239,6 @@ fn render_probes_cover_meshlets_gi_clouds_particles_decals_and_drs() {
         json!({ "coverage": 0.0 }),
     );
     assert_eq!(clear["transmittance"], 1.0);
-
-    let pool = parity(
-        &mut mcp,
-        &dir.0,
-        "render_particles_step",
-        json!({ "max": 512, "burst": 600, "steps": 120 }),
-    );
-    assert_eq!(pool["invariants_ok"], true);
-    assert_eq!(
-        pool["dropped_spawns"], 88,
-        "a 600 burst overflows a 512 pool"
-    );
-    assert_eq!(pool["peak_alive"], 512);
-    assert_eq!(pool["alive"], 0, "every lifetime ends within 1.6 s");
-    let fed = parity(
-        &mut mcp,
-        &dir.0,
-        "render_particles_step",
-        json!({ "max": 512, "burst": 64, "rate": 8, "steps": 90 }),
-    );
-    assert_eq!(fed["invariants_ok"], true);
-    assert_eq!(fed["spawned"], 64 + 8 * 90);
-    assert_eq!(fed["draw_args"][1], fed["alive"]);
-    assert!(fed["alive"].as_u64().unwrap() > 0);
 
     let ok = parity(&mut mcp, &dir.0, "render_decal_drs_check", json!({}));
     let decals = &ok["decals"];
@@ -563,4 +542,43 @@ fn mind_commits_replay_safe_events_and_queries_see_smart_slots_and_tags() {
         &json!({ "agent": "ghost", "actions": actions }),
     );
     assert!(is_error && text.contains("unknown_entity"), "{text}");
+}
+
+#[test]
+fn an_agent_can_learn_fix_and_film_an_effect_from_tool_output_alone() {
+    let dir = TempDir::new();
+    let mut mcp = Mcp::start(&dir.0);
+
+    let overview = parity(&mut mcp, &dir.0, "vfx_schema", json!({}));
+    let particles = parity(
+        &mut mcp,
+        &dir.0,
+        "vfx_schema",
+        json!({ "layer": "particles" }),
+    );
+    assert!(overview["layer_types"].to_string().contains("particles"));
+    let mut layer = particles["example"].clone();
+    let mut recipe = json!({ "layers": [layer.clone()] });
+    let good = parity(&mut mcp, &dir.0, "vfx_check", json!({ "recipe": recipe }));
+    assert_eq!(good["ok"], true, "{good}");
+
+    layer["sprite"] = json!("dirt");
+    recipe["layers"] = json!([layer]);
+    let bad = parity(&mut mcp, &dir.0, "vfx_check", json!({ "recipe": recipe }));
+    assert_eq!(bad["ok"], false);
+    let problem = bad["problems"].to_string();
+    assert!(
+        problem.contains("sprite") && problem.contains("dust"),
+        "{bad}"
+    );
+
+    recipe["layers"] = json!([particles["example"]]);
+    let shot = mcp.call(
+        "vfx_render",
+        json!({ "recipe": recipe, "sheet": "sheet.png", "times": [0.1, 0.4] }),
+    );
+    assert_eq!(shot["sheet"], "sheet.png");
+    assert!(shot["peak"]["particles"].as_u64().unwrap() > 0, "{shot}");
+    let png = std::fs::read(dir.0.join("sheet.png")).unwrap();
+    assert_eq!(&png[1..4], b"PNG");
 }

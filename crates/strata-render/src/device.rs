@@ -602,7 +602,8 @@ impl WgpuRenderer {
         arm: TextureHandle,
         emissive: TextureHandle,
     ) -> Result<(), String> {
-        self.graph.set_decal_atlas(albedo, normal, arm, emissive)
+        self.graph
+            .set_decal_atlas(&self.device, &self.queue, [albedo, normal, arm, emissive])
     }
 
     /// Bind custom 6-point directional lightmap (`RLT` + `BBF`) and blackbody emission (`Fire`)
@@ -726,6 +727,17 @@ impl WgpuRenderer {
         material: MaterialHandle,
     ) -> Result<MeshHandle, String> {
         self.graph.register_mesh(&self.device, mesh, material)
+    }
+    /// Fit a new contact to the first rendered face along the incoming direction
+    /// within 2.5 m of a collision proxy. Returns the incidence cosine and stores
+    /// a part-local dent or rake. Call once after preparing the visible instances.
+    pub fn fit_scar(
+        &self,
+        scar: &mut BoneScar3D,
+        poses: &[PoseInstance80B],
+        ranges: &[MeshRange],
+    ) -> Option<f32> {
+        self.graph.fit_scar(scar, poses, ranges)
     }
     /// Upload a contiguous dirty span. Grid clients include the one-cell normal halo.
     pub fn update_vertices(
@@ -1865,14 +1877,15 @@ mod tests {
             ..Default::default()
         }];
         let ranges = [(mesh, 0, 1)];
-        let decals = [DecalDesc {
-            position: [0.0, 0.2, 0.0],
-            half_extents: [1.0, 0.4, 1.0],
-            yaw: 0.2,
+        let decals = [SurfaceMarkLayer {
+            half_extents: [1.0, 1.0, 0.4],
+            roll: -0.2,
             slot: 0,
             opacity: 0.9,
             emissive_gain: 2.0,
-        }];
+            ..Default::default()
+        }
+        .project([0.0, 0.2, 0.0].into(), glam::Vec3::Y, 1.)];
         let fx = [BillboardFx3D {
             rotation: 0.0,
             center: glam::Vec3::new(0.0, 0.8, 0.0),

@@ -33,7 +33,7 @@ glam = "=0.30.9"
 gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names", "KHR_texture_transform", "extensions", "extras"] }
 image = { version = "=0.25.8", default-features = false }
 bytemuck = { version = "=1.23.2", default-features = false, features = ["derive"] }
-serde = { version = "=1.0.228", default-features = false, features = ["alloc", "derive"] }
+serde = { version = "=1.0.228", default-features = false, features = ["alloc", "derive", "rc"] }
 serde_json = { version = "=1.0.145", default-features = false, features = ["alloc"] }
 rodio = { version = "=0.20.1", default-features = false, features = ["mp3", "symphonia-mp3"] }
 resvg = "=0.45.1"

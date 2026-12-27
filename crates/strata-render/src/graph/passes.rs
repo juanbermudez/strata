@@ -141,6 +141,22 @@ impl Graph {
             }
         }
         ranges(f.poses, f.mesh_ranges)?;
+        if f.scars.len() > MAX_BONE_SCARS
+            || f.scars.iter().any(|s| {
+                !s.age.is_finite()
+                    || !s.heat.is_finite()
+                    || !s
+                        .local_normal
+                        .iter()
+                        .chain(&s.local_position_radius)
+                        .all(|x| x.is_finite())
+                    || (s.local_normal[3] != 0.
+                        && (s.local_position_radius[3] <= 0.
+                            || !Vec3::from_slice(&s.local_normal).is_normalized()))
+            })
+        {
+            return Err("invalid impact scar or exceeded scar capacity".into());
+        }
         if f.lights.len() > 32 {
             return Err("more than 32 world lights".into());
         }
@@ -240,6 +256,7 @@ impl Graph {
             },
         );
         let groups = FrameGroups {
+            uniform: uniform.clone(),
             mesh_group,
             sky_group,
         };
@@ -261,7 +278,7 @@ impl Graph {
         poses: &[PoseInstance80B],
         lights: &[PointLight3D],
         scars: &[BoneScar3D],
-        fx: &[EffectRaw],
+        pass_data: &[u8],
     ) -> Result<g::BindGroup, String> {
         let pose_slice = if poses.is_empty() {
             std::slice::from_ref(&IDENTITY)
@@ -279,7 +296,7 @@ impl Graph {
                 lights
             }),
             bytemuck::cast_slice(if scars.is_empty() { &empty_scar } else { scars }),
-            bytemuck::cast_slice(if fx.is_empty() { &empty_fx } else { fx }),
+            if pass_data.is_empty() { bytemuck::cast_slice(&empty_fx) } else { pass_data },
         ];
         if slices
             .iter()
@@ -315,9 +332,19 @@ impl Graph {
         Ok(pool.group.as_ref().unwrap().clone())
     }
     fn world(&self, d: &g::Device, v: WorldViews<'_>) -> g::BindGroup {
+        self.world_in(d, &self.layouts.world, false, v)
+    }
+
+    fn world_in(
+        &self,
+        d: &g::Device,
+        layout: &g::BindGroupLayout,
+        marked: bool,
+        v: WorldViews<'_>,
+    ) -> g::BindGroup {
         bind(
             d,
-            &self.layouts.world,
+            layout,
             &[
                 view(v.shadow),
                 g::BindingResource::Sampler(&self.cmp),
@@ -329,85 +356,65 @@ impl Graph {
                 view(v.ground),
                 view(v.ao_contact),
                 view(v.spot_shadow),
+                self.decals.grid(marked),
+                self.decals.boxes.as_entire_binding(),
             ],
         )
     }
-    fn decal_group(
+    /// Everything transparent, far to near. Particle slabs go between the sorted effects.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_effects(
         &self,
-        d: &g::Device,
-        q: &g::Queue,
-        env: &Environment,
-        decals: &[DecalDesc],
-    ) -> Result<g::BindGroup, String> {
-        let gpu_decals: Vec<DecalGpu> = decals
-            .iter()
-            .map(|dc| DecalGpu {
-                pos_yaw: [dc.position[0], dc.position[1], dc.position[2], dc.yaw],
-                extents_slot: [
-                    dc.half_extents[0].max(0.01),
-                    dc.half_extents[1].max(0.01),
-                    dc.half_extents[2].max(0.01),
-                    dc.slot as f32,
-                ],
-                params: [
-                    dc.opacity.clamp(0.0, 1.0),
-                    dc.emissive_gain.max(0.0),
-                    0.0,
-                    0.0,
-                ],
-            })
-            .collect();
-        let bytes: &[u8] = bytemuck::cast_slice(&gpu_decals);
-        if bytes.len() > d.limits().max_storage_buffer_binding_size as usize {
-            return Err("decal storage exceeds binding limit".into());
+        p: &mut g::RenderPass,
+        pipes: &WorldPipes,
+        groups: Groups,
+        fx: &[EffectRaw],
+        c: CameraDesc,
+        particles: Option<&(&ParticleSystem, ParticleDrawGroups)>,
+        counts: &mut Counts,
+    ) {
+        let slab_of = |e: &EffectRaw| particle_slab(effect_depth(e, c));
+        let mut first = 0;
+        for slab in 0..PARTICLE_SLABS {
+            let last = if particles.is_none() {
+                fx.len()
+            } else {
+                first + fx[first..].partition_point(|e| slab_of(e) <= slab)
+            };
+            if first < last {
+                p.set_bind_group(0, groups.camera, &[]);
+                p.set_bind_group(1, &self.pyro_binding, &[]);
+                p.set_bind_group(2, groups.scene, &[]);
+                p.set_bind_group(3, groups.world, &[]);
+            }
+            while first < last {
+                let idx = first as u32;
+                let kind = fx[first][3][0] as u32;
+                first += 1;
+                match kind {
+                    0 => {
+                        for pipe in [&pipes.back, &pipes.front] {
+                            p.set_pipeline(pipe);
+                            counts.draw(p, &self.sphere, idx, 1);
+                        }
+                    }
+                    1 => {
+                        p.set_pipeline(&pipes.cone);
+                        counts.draw(p, &self.cone, idx, 1);
+                    }
+                    _ => {
+                        p.set_pipeline(&pipes.fx);
+                        while first < last && fx[first][3][0] >= 2. {
+                            first += 1;
+                        }
+                        counts.draw(p, &self.quad, idx, first as u32 - idx);
+                    }
+                }
+            }
+            let Some((pool, draw)) = particles else { break };
+            pool.draw(p, draw, groups.scene, slab);
+            counts.calls += 1;
         }
-        let needed = bytes.len().max(48) as u64;
-        let mut slot = self.decal_buf.lock().unwrap();
-        if slot.as_ref().is_none_or(|b| b.size() < needed) {
-            *slot = Some(d.create_buffer(&g::BufferDescriptor {
-                label: Some("decal storage"),
-                size: needed.next_power_of_two().min(d.limits().max_buffer_size),
-                usage: g::BufferUsages::STORAGE | g::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-        }
-        let buf = slot.as_ref().unwrap();
-        q.write_buffer(buf, 0, bytes);
-
-        let (alb, norm, arm, em) = match self.decal_atlas {
-            Some([a, n, r, e]) => (
-                &self.textures[a.0].view,
-                &self.textures[n.0].view,
-                &self.textures[r.0].view,
-                &self.textures[e.0].view,
-            ),
-            None => (
-                &self.textures[0].view,
-                &self.textures[1].view,
-                &self.neutral_arm,
-                &self.black_tex,
-            ),
-        };
-        Ok(bind(
-            d,
-            &self.layouts.decal_atlas,
-            &[
-                g::BindingResource::Buffer(g::BufferBinding {
-                    buffer: buf,
-                    offset: 0,
-                    size: g::BufferSize::new(bytes.len() as u64),
-                }),
-                view(alb),
-                view(norm),
-                view(arm),
-                view(em),
-                self.decal_meta.as_entire_binding(),
-                g::BindingResource::Sampler(&self.clamp),
-                view(&env.cube_view),
-                view(&env.brdf),
-                env.sh.as_entire_binding(),
-            ],
-        ))
     }
     fn bind_world(&self, p: &mut g::RenderPass, g: Groups) {
         p.set_bind_group(0, g.camera, &[]);
@@ -427,13 +434,12 @@ impl Graph {
         p: &mut g::RenderPass,
         opaque_pipe: &g::RenderPipeline,
         cutout_pipe: &g::RenderPipeline,
-        ranges: impl Iterator<Item = &'a MeshRange> + Clone,
+        ranges: impl Iterator<Item = (&'a Mesh, u32, u32)> + Clone,
         counts: &mut Counts,
     ) {
         let mut has_cutout = false;
         p.set_pipeline(opaque_pipe);
-        for &(h, start, n) in ranges.clone() {
-            let m = &self.meshes[h.0];
+        for (m, start, n) in ranges.clone() {
             let mat = &self.materials[m.material.0];
             if mat.desc.alpha_cutoff > 0.0 {
                 has_cutout = true;
@@ -444,8 +450,7 @@ impl Graph {
         }
         if has_cutout {
             p.set_pipeline(cutout_pipe);
-            for &(h, start, n) in ranges {
-                let m = &self.meshes[h.0];
+            for (m, start, n) in ranges {
                 let mat = &self.materials[m.material.0];
                 if mat.desc.alpha_cutoff <= 0.0 {
                     continue;
@@ -459,12 +464,11 @@ impl Graph {
         &self,
         p: &mut g::RenderPass,
         cutout_pipe: &g::RenderPipeline,
-        ranges: impl Iterator<Item = &'a MeshRange> + Clone,
+        ranges: impl Iterator<Item = (&'a Mesh, u32, u32)> + Clone,
         counts: &mut Counts,
     ) {
         let mut has_cutout = false;
-        for &(h, start, n) in ranges.clone() {
-            let m = &self.meshes[h.0];
+        for (m, start, n) in ranges.clone() {
             if self.materials[m.material.0].desc.alpha_cutoff > 0.0 {
                 has_cutout = true;
                 continue;
@@ -473,8 +477,7 @@ impl Graph {
         }
         if has_cutout {
             p.set_pipeline(cutout_pipe);
-            for &(h, start, n) in ranges {
-                let m = &self.meshes[h.0];
+            for (m, start, n) in ranges {
                 let mat = &self.materials[m.material.0];
                 if mat.desc.alpha_cutoff <= 0.0 {
                     continue;
@@ -942,8 +945,44 @@ impl Graph {
             )
         });
 
-        let scene = self.scene(d, q, 0, f.poses, f.lights, f.scars, &fx)?;
-        let ground = self.scene(d, q, 1, &[], f.lights, &[], &[])?;
+        // Ascending ownership lets unrelated surfaces leave the fragment loop immediately.
+        let mut scars = f.scars.to_vec();
+        scars.sort_by_key(|s| (s.owner, s.part));
+        let scene = self.scene(
+            d,
+            q,
+            0,
+            f.poses,
+            f.lights,
+            &scars,
+            bytemuck::cast_slice(&fx),
+        )?;
+        let mut pool = self.particles.lock().unwrap();
+        if pool.is_none() && !f.particles.is_empty() {
+            *pool = Some(ParticleSystem::new(d, &self.layouts.scene, self.samples));
+        }
+        if let Some(pool) = pool.as_mut() {
+            pool.schedule(q, f.sky.time, f.particles);
+        }
+        let particles = pool.as_ref().filter(|p| p.live() && !f.debug_albedo);
+        let mut fogs = self.fog_volumes.lock().unwrap();
+        if fogs.is_none() && !f.fog_volumes.is_empty() {
+            *fogs = Some(FogVolumes::new(d, self.samples));
+        }
+        if let Some(fogs) = fogs.as_mut() {
+            let wind = f.sky.wind.velocity();
+            fogs.prepare(q, f.fog_volumes, f.lights, wind, c.eye_pos);
+        }
+        let fogs = fogs.as_ref().filter(|v| v.live() && !f.debug_albedo);
+        let imprint = match f.terrain {
+            Some(t) if !f.ground_marks.is_empty() => {
+                self.meshes[t.mesh.0].imprinted(d, c.eye_pos, f.ground_marks)?
+            }
+            _ => None,
+        };
+        let terrain_mesh = |id: MeshHandle| imprint.as_ref().map_or(&self.meshes[id.0], |m| &m.mesh);
+        let channels = imprint.as_ref().map_or(&[][..], |m| bytemuck::cast_slice(&m.channels));
+        let ground = self.scene(d, q, 1, &[], f.lights, &[], channels)?;
         counts.deform_dispatches += crate::deform::encode_pass0(e, 0);
 
         let shadow_bind = self.world(
@@ -963,19 +1002,23 @@ impl Graph {
                 .surface_kind
                 == SurfaceKind::Water
         };
-        let casts_shadow = |mesh: MeshHandle| {
-            let desc = &self.materials[self.meshes[mesh.0].material.0].desc;
+        let variants = self.damage.lock().unwrap().prepare(self, d, f, c.eye_pos)?;
+        let surfaces = self.draw_ranges(f.mesh_ranges, &variants);
+        let casts_shadow = |mesh: &Mesh| {
+            let desc = &self.materials[mesh.material.0].desc;
             desc.surface_kind != SurfaceKind::Water && !desc.no_shadow
         };
         let world_ranges = |omit_water: bool| {
-            f.mesh_ranges
-                .iter()
-                .filter(move |&&(mesh, _, _)| !omit_water || !is_water(mesh))
+            surfaces.iter().copied().filter(move |(mesh, _, _)| {
+                !omit_water
+                    || self.materials[mesh.material.0].desc.surface_kind != SurfaceKind::Water
+            })
         };
         let shadow_ranges = || {
-            f.mesh_ranges
+            surfaces
                 .iter()
-                .filter(|&&(mesh, _, _)| casts_shadow(mesh))
+                .copied()
+                .filter(|(mesh, _, _)| casts_shadow(mesh))
         };
         let spot_frame = (uniform.spot.params[3] > 0.).then(|| {
             let mut spot = uniform;
@@ -1011,7 +1054,7 @@ impl Graph {
             if let Some(t) = f.terrain.filter(|t| !is_water(t.mesh)) {
                 p.set_pipeline(&self.p.shadow);
                 p.set_bind_group(2, &ground, &[]);
-                counts.draw(&mut p, &self.meshes[t.mesh.0], 0, 1);
+                counts.draw(&mut p, terrain_mesh(t.mesh), 0, 1);
             }
         }
 
@@ -1053,7 +1096,7 @@ impl Graph {
         };
 
         let needs_soft_depth = fx.iter().any(|e| !matches!(e[3][0] as u32, 8 | 12));
-        let has_decals = !f.decals.is_empty() && !f.debug_albedo;
+        let marked = !f.debug_albedo && self.decals.upload(q, &c, scene_size, f.decals)?;
         let has_media =
             !f.debug_albedo && (uniform.mist[0] > 0. || uniform.haze[..3].iter().any(|v| *v > 0.));
         let has_volumetrics =
@@ -1107,10 +1150,10 @@ impl Graph {
             };
 
             let camera = &frame.mesh_group;
-            let pass_has_decals = !mirrored && has_decals;
             let pass_has_vol = !mirrored && has_volumetrics;
             let pass_has_ssr = !mirrored && has_ssr;
-            let need_frozen_depth = !mirrored && (pass_has_decals || has_media || needs_soft_depth);
+            let need_frozen_depth = !mirrored
+                && (has_media || needs_soft_depth || particles.is_some() || fogs.is_some());
 
             let ao_view: &g::TextureView = if !mirrored {
                 let prepass_world = self.world(
@@ -1143,14 +1186,14 @@ impl Graph {
                     self.ranges_depth_only(
                         &mut p,
                         &pipes.depth_prepass_cutout,
-                        f.mesh_ranges.iter(),
+                        surfaces.iter().copied(),
                         &mut counts,
                     );
                     crate::organic::encode_prepass(&mut p, 0);
                     if let Some(t) = f.terrain {
                         p.set_pipeline(&pipes.depth_prepass);
                         p.set_bind_group(2, &ground, &[]);
-                        counts.draw(&mut p, &self.meshes[t.mesh.0], 0, 1);
+                        counts.draw(&mut p, terrain_mesh(t.mesh), 0, 1);
                     }
                 }
                 if gtao_active || has_volumetrics || has_ssr || need_frozen_depth {
@@ -1159,7 +1202,7 @@ impl Graph {
                     } else {
                         &self.layouts.depth_1x
                     };
-                    if gtao_active || has_volumetrics || has_ssr {
+                    if gtao_active || has_volumetrics || has_ssr || particles.is_some() {
                         let depth_grp = bind(d, depth_layout, &[view(&layer.depth)]);
                         draw_screen(
                             e,
@@ -1173,6 +1216,22 @@ impl Graph {
                         let depth_grp = bind(d, depth_layout, &[view(&layer.depth)]);
                         draw_screen(e, &self.p.nearest, &layer.frozen, depth_grp, &mut counts);
                     }
+                }
+                if let Some(pool) = particles {
+                    let world = self.world_in(
+                        d,
+                        &pool.world_layout,
+                        false,
+                        WorldViews {
+                            ground: ground_view,
+                            shadow: &self.dummy_depth,
+                            spot_shadow: &self.dummy_spot_depth,
+                            refl: dummy,
+                            depth: &targets.half_gbuf,
+                            ao_contact: &self.white_ao,
+                        },
+                    );
+                    pool.simulate(d, e, &frame.uniform, &world);
                 }
                 if gtao_active {
                     draw_screen(
@@ -1233,24 +1292,6 @@ impl Graph {
                 counts.simple(&mut p, 3);
             }
 
-            let decal_state = if pass_has_decals {
-                Some((
-                    self.decal_group(d, q, &env, f.decals)?,
-                    self.world(
-                        d,
-                        WorldViews {
-                            ground: ground_view,
-                            shadow: &targets.shadow_array,
-                            spot_shadow: spot_depth,
-                            refl: dummy,
-                            depth: &layer.frozen,
-                            ao_contact: ao_view,
-                        },
-                    ),
-                ))
-            } else {
-                None
-            };
             let vol_up_grp = (!mirrored && has_media).then(|| {
                 post_bind(
                     if pass_has_vol {
@@ -1269,7 +1310,43 @@ impl Graph {
                 )
             });
             let split_fx = needs_soft_depth && (mirrored || has_shockwave);
-            let fx_inline = !split_fx && !fx.is_empty();
+            let air_world = |layout| {
+                self.world_in(
+                    d,
+                    layout,
+                    false,
+                    WorldViews {
+                        ground: ground_view,
+                        shadow: &targets.shadow_array,
+                        spot_shadow: spot_depth,
+                        refl: if pass_has_vol {
+                            &targets.volumetric
+                        } else {
+                            &self.default_ratios
+                        },
+                        depth: &layer.frozen,
+                        ao_contact: &self.white_ao,
+                    },
+                )
+            };
+            let layer_fogs = fogs.filter(|_| !mirrored).map(|fogs| {
+                let world = air_world(&fogs.world_layout);
+                fogs.simulate(d, e, &frame.uniform, &env.sh, &world);
+                (fogs, fogs.draw_groups(d, &frame.uniform, &env.sh, world))
+            });
+            let layer_particles = particles.filter(|_| !mirrored).map(|pool| {
+                let groups = pool.draw_groups(
+                    d,
+                    &frame.uniform,
+                    &self.pyro_views,
+                    &self.clamp,
+                    &env.sh,
+                    fogs.map_or(&self.clear_fog, FogVolumes::grid),
+                    air_world(&pool.world_layout),
+                );
+                (pool, groups)
+            });
+            let fx_inline = !split_fx && (!fx.is_empty() || layer_particles.is_some());
             let fx_inline_world = (fx_inline && needs_soft_depth).then(|| {
                 self.world(
                     d,
@@ -1284,8 +1361,10 @@ impl Graph {
                 )
             });
 
-            let world = self.world(
+            let world = self.world_in(
                 d,
+                &self.layouts.world,
+                marked && !mirrored,
                 WorldViews {
                     ground: ground_view,
                     shadow: &targets.shadow_array,
@@ -1340,16 +1419,8 @@ impl Graph {
                             p.set_bind_group(1, &self.materials[mesh.material.0].binding, &[]);
                         }
                         p.set_bind_group(2, &ground, &[]);
-                        counts.draw(&mut p, mesh, 0, 1);
+                        counts.draw(&mut p, terrain_mesh(t.mesh), 0, 1);
                     }
-                }
-                if let Some((decal_grp, decal_world)) = &decal_state {
-                    p.set_pipeline(&pipes.decal);
-                    p.set_bind_group(0, camera, &[]);
-                    p.set_bind_group(1, decal_grp, &[]);
-                    p.set_bind_group(2, &scene, &[]);
-                    p.set_bind_group(3, decal_world, &[]);
-                    counts.draw(&mut p, &self.cube, 0, f.decals.len() as u32);
                 }
                 if let Some(up_grp) = &vol_up_grp {
                     p.set_pipeline(&pipes.volumetric_upsample);
@@ -1359,41 +1430,24 @@ impl Graph {
                     p.set_bind_group(3, up_grp, &[]);
                     counts.simple(&mut p, 3);
                 }
+                if let Some((fogs, groups)) = &layer_fogs {
+                    fogs.draw(&mut p, groups);
+                    counts.calls += 1;
+                }
                 if fx_inline {
-                    p.set_bind_group(0, camera, &[]);
-                    p.set_bind_group(1, &self.pyro_binding, &[]);
-                    p.set_bind_group(2, &scene, &[]);
-                    p.set_bind_group(3, fx_inline_world.as_ref().unwrap_or(&world), &[]);
-                    if !needs_soft_depth {
-                        p.set_pipeline(&pipes.fx);
-                        counts.draw(&mut p, &self.quad, 0, fx.len() as u32);
-                    } else {
-                        let mut first = 0usize;
-                        while first < fx.len() {
-                            let idx = first as u32;
-                            let kind = fx[first][3][0] as u32;
-                            first += 1;
-                            match kind {
-                                0 => {
-                                    for pipe in [&pipes.back, &pipes.front] {
-                                        p.set_pipeline(pipe);
-                                        counts.draw(&mut p, &self.sphere, idx, 1);
-                                    }
-                                }
-                                1 => {
-                                    p.set_pipeline(&pipes.cone);
-                                    counts.draw(&mut p, &self.cone, idx, 1);
-                                }
-                                _ => {
-                                    p.set_pipeline(&pipes.fx);
-                                    while first < fx.len() && fx[first][3][0] >= 2. {
-                                        first += 1;
-                                    }
-                                    counts.draw(&mut p, &self.quad, idx, first as u32 - idx);
-                                }
-                            }
-                        }
-                    }
+                    self.draw_effects(
+                        &mut p,
+                        pipes,
+                        Groups {
+                            camera,
+                            scene: &scene,
+                            world: fx_inline_world.as_ref().unwrap_or(&world),
+                        },
+                        &fx,
+                        c,
+                        layer_particles.as_ref(),
+                        &mut counts,
+                    );
                 }
             }
 
@@ -1425,35 +1479,19 @@ impl Graph {
                     &layer.colors(g::LoadOp::Load, true, true),
                     Some((&layer.depth, g::LoadOp::Load)),
                 );
-                p.set_bind_group(0, camera, &[]);
-                p.set_bind_group(1, &self.pyro_binding, &[]);
-                p.set_bind_group(2, &scene, &[]);
-                p.set_bind_group(3, &fx_world, &[]);
-                let mut first = 0usize;
-                while first < fx.len() {
-                    let idx = first as u32;
-                    let kind = fx[first][3][0] as u32;
-                    first += 1;
-                    match kind {
-                        0 => {
-                            for pipe in [&pipes.back, &pipes.front] {
-                                p.set_pipeline(pipe);
-                                counts.draw(&mut p, &self.sphere, idx, 1);
-                            }
-                        }
-                        1 => {
-                            p.set_pipeline(&pipes.cone);
-                            counts.draw(&mut p, &self.cone, idx, 1);
-                        }
-                        _ => {
-                            p.set_pipeline(&pipes.fx);
-                            while first < fx.len() && fx[first][3][0] >= 2. {
-                                first += 1;
-                            }
-                            counts.draw(&mut p, &self.quad, idx, first as u32 - idx);
-                        }
-                    }
-                }
+                self.draw_effects(
+                    &mut p,
+                    pipes,
+                    Groups {
+                        camera,
+                        scene: &scene,
+                        world: &fx_world,
+                    },
+                    &fx,
+                    c,
+                    layer_particles.as_ref(),
+                    &mut counts,
+                );
             }
 
             if pass_has_ssr {

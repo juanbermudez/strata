@@ -32,14 +32,14 @@ struct Effect {
 @group(2) @binding(0) var<storage, read> poses: array<Pose>;
 @group(2) @binding(1) var<storage, read> lights: array<Light>;
 @group(2) @binding(2) var<storage, read> scars: array<Scar>;
-@group(2) @binding(3) var<storage, read> effects: array<Effect>;
+
 @group(3) @binding(0) var shadow_map: texture_depth_2d_array;
 @group(3) @binding(1) var pcf: sampler_comparison;
 @group(3) @binding(2) var planar: texture_2d<f32>;
 @group(3) @binding(3) var clamp_sampler: sampler;
 @group(3) @binding(4) var depths: texture_2d<f32>;
 @group(3) @binding(5) var lattice: texture_3d<f32>;
-@group(3) @binding(6) var detail_atlas: texture_2d<f32>;
+@group(3) @binding(6) var detail_atlas: texture_2d_array<f32>;
 @group(3) @binding(7) var ground_tex: texture_2d<f32>;
 @group(3) @binding(8) var ao_contact: texture_2d<f32>;
 @group(3) @binding(9) var spot_shadow: texture_depth_2d;
@@ -66,7 +66,8 @@ struct Vary {
     @location(6) @interpolate(flat) index: u32,
     @location(7) local_n: vec3f,
     @location(8) accent: f32,
-    @location(9) weights: vec3f
+    @location(9) weights: vec3f,
+    @location(10) soil: vec4f
 }
 
 fn transform(p: Pose, v: vec3f) -> vec3f {
@@ -85,7 +86,7 @@ fn mesh_at(v: Vertex, i: u32, w: vec3f) -> Vary {
     let s = sign(determinant(m));
     let n = normalize(adj*v.normal)*s;
     let t = m*v.tangent.xyz;
-    return Vary(f.vp*vec4f(w, 1), w, v.pos, n, vec4f(normalize(t-n*dot(n, t)), v.tangent.w*s), v.uv, v.surface.x, i, v.normal, v.surface.y, v.surface.yzw);
+    return Vary(f.vp*vec4f(w, 1), w, v.pos, n, vec4f(normalize(t-n*dot(n, t)), v.tangent.w*s), v.uv, v.surface.x, i, v.normal, v.surface.y, v.surface.yzw, vec4f(0.));
 }
 
 @vertex fn shadow_vertex(v: Vertex, @builtin(instance_index) i: u32) -> @builtin(position) vec4f {
@@ -427,7 +428,7 @@ fn sample_micro_detail(tiled_uv: vec2f, slot_f: f32) -> vec4f {
     let ddx = dpdx(tiled_uv) * 0.5;
     let ddy = dpdy(tiled_uv) * 0.5;
     let q_uv = q_origin + (fract(tiled_uv) * 0.496 + 0.002);
-    let sample = textureSampleGrad(detail_atlas, clamp_sampler, q_uv, ddx, ddy);
+    let sample = textureSampleGrad(detail_atlas, clamp_sampler, q_uv, 0, ddx, ddy);
     let dn = sample.xyz * 2.0 - 1.0;
     return vec4f(dn.xy, max(dn.z, 0.001), sample.a);
 }
