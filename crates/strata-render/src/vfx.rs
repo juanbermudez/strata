@@ -74,6 +74,7 @@ pub struct VfxLayer {
 pub enum Emitter {
     BeamRibbon(BeamRibbonLayer),
     ShockRing(ShockRingLayer),
+    PressureFront(PressureFrontLayer),
     VolumetricPlume(VolumetricPlumeLayer),
     SparkArc(SparkArcLayer),
     ShellBurst(ShellBurstLayer),
@@ -102,6 +103,20 @@ pub struct ShockRingLayer {
     pub thickness: f32,
     pub color: Vec3,
     pub drift_speed: f32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PressureFrontLayer {
+    pub start_radius: f32,
+    pub end_radius: f32,
+    pub half_angle: f32,
+    pub thickness: f32,
+    pub refraction: f32,
+    pub cell: f32,
+    pub color: Vec3,
+    /// Light of the plasma threads over life.
+    pub glow: Curve,
+    /// Mist behind the front over life.
+    pub vapor: Curve,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -379,6 +394,24 @@ impl VfxRecipe {
                             kind: BeamKind::ShockRing,
                         });
                     }
+                }
+                Emitter::PressureFront(l) => {
+                    // A blast slows as it spreads: radius grows with time to the power 2/5.
+                    let radius = l.start_radius + (l.end_radius - l.start_radius) * age.powf(0.4);
+                    out.beams.push(BeamFx3D {
+                        start: origin,
+                        end: origin + axis * radius,
+                        width: l.thickness,
+                        color: l.color,
+                        kind: BeamKind::PressureFront(PressureFront {
+                            half_angle: l.half_angle,
+                            age,
+                            refraction: l.refraction * gain * (1. - age).sqrt(),
+                            glow: l.glow.at(age) * gain,
+                            vapor: l.vapor.at(age) * gain,
+                            cell: l.cell,
+                        }),
+                    });
                 }
                 Emitter::VolumetricPlume(l) => {
                     let is_thruster = matches!(l.kind, PlumeKind::ThrusterPlume);

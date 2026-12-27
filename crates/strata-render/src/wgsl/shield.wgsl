@@ -40,6 +40,20 @@ fn casing_basis(angle: f32) -> mat3x3f {
     } else if kind==13 {
         let bound = distance(e.axis.xyz, origin)+3.*e.origin.w;
         w+=(right*v.pos.x+up*v.pos.y)*bound;
+    } else if kind==17 {
+        // The whole sphere the cap belongs to, seen from outside. From inside, the whole screen.
+        let to_eye = f.eye.xyz-origin;
+        let away = length(to_eye);
+        let reach = e.origin.w;
+        if away>reach*1.08 {
+            let n = to_eye/away;
+            let a = normalize(cross(n, select(vec3f(0, 1, 0), vec3f(1, 0, 0), abs(n.y)>0.95)));
+            let half_size = (away-reach)*reach/sqrt(away*away-reach*reach);
+            w+=n*reach+(a*v.pos.x+cross(a, n)*v.pos.y)*half_size;
+        } else {
+            let ahead = -vec3f(f.view[0].z, f.view[1].z, f.view[2].z);
+            w = f.eye.xyz+ahead+(right*v.pos.x+up*v.pos.y)*4.;
+        }
     } else if kind==16 {
         w+=vec3f(v.pos.x, 0., v.pos.y)*e.origin.w;
     } else if kind == 14 {

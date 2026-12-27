@@ -129,6 +129,7 @@ fn extent(recipe: &VfxRecipe, strength: f32) -> f32 {
             v.size.max_element() * v.size_over_life.0.iter().map(|k| k[1]).fold(0., f32::max)
         }
         Emitter::ShockRing(r) => r.end_radius,
+        Emitter::PressureFront(p) => p.end_radius,
         Emitter::BeamRibbon(b) => b.length * 0.5,
         _ => 0.5,
     });

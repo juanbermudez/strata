@@ -867,7 +867,7 @@ impl Graph {
 
         let mut fx = self.effects.lock().unwrap();
         effect_data(&mut fx, f, c);
-        let has_shockwave = fx.iter().any(|item| item[3][0] as u32 == 16);
+        let has_shockwave = fx.iter().any(bends_view);
         let bloom_levels = targets.bloom.mip_level_count();
 
         let cascades = compute_shadow_cascades(still, f.lighting);

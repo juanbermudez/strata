@@ -47,9 +47,9 @@ fn msaa_x4_on_three_formats_and_resolve_on_two() {
         if x4 && resolve { 4 } else { 1 }
     );
     assert_eq!(resolve_sample_count(&adapter, 1), 1);
-    for (preset, width, height, samples, reflections) in [
-        (QualityPreset::High, 2560, 1440, 4, true),
-        (QualityPreset::Smooth, 1600, 900, 1, false),
+    for (preset, width, height, samples, reflections, temporal_aa) in [
+        (QualityPreset::High, 2560, 1440, 4, true, false),
+        (QualityPreset::Smooth, 1600, 900, 1, false, true),
     ] {
         assert_eq!(
             preset.scale_config(),
@@ -59,7 +59,7 @@ fn msaa_x4_on_three_formats_and_resolve_on_two() {
                 scale_factor: 1.,
                 msaa_samples: samples,
                 planar_reflections: reflections,
-                temporal_aa: false,
+                temporal_aa,
             }
         );
     }

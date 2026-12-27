@@ -105,6 +105,120 @@ fn shock_ring(i: FxVary, e: Effect, opaque_z: f32) -> vec4f {
     return vec4f(vapor_col, vapor_alpha);
 }
 
+// Light bent by one wall of a thin shell of squeezed air. `b` is how far the ray passes from the
+// middle. The path through the shell is sqrt(R2-b2) - sqrt(r2-b2), and light bends by its slope.
+fn wall_bend(b: f32, outer: f32, inner: f32) -> f32 {
+    let soft = outer*outer*0.014;
+    let slope = b/sqrt(max(outer*outer-b*b, 0.)+soft);
+    if b >= inner { return -slope * (1. - smoothstep(inner, outer, b)); }
+    return b/sqrt(max(inner*inner-b*b, 0.)+soft) - slope;
+}
+
+// Threads of plasma across the sheet: staggered rows, each thread along the electric field.
+fn plasma_threads(n: vec3f, axis: vec3f, radius: f32, cell: f32, seed: f32) -> f32 {
+    let side = normalize(cross(axis, select(vec3f(0, 1, 0), vec3f(1, 0, 0), abs(axis.y)>0.95)));
+    let along = cross(side, axis);
+    let forward = max(dot(n, axis), 0.05);
+    let at = vec2f(atan2(dot(n, side), forward), asin(clamp(dot(n, along), -1., 1.)))*radius;
+    // Neighbouring rows sit half a gap apart, with every thread off its mark by its own amount.
+    let column = floor(at.x/cell);
+    let own = lattice_noise(vec3f(column*3.17, seed, 1.7));
+    let long = cell*(2.2+4.5*own);
+    let y = at.y/long+0.5*fract(column*0.5)*2.+own*5.;
+    let row = floor(y);
+    let wild = lattice_noise(vec3f(column*1.37+seed, row*2.71, seed*3.1)*1.9);
+    // A discharge steps from side to side. Small jogs on large ones, no two alike.
+    let run = vec3f(at.y/cell, column*5.3+row*2.1, seed);
+    let jog = (lattice_noise(run*vec3f(0.8, 1., 1.))-0.5)*0.75+(lattice_noise(run*vec3f(3.1, 1., 1.))-0.5)*0.34;
+    let x = fract(at.x/cell)-0.5+jog;
+    let blur = fwidth(at.x/cell);
+    let width = max(0.022, blur*0.55);
+    let taper = smoothstep(0., 0.3, fract(y))*(1.-smoothstep(0.55, 1., fract(y)));
+    // Few are bright, most are faint.
+    let power = pow(smoothstep(0.42, 0.9, wild), 2.4);
+    let line = exp(-x*x/(width*width))*0.022/width+0.055*exp(-x*x*14.);
+    return line*taper*power*7.;
+}
+
+fn pressure_front(i: FxVary, e: Effect, opaque_z: f32) -> FxSample {
+    let reach = e.origin.w;
+    let axis = e.axis.xyz;
+    let rim = e.axis.w;
+    let age = e.param.y;
+    let eye = f.eye.xyz-e.origin.xyz;
+    let rd = normalize(i.w-f.eye.xyz);
+    let mid = -dot(eye, rd);
+    let closest = eye+rd*mid;
+    let b2 = dot(closest, closest);
+    if b2 >= reach*reach { return FxSample(vec4f(0.), 0.); }
+    let half_chord = sqrt(reach*reach-b2);
+    let inner = max(reach-e.color.a, reach*0.5);
+    // Real fronts are never a clean ball. Wander the edge and let parts of it fade.
+    let edge = normalize(closest+axis*0.001);
+    let wander = lattice_fbm(edge*4.3+vec3f(e.origin.x, age*1.6, 0.))-0.5;
+    let bend = clamp(wall_bend(sqrt(b2)*(1.+0.045*wander), reach, inner), -2., 2.)
+        *smoothstep(-0.22, 0.16, wander+0.05);
+    var offset = vec3f(0.);
+    var shade = 0.;
+    var light = 0.;
+    var mist = 0.;
+    for (var wall = 0; wall < 2; wall++) {
+        let t = mid+select(half_chord, -half_chord, wall==0);
+        if t < 0.05 { continue; }
+        let p = eye+rd*t;
+        let n = p/reach;
+        let z = distance_z(f.eye.xyz+rd*t);
+        let seen = smoothstep(0., 0.35, opaque_z-z);
+        // The rim frays, because the beam that lights the sheet fades towards its edge.
+        let ragged = 0.10*(lattice_noise(n*7.+age*2.)-0.5);
+        let cap = smoothstep(rim, mix(rim, 1., 0.45), dot(n, axis)+ragged)*seen;
+        if cap <= 0. { continue; }
+        // Turbulence wrinkles the front as it ages.
+        let wrinkle = lattice_fbm(n*reach*1.1+vec3f(0., age*3., 0.))-0.5;
+        let push = (bend*0.55+wrinkle*(0.35+age))*cap;
+        offset += n*push;
+        shade += bend*cap;
+        if e.core.y > 0.001 {
+            var threads = 0.;
+            // New threads form nearer the source, one quarter wave at a time.
+            for (var layer = 0; layer < 3; layer++) {
+                let r = reach-f32(layer)*e.param.z;
+                let gap = r*r-b2;
+                if gap <= 0. { continue; }
+                let q = eye+rd*(mid+select(sqrt(gap), -sqrt(gap), wall==0));
+                threads += plasma_threads(q/r, axis, r, e.param.z, f32(layer)*7.3+e.origin.x)*(1.-0.27*f32(layer));
+            }
+            // The beam is strongest in its middle, and the air gives way in patches.
+            let beam = smoothstep(rim, 1., dot(n, axis));
+            let patches = smoothstep(0.50, 0.70, lattice_fbm(n*4.1+vec3f(e.origin.x, 0., reach))+0.13*beam);
+            light += (threads*0.8+0.012)*cap*patches*beam*(0.3+1.6*beam);
+        }
+        let graze = min(1./max(abs(dot(n, rd)), 0.22), 4.5);
+        mist += e.core.z*cap*graze*0.42*smoothstep(0.25, 0.8, lattice_fbm(n*reach*0.75+vec3f(3., age, 7.)));
+    }
+    // Seen from behind its own beam the sheet is thin and dim, and a pilot can look through it.
+    light *= mix(0.09, 1., smoothstep(reach*0.6, reach*1.15, length(eye)));
+    let glow = e.color.rgb*light*e.core.y;
+    let brightness = clamp(1.+shade*0.16*e.core.x, 0.55, 1.6);
+    let cover = clamp(mist, 0., 0.5);
+    let fog = f.horizon.rgb*0.75+f.sun.rgb*0.12;
+    let hot = clamp(light*e.core.y, 0., 1.);
+    if f.misc.x != 1.0 && f.stage3b.w > 0.5 {
+        let uv = i.pos.xy/max(f.viewport.xy, vec2f(1.));
+        let far = distance_z(f.eye.xyz+rd*max(mid, 1.));
+        let on_screen = vec2f(dot(offset, vec3f(f.view[0].x, f.view[1].x, f.view[2].x)),
+            -dot(offset, vec3f(f.view[0].y, f.view[1].y, f.view[2].y)));
+        let shift = on_screen*0.0075*e.core.x*clamp(18./max(far, 4.), 0.35, 1.6);
+        let behind = textureSampleLevel(planar, clamp_sampler, clamp(uv+shift, vec2f(0.002), vec2f(0.998)), 0.).rgb;
+        let strength = clamp((length(offset)*1.8+abs(shade))*e.core.x, 0., 1.);
+        let alpha = max(max(strength, cover), hot);
+        if alpha < 0.004 { return FxSample(vec4f(0.), 0.); }
+        return FxSample(vec4f(mix(behind*brightness, fog, cover)+glow/max(alpha, 0.05), alpha), hot);
+    }
+    let alpha = clamp(max(cover, hot), 0., 1.);
+    return FxSample(vec4f(mix(fog, glow, hot), alpha), hot);
+}
+
 fn effect_color(i: FxVary) -> Output {
     let pixel_width = fwidth(i.local.xy);
     let e = effects[i.index];
@@ -128,6 +242,10 @@ fn effect_color(i: FxVary) -> Output {
     } else if k==13 {
         c = shock_ring(i,e,scene_z);
         heat = 0.78;
+    } else if k==17 {
+        let front = pressure_front(i, e, scene_z);
+        if front.color.a < 0.004 { discard; }
+        return Output(front.color, vec4f(front.heat, FLEETING*step(0.25, front.heat), 0., front.color.a));
     } else if k==14 {
         let plume = thruster_plume(i, e, pixel_width);
         c = plume.color;

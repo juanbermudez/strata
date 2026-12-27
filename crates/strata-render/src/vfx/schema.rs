@@ -202,6 +202,22 @@ pub const LAYERS: &[LayerSpec] = &[
         example: r#"{"type": "shock_ring", "lifetime": 0.2, "count": 1, "spacing": 0, "start_radius": 0.2, "end_radius": 3.5, "thickness": 0.05, "color": [1.2, 1.1, 0.9], "drift_speed": 0}"#,
     },
     LayerSpec {
+        name: "pressure_front",
+        doc: "A curved sheet of air that lights up with plasma threads, then bursts outward along the effect direction and bends the view. Repeat it at falling radii for a train of pulses.",
+        fields: &[
+            field("start_radius", Number, "m", [0.01, 500.], [1., 20.], None, "Distance from the origin where the air breaks down."),
+            field("end_radius", Number, "m", [0.01, 500.], [2., 30.], None, "Distance the front reaches."),
+            field("half_angle", Number, "rad", [0.05, 3.1], [0.4, 1.2], None, "From the middle of the sheet to its rim."),
+            field("thickness", Number, "m", [0.01, 20.], [0.2, 1.5], None, "Depth of the squeezed air."),
+            field("refraction", Number, "x", [0., 20.], [0.3, 2.], None, "How strongly it bends the view."),
+            field("cell", Number, "m", [0.01, 20.], [0.1, 0.6], None, "Gap between plasma threads. Real ones sit a quarter wavelength apart."),
+            field("color", Color, "HDR", [0., 100.], [0., 8.], None, "Light of the threads."),
+            field("glow", Curve, "", [0., 10.], [0., 1.], None, "Thread brightness over life. Keep it to the first tenth."),
+            field("vapor", Curve, "", [0., 1.], [0., 0.5], None, "Mist behind the front over life."),
+        ],
+        example: r#"{"type": "pressure_front", "lifetime": 0.3, "start_radius": 6, "end_radius": 10, "half_angle": 1, "thickness": 0.6, "refraction": 1, "cell": 0.25, "color": [2.2, 1.6, 5], "glow": [[0, 1], [0.12, 0]], "vapor": [[0, 0], [0.3, 0.3], [1, 0]]}"#,
+    },
+    LayerSpec {
         name: "volumetric_plume",
         doc: "A cluster of camera-facing sprites placed by formula. Use kind shock_disc or heat_haze for heat distortion, thruster_plume for a jet and muzzle_flare for a gun. Prefer particles for smoke, fire and dust.",
         fields: &[
