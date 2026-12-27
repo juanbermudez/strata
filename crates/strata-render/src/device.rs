@@ -28,6 +28,8 @@ pub struct RenderScaleConfig {
     pub scale_factor: f32,
     pub msaa_samples: u32,
     pub planar_reflections: bool,
+    /// Blend each frame with the ones before it. Needs `msaa_samples` of 1 and frames in order.
+    pub temporal_aa: bool,
 }
 
 impl Default for RenderScaleConfig {
@@ -38,6 +40,7 @@ impl Default for RenderScaleConfig {
             scale_factor: 1.0,
             msaa_samples: 1,
             planar_reflections: false,
+            temporal_aa: false,
         }
     }
 }
@@ -367,6 +370,7 @@ impl WgpuRenderer {
     }
     pub fn set_render_scale_config(&mut self, cfg: RenderScaleConfig) {
         self.scale_config = cfg;
+        self.graph.temporal_aa = cfg.temporal_aa;
         let samples = resolve_sample_count(&self.physical, cfg.msaa_samples);
         if self.graph.samples != samples {
             self.graph.set_samples(&self.device, samples);
@@ -432,7 +436,8 @@ impl WgpuRenderer {
         let (d, q) = request_device(&physical, self.options).await?;
         let lost = on_loss(&d);
         let samples = resolve_sample_count(&physical, self.scale_config.msaa_samples);
-        let graph = self.graph.restore(&d, &q, samples)?;
+        let mut graph = self.graph.restore(&d, &q, samples)?;
+        graph.temporal_aa = self.scale_config.temporal_aa;
         let targets = GraphAllocations::new(&self.allocations);
         let pipeline = make_pipeline(&d, FORMAT);
         if let Some(s) = self.surface.as_mut() {

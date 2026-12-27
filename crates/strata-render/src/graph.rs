@@ -4,6 +4,7 @@ mod imprint;
 pub(crate) mod ledger;
 mod passes;
 mod resources;
+mod temporal;
 pub(crate) mod ui_sdf;
 use crate::{
     geometry::{MeshBuilder, Vertex44B},
@@ -717,6 +718,9 @@ pub(crate) struct Graph {
     exposure_state: Mutex<ExposureState>,
     environment: Mutex<Environment>,
     targets: Mutex<Option<Targets>>,
+    temporal: Mutex<Option<temporal::Temporal>>,
+    /// Blend each frame with the ones before it. Only for scenes drawn with one sample.
+    pub temporal_aa: bool,
     lattice: g::TextureView,
     sky_cloud: g::BindGroup,
     dummy_depth: g::TextureView,
@@ -896,6 +900,8 @@ impl Graph {
             exposure_state: Mutex::new(ExposureState::default()),
             environment: Mutex::new(Environment::new(d)),
             targets: Mutex::new(None),
+            temporal: Mutex::new(None),
+            temporal_aa: false,
             lattice,
             sky_cloud,
             dummy_depth,
@@ -1269,7 +1275,7 @@ impl Uniform {
                 grade.sharpen,
                 (grade != GradeParams::default()) as u32 as f32,
             ],
-            shadow_tint: Vec3::from(grade.shadow_tint).extend(0.).into(),
+            shadow_tint: Vec3::from(grade.shadow_tint).extend(grade.grain.clamp(0., 1.)).into(),
             highlight_tint: Vec3::from(grade.highlight_tint).extend(0.).into(),
             canopy: [
                 f.lighting.canopy.saturation,

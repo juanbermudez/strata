@@ -59,6 +59,7 @@ fn msaa_x4_on_three_formats_and_resolve_on_two() {
                 scale_factor: 1.,
                 msaa_samples: samples,
                 planar_reflections: reflections,
+                temporal_aa: false,
             }
         );
     }

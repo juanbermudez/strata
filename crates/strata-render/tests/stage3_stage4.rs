@@ -1564,6 +1564,7 @@ fn spatial_media_natural_surfaces_and_hdr_grade() {
             contrast: 1.18,
             saturation: 0.6,
             sharpen: 0.6,
+            grain: 0.,
             shadow_tint: [0.85, 0.93, 1.1],
             highlight_tint: [1.1, 1., 0.85],
         };

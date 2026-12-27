@@ -324,6 +324,7 @@ fn adapted(day: vec3f) -> vec3f {
     }
     if alpha < 0.004 { discard; }
     if f.optics.x < 1.5 { radiance = radiance * i.clear + i.haze; }
+    let fleeting = select(FLEETING, 0., soft_sprite(sprite));
     // Premultiplied, so hot gas and sparks add light over whatever they cover.
-    return Output(vec4f(radiance * alpha, alpha), vec4f(heat * alpha, 0., 0., alpha));
+    return Output(vec4f(radiance * alpha, alpha), vec4f(heat * alpha, fleeting * alpha, 0., alpha));
 }

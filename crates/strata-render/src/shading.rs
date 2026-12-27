@@ -59,6 +59,7 @@ pub const POST: &str = concat!(
     include_str!("wgsl/frame.wgsl"),
     include_str!("wgsl/post_optics.wgsl")
 );
+pub const TEMPORAL: &str = include_str!("wgsl/temporal.wgsl");
 pub const IBL: &str = concat!(
     include_str!("wgsl/frame.wgsl"),
     include_str!("wgsl/ibl.wgsl")
@@ -188,7 +189,6 @@ pub struct LegacyPipelineStateRow {
 
 const ALL: g::ColorWrites = g::ColorWrites::ALL;
 const OFF: g::ColorWrites = g::ColorWrites::empty();
-const RED: g::ColorWrites = g::ColorWrites::RED;
 const NO_BIAS: g::DepthBiasState = g::DepthBiasState {
     constant: 0,
     slope_scale: 0.,
@@ -215,7 +215,6 @@ fn infer_legacy_state(
         (0, _) => &[],
         (1, _) => &[ALL],
         (_, Some("volumetric_upsample")) => &[ALL, OFF],
-        (_, Some("fx" | "cone_volume")) => &[ALL, RED],
         _ => &[ALL, ALL],
     };
     let depth_compare = depth.map(|write| match fragment {
@@ -358,7 +357,7 @@ pub fn legacy_pipeline_state_table() -> &'static [LegacyPipelineStateRow] {
         ..SKY
     };
     const FX: LegacyPipelineState = LegacyPipelineState {
-        color_masks: &[ALL, RED],
+        color_masks: &[ALL, ALL],
         ..CANOPY
     };
     const CONE: LegacyPipelineState = LegacyPipelineState {

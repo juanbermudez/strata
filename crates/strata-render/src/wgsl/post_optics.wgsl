@@ -229,7 +229,8 @@ fn filtered(uv: vec2f) -> vec3f {
     let hi = max(m, max(max(n, s), max(w, e)));
     let lo = min(m, min(min(n, s), min(w, e)));
     let contrast = hi-lo;
-    if contrast<max(0.0312, hi*0.125) {
+    let already_smooth = f.highlight_tint.w > 0.5;
+    if already_smooth || contrast<max(0.0312, hi*0.125) {
         return cas(m_rgb, n_rgb, s_rgb, w_rgb, e_rgb);
     }
     let nw = edge_luma(uv-dx-dy);
@@ -294,6 +295,23 @@ fn filtered(uv: vec2f) -> vec3f {
     return vec4f(kawase_bloom * f.lens.y + streak * anamorphic_tint * f.lens.z * 0.65, 1.0);
 }
 
+// Film grain. New every frame, strongest in the middle tones and gone in pure black and white.
+fn grained(c: vec3f, px: vec2f) -> vec3f {
+    let amount = f.shadow_tint.w;
+    if amount <= 0. { return c; }
+    let tick = u32(f.eye.w * 24.);
+    var h = vec3u(u32(px.x), u32(px.y), tick) * vec3u(1597334677u, 3812015801u, 2798796415u);
+    var n = (h.x ^ h.y ^ h.z) * 1597334677u;
+    n = (n ^ (n >> 15u)) * 2246822519u;
+    let a = f32((n ^ (n >> 13u)) & 0xffffu) / 65535.;
+    n = n * 3266489917u + 668265263u;
+    let b = f32((n ^ (n >> 16u)) & 0xffffu) / 65535.;
+    // Worked out as the eye sees brightness, not as light adds up.
+    let v = sqrt(clamp(luma(c), 0., 1.));
+    let seen = max(v + (a + b - 1.) * amount * 0.16 * (0.35 + 2.6 * v * (1. - v)), 0.);
+    return c * min(seen * seen / max(v * v, 1e-4), 4.);
+}
+
 @fragment fn post(i: Screen) -> @location(0) vec4f {
     let uv = i.uv;
     if f.extra.y > 0.5 {
@@ -320,7 +338,7 @@ fn filtered(uv: vec2f) -> vec3f {
             c = max(mix(vec3f(y), c, f.grade.y), vec3f(0.)) * (pivot / y);
             c *= mix(f.shadow_tint.rgb, f.highlight_tint.rgb, smoothstep(-2., 2., log2(y/0.18)));
         }
-        return vec4f(tonemap_filmic(c) * vignette, 1.0);
+        return vec4f(grained(tonemap_filmic(c) * vignette, i.pos.xy), 1.0);
     }
 
     let log_luma = textureSampleLevel(bloom, linear, uv, last_mip).a;

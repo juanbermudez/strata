@@ -115,7 +115,7 @@ fn effect_color(i: FxVary) -> Output {
     let z = distance_z(i.w);
     if k==8 || k==12 {
         let rain = rain_streak(i,e);
-        return output(rain.rgb,0.11,z,rain.a);
+        return Output(rain, vec4f(0.11, FLEETING, 0., rain.a));
     }
     let uv = i.pos.xy/f.viewport.xy;
     let scene_z = textureSampleLevel(depths, clamp_sampler, uv, 0.0).g;
@@ -150,7 +150,8 @@ fn effect_color(i: FxVary) -> Output {
     if c.a<0.003 {
         discard;
     }
-    return output(c.rgb, heat, z, c.a);
+    let fleeting = k >= 6 && k < 13;
+    return Output(c, vec4f(heat, select(0., FLEETING, fleeting), 0., c.a));
 }
 
 @fragment fn fx(i: FxVary) -> Output {
