@@ -4,6 +4,7 @@ mod imprint;
 pub(crate) mod ledger;
 mod passes;
 mod resources;
+mod temporal;
 pub(crate) mod ui_sdf;
 use crate::{
     geometry::{MeshBuilder, Vertex44B},
@@ -717,6 +718,9 @@ pub(crate) struct Graph {
     exposure_state: Mutex<ExposureState>,
     environment: Mutex<Environment>,
     targets: Mutex<Option<Targets>>,
+    temporal: Mutex<Option<temporal::Temporal>>,
+    /// Blend each frame with the ones before it. Only for scenes drawn with one sample.
+    pub temporal_aa: bool,
     lattice: g::TextureView,
     sky_cloud: g::BindGroup,
     dummy_depth: g::TextureView,
@@ -896,6 +900,8 @@ impl Graph {
             exposure_state: Mutex::new(ExposureState::default()),
             environment: Mutex::new(Environment::new(d)),
             targets: Mutex::new(None),
+            temporal: Mutex::new(None),
+            temporal_aa: false,
             lattice,
             sky_cloud,
             dummy_depth,
@@ -1270,7 +1276,7 @@ impl Uniform {
                 grade.sharpen,
                 (grade != GradeParams::default()) as u32 as f32,
             ],
-            shadow_tint: Vec3::from(grade.shadow_tint).extend(0.).into(),
+            shadow_tint: Vec3::from(grade.shadow_tint).extend(grade.grain.clamp(0., 1.)).into(),
             highlight_tint: Vec3::from(grade.highlight_tint).extend(0.).into(),
             canopy: [
                 f.lighting.canopy.saturation,
@@ -1408,7 +1414,7 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
                 match s.kind {
                     ParticleKind::ThrusterPlume => 14.,
                     ParticleKind::MuzzleFlare => 15.,
-                    ParticleKind::ShockDisc => 16.,
+                    ParticleKind::ShockDisc => HEAT_HAZE,
                     k => 2. + k as u32 as f32,
                 },
                 s.age,
@@ -1424,6 +1430,16 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
         ]);
     }
     for s in f.fx_beams {
+        if let BeamKind::PressureFront(p) = s.kind {
+            a.push([
+                s.start.extend((s.end - s.start).length()).into(),
+                (s.end - s.start).normalize_or(Vec3::Y).extend(p.half_angle.cos()).into(),
+                s.color.extend(s.width).into(),
+                [PRESSURE_FRONT, p.age, p.cell, 0.],
+                [p.refraction, p.glow, p.vapor, 0.],
+            ]);
+            continue;
+        }
         let defaults = |tag| (tag, Vec3::ONE, 1., f.sky.time * 18.);
         let (tag, core, fraction, phase) = match s.kind {
             BeamKind::Tracer => defaults(9.),
@@ -1432,6 +1448,7 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
             BeamKind::SparkArc { bend } => (11., bend, 0., 0.),
             BeamKind::Rain => defaults(12.),
             BeamKind::ShockRing => defaults(13.),
+            BeamKind::PressureFront(_) => continue,
             BeamKind::LayeredPlasma {
                 core_color,
                 core_fraction,
@@ -1480,10 +1497,17 @@ fn effect_data(a: &mut Vec<EffectRaw>, f: &FramePacket, c: CameraDesc) {
     a.sort_by(|a, b| effect_depth(b, c).total_cmp(&effect_depth(a, c)));
 }
 
+const HEAT_HAZE: f32 = 16.;
+const PRESSURE_FRONT: f32 = 17.;
+/// Whether the effect bends a copy of the scene behind it.
+fn bends_view(e: &EffectRaw) -> bool {
+    matches!(e[3][0], HEAT_HAZE | PRESSURE_FRONT)
+}
+
 /// View depth to sort by. Heat haze bends a copy of the opaque scene, so it goes first or
 /// it would paint over every other effect.
 fn effect_depth(e: &EffectRaw, c: CameraDesc) -> f32 {
-    if e[3][0] == 16. {
+    if bends_view(e) {
         return f32::INFINITY;
     }
     -c.view.transform_point3(Vec3::from_slice(&e[0])).z

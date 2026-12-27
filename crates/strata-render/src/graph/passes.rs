@@ -806,6 +806,15 @@ impl Graph {
         }
         let targets: &Targets = targets;
 
+        let still = c;
+        let mut temporal = self.temporal.lock().unwrap();
+        if self.temporal_aa && self.samples == 1 && !f.debug_albedo {
+            temporal.get_or_insert_with(|| temporal::Temporal::new(d));
+        } else {
+            *temporal = None;
+        }
+        let c = temporal.as_ref().map_or(c, |t| t.aim(c, scene_size));
+
         let mut env = self.environment.lock().unwrap();
         let mut counts = Counts::default();
         let dummy = &self.textures[0].view;
@@ -858,10 +867,10 @@ impl Graph {
 
         let mut fx = self.effects.lock().unwrap();
         effect_data(&mut fx, f, c);
-        let has_shockwave = fx.iter().any(|item| item[3][0] as u32 == 16);
+        let has_shockwave = fx.iter().any(bends_view);
         let bloom_levels = targets.bloom.mip_level_count();
 
-        let cascades = compute_shadow_cascades(c, f.lighting);
+        let cascades = compute_shadow_cascades(still, f.lighting);
         let ibl_uniform = Uniform::new(
             f,
             c,
@@ -891,6 +900,8 @@ impl Graph {
         );
         let local_volumes = f.optics.volumetric_fog > 0.001
             && (!f.lights.is_empty() || uniform.spot.color_int[3] > 0.);
+        // The cabin is drawn after the frames are blended, so its edges still need the filter.
+        uniform.highlight_tint[3] = f32::from(temporal.is_some() && f.cockpit.is_none());
         uniform.media_ambient = (env.ambient_dc * uniform.landscape[2])
             .extend(f32::from(local_volumes))
             .into();
@@ -1513,6 +1524,10 @@ impl Graph {
                 p.set_bind_group(3, &comp_grp, &[]);
                 counts.simple(&mut p, 3);
             }
+        }
+
+        if let Some(t) = temporal.as_mut() {
+            t.resolve(d, q, e, f, still, &targets.main, &surfaces, &self.clamp, &mut counts);
         }
 
         let cabin_groups = if let Some(cabin) = &f.cockpit {

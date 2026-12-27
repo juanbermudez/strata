@@ -136,6 +136,8 @@ pub struct GradeParams {
     pub contrast: f32,
     pub saturation: f32,
     pub sharpen: f32,
+    /// Film grain, from none to heavy (`0..=1`).
+    pub grain: f32,
     pub shadow_tint: [f32; 3],
     pub highlight_tint: [f32; 3],
 }
@@ -145,6 +147,7 @@ impl Default for GradeParams {
             contrast: 1.,
             saturation: 1.,
             sharpen: 0.,
+            grain: 0.,
             shadow_tint: [1.; 3],
             highlight_tint: [1.; 3],
         }

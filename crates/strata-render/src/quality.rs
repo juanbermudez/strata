@@ -19,6 +19,7 @@ impl QualityPreset {
                 scale_factor: 1.0,
                 msaa_samples: 4,
                 planar_reflections: true,
+                temporal_aa: false,
             },
             Self::Smooth => RenderScaleConfig {
                 max_internal_width: 1600,
@@ -26,6 +27,7 @@ impl QualityPreset {
                 scale_factor: 1.0,
                 msaa_samples: 1,
                 planar_reflections: false,
+                temporal_aa: true,
             },
         }
     }

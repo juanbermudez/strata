@@ -83,6 +83,23 @@ pub struct SpotlightDesc {
     /// Hotspot to outer radius ratio. Nonpositive values select 0.40.
     pub inner_cone_ratio: f32,
 }
+/// A cap of a sphere around `BeamFx3D::start`, facing `end`, which lies on its middle. The beam's
+/// width is the depth of the squeezed air behind the front.
+#[derive(Clone, Copy, Debug)]
+pub struct PressureFront {
+    /// Radians from the middle of the cap to its rim.
+    pub half_angle: f32,
+    /// Life so far, `0..=1`.
+    pub age: f32,
+    /// How strongly the front bends the view behind it.
+    pub refraction: f32,
+    /// Light of the plasma threads.
+    pub glow: f32,
+    /// Mist condensing in the thin air behind the front.
+    pub vapor: f32,
+    /// Distance between threads. A quarter of the wavelength that lit them.
+    pub cell: f32,
+}
 #[derive(Clone, Copy, Debug)]
 pub enum BeamKind {
     Tracer,
@@ -90,6 +107,8 @@ pub enum BeamKind {
     Spark,
     Rain,
     ShockRing,
+    /// A curved sheet of air that breaks down into plasma threads and bursts outward.
+    PressureFront(PressureFront),
     /// Offset of the curved streak midpoint from the straight chord.
     SparkArc {
         bend: Vec3,

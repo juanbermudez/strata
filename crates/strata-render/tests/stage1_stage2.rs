@@ -80,6 +80,7 @@ fn retina_scale_upscaling_preserves_native_ui_sharpness_and_msaa_modes() {
         scale_factor: 1.0,
         msaa_samples: 1,
         planar_reflections: false,
+        temporal_aa: false,
     });
 
     let mat = gpu
@@ -208,6 +209,7 @@ fn retina_scale_upscaling_preserves_native_ui_sharpness_and_msaa_modes() {
         scale_factor: 1.0,
         msaa_samples: 4,
         planar_reflections: true,
+        temporal_aa: false,
     });
     let _ = gpu
         .validated(|g| g.render_offscreen_rgba(&frame, 320, 200))

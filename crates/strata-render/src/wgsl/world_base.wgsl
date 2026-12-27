@@ -125,6 +125,10 @@ struct Output {
     @location(1) aux: vec4f
 }
 
+// Small things that cross the screen write this as their reflection weight. They reflect nothing,
+// and the blend with earlier frames must show them as they are now.
+const FLEETING = -1.;
+
 fn distance_z(world: vec3f) -> f32 {
     return -(f.view*vec4f(world, 1)).z;
 }
