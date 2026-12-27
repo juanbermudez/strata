@@ -2390,3 +2390,47 @@ mod environment_regressions {
         );
     }
 }
+
+#[test]
+fn a_mesh_can_let_a_simpler_one_cast_its_shadow() {
+    let mut gpu = WgpuRenderer::open().unwrap();
+    let gray = gpu
+        .register_material(MaterialDesc {
+            color: [0.55, 0.55, 0.55, 1.],
+            metallic: 0.,
+            roughness: 0.8,
+            ..Default::default()
+        })
+        .unwrap();
+    let slab = |half: f32| {
+        let mut m = MeshBuilder::default();
+        m.add_beveled_box(Vec3::splat(half), 0.02 * half);
+        m
+    };
+    let mesh = gpu.register_mesh(slab(1.), gray).unwrap();
+    let speck = gpu.register_mesh(slab(0.001), gray).unwrap();
+    // A wall, and a box held off it in the light that rakes past the camera.
+    let poses = [
+        pose(Mat4::from_translation(-0.2 * Vec3::Z) * Mat4::from_scale(Vec3::new(5., 4., 0.2))),
+        pose(Mat4::from_translation(Vec3::new(-2., 0., 2.5)) * Mat4::from_scale(Vec3::splat(0.6))),
+    ];
+    let cam = CameraDesc::perspective(Vec3::Z * 7., Vec3::ZERO, 0.8, 1.5, 0.1, 30.);
+    let mut f = FramePacket::scene(cam);
+    let ranges = [(mesh, 0, 1), (mesh, 1, 1)];
+    f.poses = &poses;
+    f.mesh_ranges = &ranges;
+    f.lighting.direction = Vec3::new(-4., 0., 5.);
+    f.lighting.sun = Vec3::splat(3.);
+    f.optics.gtao_strength = 0.;
+    f.optics.ssr_strength = 0.;
+    let center = |gpu: &WgpuRenderer| {
+        let pixels = gpu.render_offscreen_rgba(&f, 240, 160).unwrap();
+        region_luma(&pixels, 240, 116, 76, 124, 84)
+    };
+    let own = center(&gpu);
+    gpu.set_shadow_mesh(mesh, Some(speck)).unwrap();
+    let gone = center(&gpu);
+    assert!(gone > own + 30., "own shadow={own}, a speck's={gone}");
+    gpu.set_shadow_mesh(mesh, None).unwrap();
+    assert!((center(&gpu) - own).abs() < 1.);
+}

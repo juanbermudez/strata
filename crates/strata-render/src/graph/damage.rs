@@ -270,8 +270,14 @@ impl DamageCache {
                     self.0.swap_remove(index)
                 } else {
                     let shape = deform(&src, &stamps)
-                        .map(|b| mesh_buffer(d, b, base.material).map(Arc::new))
-                        .transpose()?;
+                        .map(|b| mesh_buffer(d, b, base.material))
+                        .transpose()?
+                        .map(|m| {
+                            Arc::new(Mesh {
+                                shadow: base.shadow,
+                                ..m
+                            })
+                        });
                     Entry {
                         source: h,
                         stamps,

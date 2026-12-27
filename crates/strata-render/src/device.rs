@@ -728,6 +728,16 @@ impl WgpuRenderer {
     ) -> Result<MeshHandle, String> {
         self.graph.register_mesh(&self.device, mesh, material)
     }
+    /// Let `stand_in` cast the shadow of `mesh`, in the same place and at the same size. A shadow map
+    /// is too coarse to show fine detail, and draws every mesh once for each of its parts. The
+    /// stand-in should not reach outside the mesh, or the mesh falls into its shadow. `None` undoes it.
+    pub fn set_shadow_mesh(
+        &mut self,
+        mesh: MeshHandle,
+        stand_in: Option<MeshHandle>,
+    ) -> Result<(), String> {
+        self.graph.set_shadow_mesh(mesh, stand_in)
+    }
     /// Fit a new contact to the first rendered face along the incoming direction
     /// within 2.5 m of a collision proxy. Returns the incidence cosine and stores
     /// a part-local dent or rake. Call once after preparing the visible instances.

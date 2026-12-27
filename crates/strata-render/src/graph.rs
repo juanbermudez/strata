@@ -1008,6 +1008,7 @@ impl Graph {
         for m in &self.meshes {
             let h = g.register_mesh(d, m.source.lock().unwrap().clone(), m.material)?;
             *g.meshes[h.0].revision.get_mut().unwrap() = *m.revision.lock().unwrap();
+            g.meshes[h.0].shadow = m.shadow;
             if let Some((layers, variation)) = m.terrain_layers_desc {
                 g.set_terrain_layers(d, q, h, Some(layers), variation)?;
             }

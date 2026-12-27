@@ -1017,7 +1017,9 @@ impl Graph {
         let shadow_ranges = || {
             surfaces
                 .iter()
-                .copied()
+                .map(|&(mesh, first, n)| {
+                    (mesh.shadow.map_or(mesh, |by| &self.meshes[by.0]), first, n)
+                })
                 .filter(|(mesh, _, _)| casts_shadow(mesh))
         };
         let spot_frame = (uniform.spot.params[3] > 0.).then(|| {

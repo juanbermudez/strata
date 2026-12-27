@@ -13,6 +13,8 @@ pub(super) struct Mesh {
     pub ib: g::Buffer,
     pub count: u32,
     pub material: MaterialHandle,
+    /// What casts this mesh's shadow for it.
+    pub shadow: Option<MeshHandle>,
     pub source: Mutex<MeshBuilder>,
     pub(super) imprint: Mutex<Option<std::sync::Arc<imprint::ImprintMesh>>>,
     pub(super) revision: Mutex<Option<u64>>,
@@ -617,6 +619,7 @@ pub(super) fn mesh_buffer(
         ib,
         count: mesh.indices.len() as u32,
         material,
+        shadow: None,
         source: Mutex::new(mesh),
         imprint: Mutex::new(None),
         revision: Mutex::new(None),
@@ -1828,6 +1831,18 @@ impl Graph {
         let id = MeshHandle(self.meshes.len());
         self.meshes.push(m);
         Ok(id)
+    }
+
+    pub(crate) fn set_shadow_mesh(
+        &mut self,
+        mesh: MeshHandle,
+        stand_in: Option<MeshHandle>,
+    ) -> Result<(), String> {
+        if stand_in.is_some_and(|by| by.0 >= self.meshes.len()) {
+            return Err("unknown shadow mesh".into());
+        }
+        self.meshes.get_mut(mesh.0).ok_or("unknown mesh")?.shadow = stand_in;
+        Ok(())
     }
 
     pub(crate) fn update_vertices(
