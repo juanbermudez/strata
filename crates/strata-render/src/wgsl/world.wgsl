@@ -1,3 +1,12 @@
+// The surface a tool, a die or a mould left. Sizes are in metres on the part.
+struct Finish {
+    color: vec4f, // linear RGB, roughness
+    marks: vec4f, // tool mark spacing and slope, skin size and slope
+    cover: vec4f, // metallic, paint, dirt, wear
+    stain: vec4f, // linear RGB, reach (negative: the colors of heated steel)
+    topcoat: vec4f, // linear RGB, roughness (zero: the material's own maps)
+}
+
 struct Mat {
     color: vec4f,
     factors: vec4f,
@@ -19,7 +28,8 @@ struct Mat {
     coat_primer: vec4f,       // linear RGB, edge wear in metres
     coat_metal: vec4f,        // linear RGB, roughness
     coat_dust: vec4f,         // linear RGB, amount
-    coat_mix: vec4f,          // detail tiles per metre, chips, grime
+    coat_mix: vec4f,          // detail tiles per metre, chips, grime, number of finishes
+    finishes: array<Finish, 32>,
 }
 
 @group(1) @binding(0) var<uniform> mat: Mat;

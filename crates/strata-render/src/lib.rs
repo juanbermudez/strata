@@ -281,6 +281,89 @@ pub struct MaterialDesc {
     pub no_shadow: bool,
     /// Paint over primer over metal, worn at the edges `MeshBuilder::mark_edges` found.
     pub coat: Option<CoatDesc>,
+    /// The ways this material's surfaces were made, up to `MAX_FINISHES`. Needs a `coat`. A vertex
+    /// picks one by its place in the list, see `Vertex44B::made`.
+    pub finishes: &'static [FinishDesc],
+}
+pub const MAX_FINISHES: usize = 32;
+/// The surface a tool, a die or a mould left. One material holds several, so that one part can show
+/// a rough forging, a turned face and a rubber seal in a single draw. Sizes are in metres on the
+/// part itself and colors are linear.
+///
+/// Where the finish has no paint, the UVs are metres too: X runs along the tool marks, Y across them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FinishDesc {
+    /// The bare surface under any paint.
+    pub color: [f32; 3],
+    pub roughness: f32,
+    pub metallic: f32,
+    /// How much of the material's paint lies over it, from bare to painted (`0..=1`).
+    pub paint: f32,
+    /// Paint of one color and roughness instead of the material's own maps.
+    pub topcoat: Option<([f32; 3], f32)>,
+    /// How much of the coat's dirt and dust it holds (`0..=1`).
+    pub dirt: f32,
+    /// How far its edges are rubbed back, over what the coat allows (`0..=4`). Bare metal wears back a
+    /// tenth as far as paint and shows the coat's bright metal. Anything else shows its own `color`.
+    pub wear: f32,
+    /// Distance between tool marks and how steep they are, as a slope. Too fine to see, they still
+    /// stretch every highlight across themselves.
+    pub marks: [f32; 2],
+    /// Size of the lumps of a cast, forged or moulded skin and how steep they are.
+    pub skin: [f32; 2],
+    pub stain: Stain,
+}
+/// A mark that fades with the distance from where UV.y is zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Stain {
+    #[default]
+    None,
+    /// This color, gone after so many metres.
+    Color([f32; 3], f32),
+    /// The straw, purple and blue that heat leaves on steel, gone after so many metres.
+    Temper(f32),
+}
+impl FinishDesc {
+    /// Bare, clean and smooth.
+    pub const PLAIN: Self = Self {
+        color: [0.27, 0.262, 0.25],
+        roughness: 0.5,
+        metallic: 1.,
+        paint: 0.,
+        topcoat: None,
+        dirt: 0.,
+        wear: 0.,
+        marks: [0.; 2],
+        skin: [0.; 2],
+        stain: Stain::None,
+    };
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let unit = |v: f32| (0. ..=1.).contains(&v);
+        let stain = match self.stain {
+            Stain::None => [0.; 4],
+            Stain::Color([r, g, b], reach) => [r, g, b, reach],
+            Stain::Temper(reach) => [0., 0., 0., reach],
+        };
+        let (paint, sheen) = self.topcoat.unwrap_or(([0.; 3], 1.));
+        if sheen <= 0. {
+            return Err("a topcoat needs some roughness".into());
+        }
+        if !self.color.into_iter().chain(stain[..3].iter().copied()).chain(paint).chain([sheen]).all(unit)
+            || ![self.roughness, self.metallic, self.paint, self.dirt].into_iter().all(unit)
+            || !(0. ..=4.).contains(&self.wear)
+        {
+            return Err("finish colors and amounts must be in [0, 1], and wear in [0, 4]".into());
+        }
+        let sizes = [self.marks[0], self.marks[1], self.skin[0], self.skin[1], stain[3]];
+        if !sizes.into_iter().all(|v| v.is_finite() && v >= 0.)
+            || (self.marks[1] > 0. && self.marks[0] <= 0.)
+            || (self.skin[1] > 0. && self.skin[0] <= 0.)
+        {
+            return Err("finish sizes must be positive metres".into());
+        }
+        Ok(())
+    }
 }
 /// Layers of a painted metal surface. Every size is in metres on the part itself, so a small part
 /// and a large one show the same grain. Colors are linear.
@@ -349,6 +432,7 @@ impl Default for MaterialDesc {
             alpha_cutoff: 0.,
             no_shadow: false,
             coat: None,
+            finishes: &[],
         }
     }
 }

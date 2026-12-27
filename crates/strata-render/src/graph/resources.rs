@@ -121,8 +121,40 @@ pub(super) struct Mat {
     coat_metal: [f32; 4],
     /// Dust RGB and amount.
     coat_dust: [f32; 4],
-    /// Detail tiles per metre (0 without a coat), chips, grime.
+    /// Detail tiles per metre (0 without a coat), chips, grime, number of finishes.
     coat_mix: [f32; 4],
+    finishes: [Finish; crate::MAX_FINISHES],
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct Finish {
+    /// Linear RGB and roughness.
+    color: [f32; 4],
+    /// Tool mark spacing and slope, skin size and slope.
+    marks: [f32; 4],
+    /// Metallic, paint, dirt, wear.
+    cover: [f32; 4],
+    /// Linear RGB and reach in metres. A negative reach shows the colors of heated steel.
+    stain: [f32; 4],
+    /// Linear RGB and roughness of a paint of its own. No roughness means the material's maps.
+    topcoat: [f32; 4],
+}
+
+impl From<&crate::FinishDesc> for Finish {
+    fn from(f: &crate::FinishDesc) -> Self {
+        Self {
+            color: Vec3::from(f.color).extend(f.roughness).into(),
+            marks: [f.marks[0], f.marks[1], f.skin[0], f.skin[1]],
+            cover: [f.metallic, f.paint, f.dirt, f.wear],
+            stain: match f.stain {
+                crate::Stain::None => [0.; 4],
+                crate::Stain::Color(rgb, reach) => Vec3::from(rgb).extend(reach).into(),
+                crate::Stain::Temper(reach) => [0., 0., 0., -reach],
+            },
+            topcoat: f.topcoat.map_or([0.; 4], |(rgb, rough)| Vec3::from(rgb).extend(rough).into()),
+        }
+    }
 }
 
 impl Mat {
@@ -1674,9 +1706,13 @@ impl Graph {
                 Vec3::from(c.primer).extend(c.edge_m).into(),
                 Vec3::from(c.metal).extend(c.metal_roughness).into(),
                 Vec3::from(c.dust).extend(c.dust_amount).into(),
-                [1. / c.detail_m, c.chips, c.grime, 0.],
+                [1. / c.detail_m, c.chips, c.grime, desc.finishes.len() as f32],
             ]
         });
+        let mut finishes = [Finish::default(); crate::MAX_FINISHES];
+        for (slot, finish) in finishes.iter_mut().zip(desc.finishes) {
+            *slot = finish.into();
+        }
         Mat {
             color: desc.color,
             factors: [
@@ -1716,6 +1752,7 @@ impl Graph {
             coat_metal: coat[1],
             coat_dust: coat[2],
             coat_mix: coat[3],
+            finishes,
         }
     }
 
@@ -1728,6 +1765,10 @@ impl Graph {
         if let Some(coat) = &desc.coat {
             coat.validate()?;
         }
+        if desc.finishes.len() > crate::MAX_FINISHES || (desc.coat.is_none() && !desc.finishes.is_empty()) {
+            return Err(format!("a material holds up to {} finishes, under a coat", crate::MAX_FINISHES));
+        }
+        desc.finishes.iter().try_for_each(crate::FinishDesc::validate)?;
         let data = Self::material_uniform(&desc, response.as_ref());
         let u = upload(d, "surface constants", &[data], g::BufferUsages::UNIFORM);
         let mut items = vec![u.as_entire_binding()];

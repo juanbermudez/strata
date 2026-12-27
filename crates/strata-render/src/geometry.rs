@@ -21,7 +21,8 @@ pub struct Vertex44B {
     pub tangent: [i16; 4],
     pub uv: [f32; 2],
     /// Cavity visibility, emissive accent mask, and nearness to up to two sharp edges of the
-    /// triangle (see `MeshBuilder::mark_edges`). Foliage keeps its flutter in the last two.
+    /// triangle (see `MeshBuilder::mark_edges`). Foliage keeps its flutter in the last two, and a
+    /// material with finishes reads the second as a place in its list (see `made`).
     pub surface: [u8; 4],
 }
 const _: () = assert!(size_of::<Vertex44B>() == 44);
@@ -37,7 +38,13 @@ impl Vertex44B {
             tangent: [32767, 0, 0, 32767],
         }
     }
-    fn set_tangent(&mut self, t: Vec3, sign: f32) {
+    /// Which of its material's finishes this vertex has. All three corners of a triangle must agree.
+    pub fn made(mut self, finish: u8) -> Self {
+        self.surface[1] = finish;
+        self
+    }
+    /// Points the tangent along `t`. `sign` says which side the bitangent lies on.
+    pub fn set_tangent(&mut self, t: Vec3, sign: f32) {
         self.tangent = t
             .extend(sign)
             .to_array()

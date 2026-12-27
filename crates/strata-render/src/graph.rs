@@ -1614,8 +1614,8 @@ mod uniform_tests {
     fn material_response_lanes_extend_the_legacy_176_bytes() {
         let module = wgsl::parse_str(WORLD).unwrap();
         let (fields, span) = wgsl_members(&module, "Mat");
-        assert_eq!(span, 288);
-        let tail = &offsets(&fields)[fields.len() - 8..];
+        assert_eq!(span, 288 + 80 * crate::MAX_FINISHES as u32);
+        let tail = &offsets(&fields)[fields.len() - 9..];
         assert_eq!(
             tail,
             [
@@ -1626,7 +1626,8 @@ mod uniform_tests {
                 ("coat_primer", 224),
                 ("coat_metal", 240),
                 ("coat_dust", 256),
-                ("coat_mix", 272)
+                ("coat_mix", 272),
+                ("finishes", 288)
             ]
         );
         let desc = MaterialDesc {
@@ -1646,7 +1647,7 @@ mod uniform_tests {
         let legacy = Graph::material_uniform(&desc, None);
         let enabled = Graph::material_uniform(&desc, Some(&response));
         let (lb, eb) = (bytemuck::bytes_of(&legacy), bytemuck::bytes_of(&enabled));
-        assert_eq!(lb.len(), 288);
+        assert_eq!(lb.len(), 288 + 80 * crate::MAX_FINISHES);
         assert_eq!(lb[..176], eb[..176]);
         assert!(lb[176..].iter().all(|&b| b == 0));
         assert!(eb[224..].iter().all(|&b| b == 0), "no coat unless a material asks for one");

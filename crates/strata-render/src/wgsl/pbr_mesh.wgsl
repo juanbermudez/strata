@@ -260,10 +260,108 @@ fn edge_distance(near: f32, dx: vec3f, dy: vec3f) -> f32 {
 
 struct Coated { base: vec3f, n: vec3f, rough: f32, metal: f32 }
 
+// How a vertex's surface was made. Without a list it is the coat's own metal, painted.
+fn finish_at(which: f32) -> Finish {
+    if mat.coat_mix.w < 0.5 {
+        return Finish(mat.coat_metal, vec4f(0.), vec4f(1.), vec4f(0.), vec4f(0.));
+    }
+    return mat.finishes[min(u32(which * 255. + 0.5), 31u)];
+}
+
+// Straw, brown, purple and blue, from the coolest to the hottest steel that still shows a color.
+fn temper_color(heat: f32) -> vec3f {
+    let straw = mix(vec3f(0.42, 0.36, 0.26), vec3f(0.44, 0.27, 0.075), smoothstep(0.05, 0.35, heat));
+    let purple = mix(straw, vec3f(0.17, 0.062, 0.115), smoothstep(0.35, 0.60, heat));
+    let blue = mix(purple, vec3f(0.048, 0.092, 0.21), smoothstep(0.58, 0.78, heat));
+    return mix(blue, vec3f(0.15, 0.17, 0.18), smoothstep(0.84, 1.0, heat));
+}
+
+// The bare surface as it left its tool. `t` runs along the marks and `bt` across them, and `seen` is
+// how many metres of UV one pixel covers. What a pixel cannot show comes back in `spread`, the
+// variance of the slopes it hides, so highlights keep their stretch at any distance.
+fn worked_surface(
+    i: Vary, p: Pose, fin: Finish, painted: Coated, ns: vec3f, t: vec3f, bt: vec3f,
+    seen: f32, pixel: f32, spread: ptr<function, f32>,
+) -> Coated {
+    var s = painted;
+    if fin.topcoat.w > 0. {
+        s = Coated(fin.topcoat.rgb, ns, fin.topcoat.w, 0.);
+    }
+    let bare = 1. - fin.cover.y;
+    s.base = mix(s.base, fin.color.rgb, bare);
+    s.rough = mix(s.rough, fin.color.a, bare);
+    s.metal = mix(s.metal, fin.cover.x, bare);
+    s.n = normalize(mix(s.n, ns, bare));
+    if fin.marks.y > 0. {
+        var slope = 0.;
+        var tone = 0.;
+        var shown = 0.;
+        var size = fin.marks.x;
+        for (var k = 0; k < 3; k++) {
+            let clear = 1. - smoothstep(0.30, 0.85, seen / size);
+            let mark = lattice_noise(vec3f(i.uv.x / (size * 90.), i.uv.y / size, 3.7 + 9.1 * f32(k))) * 2. - 1.;
+            slope += mark * clear;
+            tone += mark * clear;
+            shown += clear * 0.3333;
+            size *= 3.4;
+        }
+        s.n = normalize(s.n + bt * slope * fin.marks.y);
+        s.base *= 1. + min(fin.marks.y * 0.9, 0.10) * tone;
+        *spread = 2. * fin.marks.y * fin.marks.y * (1. - 0.6 * shown);
+    }
+    if fin.marks.w > 0. {
+        let col = transpose(mat3x3f(p.r0.xyz, p.r1.xyz, p.r2.xyz));
+        let len = max(vec3f(length(col[0]), length(col[1]), length(col[2])), vec3f(1e-5));
+        let clear = 1. - smoothstep(0.35, 1.1, pixel / fin.marks.z);
+        // Scale comes off in patches as wide as a hand, which still show when the grain does not.
+        let patchy = lattice_fbm(i.local * len * 7.3 + 11.) + 0.6 * lattice_fbm(i.local * len * 23. + 4.) - 0.8;
+        let rolled = min(fin.marks.w * 5., 1.) * bare;
+        s.base *= 1. + 0.62 * patchy * rolled;
+        s.rough = clamp(s.rough + 0.30 * patchy * rolled + min(2. * fin.marks.w, 0.14) * (1. - clear), 0.045, 1.);
+        if clear > 0. {
+            var bump = vec3f(0.);
+            var height = 0.;
+            var q = i.local * len / fin.marks.z;
+            var amount = clear;
+            for (var k = 0; k < 2; k++) {
+                let h = lattice_noise(q);
+                bump += amount * (vec3f(
+                    lattice_noise(q + vec3f(0.35, 0., 0.)),
+                    lattice_noise(q + vec3f(0., 0.35, 0.)),
+                    lattice_noise(q + vec3f(0., 0., 0.35))) - h);
+                height += amount * (h - 0.5);
+                q = q.yzx * 2.63 + 5.3;
+                amount *= 0.62;
+            }
+            let g = (col[0] / len.x * bump.x + col[1] / len.y * bump.y + col[2] / len.z * bump.z) * fin.marks.w * 2.9;
+            s.n = normalize(s.n - (g - ns * dot(g, ns)));
+            s.base *= 1. + 0.35 * height;
+            s.rough = clamp(s.rough - 0.25 * height, 0.045, 1.);
+        }
+    }
+    if fin.stain.w != 0. {
+        let away = abs(i.uv.y) / abs(fin.stain.w);
+        let patchy = 0.75 + 0.5 * lattice_noise(vec3f(i.uv / (abs(fin.stain.w) * 0.6), 5.5));
+        if fin.stain.w < 0. {
+            // The tint is a film. It reaches further where the bead ran hotter, and steel shows through.
+            let hotter = 0.55 + 0.9 * lattice_noise(vec3f(i.uv.x / (abs(fin.stain.w) * 1.7), 0.5, 2.5));
+            let heat = clamp(1. - away / (hotter * patchy), 0., 1.);
+            s.base = mix(s.base, temper_color(heat), 0.55 * smoothstep(0., 0.25, heat));
+        } else {
+            let amount = clamp((1. - away) * patchy * 1.4, 0., 1.);
+            s.base = mix(s.base, fin.stain.rgb, amount);
+            s.metal *= 1. - amount;
+        }
+    }
+    return s;
+}
+
 // Paint over primer over metal. Everything is laid out in the part's own metres, so it neither
 // swims when the part moves nor stretches with its texture.
-fn coat_layers(i: Vary, p: Pose, under: Coated) -> Coated {
+fn coat_layers(i: Vary, p: Pose, fin: Finish, under: Coated) -> Coated {
     var s = under;
+    let paint = fin.cover.y;
+    let dirt = fin.cover.z;
     let col = transpose(mat3x3f(p.r0.xyz, p.r1.xyz, p.r2.xyz));
     let size = vec3f(length(col[0]), length(col[1]), length(col[2]));
     let q = i.local * size;
@@ -287,11 +385,13 @@ fn coat_layers(i: Vary, p: Pose, under: Coated) -> Coated {
     }
     let coarse = sample_micro_detail(uv * mat.coat_mix.x, mat.detail.w);
     let grain = sample_micro_detail(uv.yx * mat.coat_mix.x * 4.3, mat.detail.w);
-    let bump = (coarse.xy + grain.yx * 0.6) * mat.detail.y * near;
+    // A paint of its own is sprayed on evenly. The material's maps bring their scratches along.
+    let fuzz = mat.detail.y * near * paint * select(1., 0.30, fin.topcoat.w > 0.);
+    let bump = (coarse.xy + grain.yx * 0.6) * fuzz;
     s.n = normalize(s.n + tu * bump.x + tv * bump.y);
-    s.rough = clamp(s.rough + (coarse.w + grain.w - 1.) * 0.55 * mat.detail.y * near, 0.045, 1.);
+    s.rough = clamp(s.rough + (coarse.w + grain.w - 1.) * 0.55 * fuzz, 0.045, 1.);
 
-    s.base *= 1. + (coarse.w + grain.w - 1.) * 1.6 * mat.detail.y * near;
+    s.base *= 1. + (coarse.w + grain.w - 1.) * 1.6 * fuzz;
 
     let broad = lattice_fbm(q * 1.7 + 3.1);
     let fine = lattice_fbm(q * 13. + 7.7);
@@ -300,9 +400,9 @@ fn coat_layers(i: Vary, p: Pose, under: Coated) -> Coated {
 
     // Sun and handling fade the coat in patches, and rub some of them smoother.
     let faded = lattice_fbm(q * 0.83 + 19.);
-    let rubbed = smoothstep(0.44, 0.66, broad * 0.5 + fine * 0.5) * mat.coat_mix.z;
+    let rubbed = smoothstep(0.44, 0.66, broad * 0.5 + fine * 0.5) * mat.coat_mix.z * paint;
     s.base = mix(s.base, vec3f(dot(s.base, vec3f(0.2126, 0.7152, 0.0722))) * 1.25, 0.22 * rubbed);
-    s.base *= mix(1., mix(0.72, 1.34, smoothstep(0.30, 0.70, faded)), min(mat.coat_mix.z * 1.6, 1.));
+    s.base *= mix(1., mix(0.72, 1.34, smoothstep(0.30, 0.70, faded)), min(mat.coat_mix.z * 1.6, 1.) * paint);
     s.rough = max(s.rough - 0.20 * rubbed * (1. - s.metal), 0.045);
 
     // Dirt first, so fresh wear cuts through it.
@@ -310,29 +410,59 @@ fn coat_layers(i: Vary, p: Pose, under: Coated) -> Coated {
     let run = lattice_noise(q * vec3f(17., 0.9, 17.) + 2.3) * lattice_noise(q * vec3f(5.1, 0.5, 5.1));
     let streak = wall * smoothstep(0.20, 0.42, run);
     let behind = smoothstep(0.16, 0.02, edge) * smoothstep(0.35, 0.65, broad);
-    let grime = mat.coat_mix.z * clamp(streak * 1.05 + behind * 0.6, 0., 1.);
+    let grime = mat.coat_mix.z * dirt * clamp(streak * 1.05 + behind * 0.6, 0., 1.);
     s.base *= 1. - 0.62 * grime;
     s.rough = mix(s.rough, 0.93, grime * 0.6);
-    let settled = mat.coat_dust.w * smoothstep(0.35, 0.95, ln.y) * smoothstep(0.25, 0.70, broad * 0.6 + fine * 0.4);
+    let settled = mat.coat_dust.w * dirt * smoothstep(0.35, 0.95, ln.y) * smoothstep(0.25, 0.70, broad * 0.6 + fine * 0.4);
     s.base = mix(s.base, mat.coat_dust.rgb, settled);
     s.rough = mix(s.rough, 0.96, settled);
 
     // The paint goes back from an edge in uneven bites: hardly at all here, most of the way there.
-    let bite = smoothstep(0.40, 0.68, broad) * 0.80 + 0.20;
-    let reach = mat.coat_primer.w * bite * smoothstep(0.34, 0.76, fine * 0.75 + grit * 0.25) * (1. + sat(p.m1.x));
+    // Bare metal is only rubbed along the very edge.
+    // What is handled every day is rubbed all round.
+    let bite = mix(smoothstep(0.40, 0.68, broad) * 0.80 + 0.20, 1., sat((fin.cover.w - 1.) / 3.));
+    let allowed = mat.coat_primer.w * fin.cover.w * mix(0.10, 1., paint);
+    let reach = allowed * bite * smoothstep(0.34, 0.76, fine * 0.75 + grit * 0.25) * (1. + sat(p.m1.x));
     let soft = max(pixel * 0.7, 0.0006);
     let chip = mat.coat_mix.y * 0.05 * (smoothstep(0.66, 0.74, fine) * smoothstep(0.50, 0.64, broad) - 0.02);
-    let worn = max(reach - edge, (chip - 0.01) * mat.coat_mix.y);
-    let painted = 1. - smoothstep(0.35, 0.65, s.metal);
-    let to_primer = smoothstep(-soft, soft, worn) * painted;
-    let to_metal = smoothstep(-soft, soft, worn - mat.coat_primer.w * 0.30);
+    // Chips on open faces are the paint's. A finish that does not wear keeps every edge as it is.
+    let worn = max(reach - edge, mix(-1e3, (chip - 0.01) * mat.coat_mix.y, step(0.5, paint)));
+    let wears = step(0.001, fin.cover.w);
+    let painted = (1. - smoothstep(0.35, 0.65, s.metal)) * fin.cover.x * paint;
+    let to_primer = smoothstep(-soft, soft, worn) * painted * wears;
+    // Paint breaks off. A thin black on steel is rubbed through little by little.
+    let rub = max(soft, allowed * 0.40 * (1. - paint));
+    let to_metal = smoothstep(-rub, rub, worn - allowed * 0.30) * wears;
     s.base = mix(s.base, mat.coat_primer.rgb * (0.75 + 0.5 * grit), to_primer);
     s.rough = mix(s.rough, 0.80, to_primer);
     s.metal = mix(s.metal, 0., to_primer);
-    s.base = mix(s.base, mat.coat_metal.rgb * (0.70 + 0.6 * fine), to_metal);
-    s.rough = mix(s.rough, clamp(mat.coat_metal.a + (grit - 0.5) * 0.25, 0.08, 1.), to_metal);
-    s.metal = mix(s.metal, 1., to_metal);
+    // Metal wears bright. Anything else wears down to more of itself.
+    let core = mix(fin.color, mat.coat_metal, fin.cover.x);
+    s.base = mix(s.base, core.rgb * (0.70 + 0.6 * fine), to_metal);
+    s.rough = mix(s.rough, clamp(core.a + (grit - 0.5) * 0.25, 0.08, 1.), to_metal);
+    s.metal = mix(s.metal, fin.cover.x, to_metal);
     return s;
+}
+
+// A highlight stretched across tool marks: `along` is the direction they run, `a` the squared
+// roughness that way and `b` across it.
+fn direct_marked(n: vec3f, v: vec3f, l: vec3f, base: vec3f, metal: f32, along: vec3f, a: f32, b: f32) -> vec3f {
+    let nl = dot(n, l);
+    if nl <= 0. {
+        return vec3f(0.);
+    }
+    let h = normalize(v + l);
+    let nv = max(dot(n, v), 0.001);
+    let across = cross(n, along);
+    let m = vec3f(dot(along, h) / a, dot(across, h) / b, dot(n, h));
+    let lobe = dot(m, m);
+    let d = 1. / (3.14159265 * a * b * lobe * lobe);
+    let g = 0.5 / max(nl * length(vec3f(a * dot(along, v), b * dot(across, v), nv))
+                    + nv * length(vec3f(a * dot(along, l), b * dot(across, l), nl)), 1e-5);
+    let f0 = mix(vec3f(0.04), base, metal);
+    let om = 1. - max(dot(h, v), 0.);
+    let fres = f0 + (1. - f0) * (om * om * om * om * om);
+    return ((1. - fres) * (1. - metal) * base / 3.14159265 + d * g * fres) * nl;
 }
 
 fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
@@ -384,8 +514,19 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
 
     // Micro-Detail Normal & Roughness Layering (Reoriented Normal Mapping — RNM).
     // Guarded strictly by uniform `mat.detail.y > 0.0` so dpdx/dpdy stay in uniform control flow.
+    // Which way tool marks run, and the variance of their slopes. Zero without any.
+    var marks = vec4f(0.);
+    // How much of what shows is the material's own maps, and so carries their shading.
+    var own = 1.;
     if mat.coat_mix.x > 0.0 {
-        let coated = coat_layers(i, p, Coated(base, n, rough, metal));
+        let fin = finish_at(i.accent);
+        own = select(fin.cover.y, 0., fin.topcoat.w > 0.);
+        let seen = max(abs(dpdx(uv.y)), abs(dpdy(uv.y)));
+        let pixel = max(length(dpdx(i.world)), length(dpdy(i.world)));
+        var spread = 0.;
+        let made = worked_surface(i, p, fin, Coated(base, n, rough, metal), ns, t, bt, seen, pixel, &spread);
+        marks = vec4f(t, spread);
+        let coated = coat_layers(i, p, fin, made);
         base = coated.base;
         n = coated.n;
         rough = coated.rough;
@@ -429,7 +570,7 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
         rough = mix(0.62, 0.10, wet);
     }
 
-    var ao = i.ao*mix(1., select(textureSample(occlusion, surf_sampler, surf_uv).r, mra.b, mat.maps.z>0.5), mat.maps.y);
+    var ao = i.ao*mix(1., select(textureSample(occlusion, surf_sampler, surf_uv).r, mra.b, mat.maps.z>0.5), mat.maps.y*own);
 
     if mat.factors.w < 0.0 && !ground {
         let wall = 1.0 - smoothstep(0.35, 0.85, abs(ns.y));
@@ -498,7 +639,20 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
         csm_vis = visibility(i.world, n, nl_sun, z, i.pos.xy);
     }
     let sun_vis = csm_vis * ss_ao_contact.y;
-    var color = direct(n, v, l, base, metal, rough) * f.sun.rgb * sun_vis;
+    var mirrored = n;
+    var color = vec3f(0.);
+    if marks.w > 0. {
+        let along = normalize(marks.xyz - n * dot(n, marks.xyz));
+        let a = rough * rough;
+        let b = sqrt(a * a + marks.w);
+        color = direct_marked(n, v, l, base, metal, along, a, b) * f.sun.rgb * sun_vis;
+        // The sky smears across the marks as well, so tip the mirror towards the eye that way.
+        let across = normalize(cross(cross(along, v), along));
+        mirrored = normalize(mix(n, across, (1. - a / b) * 0.75));
+        rough = sqrt(sqrt(a * b));
+    } else {
+        color = direct(n, v, l, base, metal, rough) * f.sun.rgb * sun_vis;
+    }
 
     var ambient = ambient_irradiance(n, g);
     if sss > 0.001 {
@@ -511,7 +665,7 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
     }
 
     color += local_lighting(i.world, n, v, base, metal, rough, i.pos.xy);
-    let spec = textureSampleLevel(env, clamp_sampler, reflect(-v, n), rough*5.).rgb;
+    let spec = textureSampleLevel(env, clamp_sampler, reflect(-v, mirrored), rough*5.).rgb;
     let brdf = textureSampleLevel(lut, clamp_sampler, vec2f(nv, rough), 0.0).rg;
     let indirect_ao = vec3f(ao) * gtao_multibounce(ss_ao_contact.x, base);
     color += indirect_ao * (base*(1.-metal)*ambient/3.14159 + f.landscape.z * mix(g.sky_vis, 1., 0.22)*spec*(mix(vec3f(0.04), base, metal)*brdf.x+brdf.y));
@@ -536,7 +690,7 @@ fn shade_core(i: Vary, ground: bool, tex_in: vec4f) -> Output {
     color += base_emit;
     // The accent mask opts a surface into per-instance emission.
     let accent_tint = select(base, mat.emission.rgb, any(mat.emission.rgb>vec3f(0)));
-    let inst_emit = accent_tint * emission_map * max(p.m1.w, 0.) * i.accent;
+    let inst_emit = accent_tint * emission_map * max(p.m1.w, 0.) * select(i.accent, 0., mat.coat_mix.w > 0.5);
     color += inst_emit;
     color += damaged.material.emissive;
     // Visible flash is radiance only; it never feeds heat.
