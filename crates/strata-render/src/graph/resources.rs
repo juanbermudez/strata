@@ -152,7 +152,9 @@ impl From<&crate::FinishDesc> for Finish {
                 crate::Stain::Color(rgb, reach) => Vec3::from(rgb).extend(reach).into(),
                 crate::Stain::Temper(reach) => [0., 0., 0., -reach],
             },
-            topcoat: f.topcoat.map_or([0.; 4], |(rgb, rough)| Vec3::from(rgb).extend(rough).into()),
+            topcoat: f
+                .topcoat
+                .map_or([0.; 4], |(rgb, rough)| Vec3::from(rgb).extend(rough).into()),
         }
     }
 }
@@ -1706,7 +1708,12 @@ impl Graph {
                 Vec3::from(c.primer).extend(c.edge_m).into(),
                 Vec3::from(c.metal).extend(c.metal_roughness).into(),
                 Vec3::from(c.dust).extend(c.dust_amount).into(),
-                [1. / c.detail_m, c.chips, c.grime, desc.finishes.len() as f32],
+                [
+                    1. / c.detail_m,
+                    c.chips,
+                    c.grime,
+                    desc.finishes.len() as f32,
+                ],
             ]
         });
         let mut finishes = [Finish::default(); crate::MAX_FINISHES];
@@ -1765,10 +1772,17 @@ impl Graph {
         if let Some(coat) = &desc.coat {
             coat.validate()?;
         }
-        if desc.finishes.len() > crate::MAX_FINISHES || (desc.coat.is_none() && !desc.finishes.is_empty()) {
-            return Err(format!("a material holds up to {} finishes, under a coat", crate::MAX_FINISHES));
+        if desc.finishes.len() > crate::MAX_FINISHES
+            || (desc.coat.is_none() && !desc.finishes.is_empty())
+        {
+            return Err(format!(
+                "a material holds up to {} finishes, under a coat",
+                crate::MAX_FINISHES
+            ));
         }
-        desc.finishes.iter().try_for_each(crate::FinishDesc::validate)?;
+        desc.finishes
+            .iter()
+            .try_for_each(crate::FinishDesc::validate)?;
         let data = Self::material_uniform(&desc, response.as_ref());
         let u = upload(d, "surface constants", &[data], g::BufferUsages::UNIFORM);
         let mut items = vec![u.as_entire_binding()];

@@ -349,13 +349,27 @@ impl FinishDesc {
         if sheen <= 0. {
             return Err("a topcoat needs some roughness".into());
         }
-        if !self.color.into_iter().chain(stain[..3].iter().copied()).chain(paint).chain([sheen]).all(unit)
-            || ![self.roughness, self.metallic, self.paint, self.dirt].into_iter().all(unit)
+        if !self
+            .color
+            .into_iter()
+            .chain(stain[..3].iter().copied())
+            .chain(paint)
+            .chain([sheen])
+            .all(unit)
+            || ![self.roughness, self.metallic, self.paint, self.dirt]
+                .into_iter()
+                .all(unit)
             || !(0. ..=4.).contains(&self.wear)
         {
             return Err("finish colors and amounts must be in [0, 1], and wear in [0, 4]".into());
         }
-        let sizes = [self.marks[0], self.marks[1], self.skin[0], self.skin[1], stain[3]];
+        let sizes = [
+            self.marks[0],
+            self.marks[1],
+            self.skin[0],
+            self.skin[1],
+            stain[3],
+        ];
         if !sizes.into_iter().all(|v| v.is_finite() && v >= 0.)
             || (self.marks[1] > 0. && self.marks[0] <= 0.)
             || (self.skin[1] > 0. && self.skin[0] <= 0.)
