@@ -107,6 +107,9 @@ fn moved(now: &[PoseInstance80B], ranges: &[MeshRange], before: &[PoseInstance80
             }
         }
     }
+    // Spans may be listed in any order, and more than once. The motion pass searches this by index.
+    out.sort_unstable_by_key(|m| m.0);
+    out.dedup_by_key(|m| m.0);
     out
 }
 
@@ -334,6 +337,14 @@ mod tests {
         let ranges = [(a, 0, 2), (b, 2, 2)];
         let list = moved(&now, &ranges, &before, &ranges);
         assert_eq!(list, vec![(1, rows(&at(10.)))]);
+    }
+
+    #[test]
+    fn spans_listed_out_of_order_still_give_a_sorted_list() {
+        let (a, b) = (MeshHandle(1), MeshHandle(2));
+        let ranges = [(b, 1, 1), (a, 0, 1), (b, 1, 1)];
+        let list = moved(&[at(0.5), at(10.5)], &ranges, &[at(0.), at(10.)], &ranges);
+        assert_eq!(list, vec![(0, rows(&at(0.))), (1, rows(&at(10.)))]);
     }
 
     #[test]
